@@ -67,6 +67,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | 检查、起草与模板结果 | [check-revision.ts](../src/client/utils/check-revision.ts)、[draft-session.ts](../src/client/utils/draft-session.ts)、[template-refine-session.ts](../src/client/utils/template-refine-session.ts) 管各自会话。当前报告决定「检查新版」的来源，发起请求的来源决定失败或取消后的去向（[ai-round-trip.ts](../src/client/utils/ai-round-trip.ts)，D41）。 |
 | 请求与存库 | [ai-request-lifecycle.ts](../src/client/utils/ai-request-lifecycle.ts) 管并发和取消；[template-save.ts](../src/client/utils/template-save.ts) 编排创建与写回（D38–D39）。 |
 | 应用到 Composer | [composer-application.ts](../src/client/utils/composer-application.ts) 管 AI 应用；[library-insertion.ts](../src/client/utils/library-insertion.ts) 管词库选择器。词库选择器和普通检查复用 [insert.ts](../src/client/utils/insert.ts) 的宿主写入保护，不代表其他 AI 入口也使用相同覆盖策略（D24、D31、D40）。 |
+| AI 面板 | [ai-panel-session.ts](../src/client/utils/ai-panel-session.ts) 管相位、转移、重置与视图；[AIPolishButton.tsx](../src/client/components/AIPolishButton.tsx) 只做渲染与异步命令。 |
 | 浮层互斥 | [overlay-claim.ts](../src/overlay-claim.ts) 管词库选择器、AI 面板和 `#` 候选；[ui-state.ts](../src/client/utils/ui-state.ts) 持有 claim。推荐条和管理弹窗不加入该寄存器。 |
 
 ---
@@ -142,6 +143,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D41 | **请求来源与报告归属分开**：检查与模板增强在发起时认定来源（Composer 或起草稿），据此交付结果并决定取消、失败后的去向。当前报告的归属决定报告动作及「检查新版」的请求来源。重开起草报告不改写最近一次请求的来源；失败重试保留原操作与来源。失效请求不能更新视图。 | `ai-round-trip.ts`、`AIPolishButton.tsx`、`ai-round-trip.test.mjs` |
 | D42 | 非空查询时，`#` 候选和 Composer 词库选择器在截断前优先排列完整标题匹配；同档保留列表来序。管理面板共用匹配范围，仍按用户选择的排序方式列出结果。 | [`search-match.ts`](../src/search-match.ts)、[`hash-token.ts`](../src/client/utils/hash-token.ts) |
 | D43 | **候选执行模块收口**：一次能力调用（候选发现、总预算、全局串行、诊断重试、多轮、逐候选验收、缓存回填）只由 `ai-execution.ts` 的实例实现；能力层只声明验收规则与策略（轮数 / 诊断 / 缓存，数值取预设）。验收先于 `candidate-accepted`；缓存回填以目录 epoch 与当前绑定为门，不再依赖对象同一性。成功字段仍是各能力的 payload，失败统一为 `{ code, detail? }`。 | 本文 §5、[`ai-execution.ts`](../src/host/ai-execution.ts)、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
+| D44 | **AI 面板会话下潜**：面板的相位、转移、重置与视图收进 `ai-panel-session.ts`；状态按 request / result / check / draft / template / save 切片，转移只操作切片，关闭、新请求、返回起草各自清自己的。`selectPanelView` 输出唯一视图（menu / working / report / revision / draft / template / done / error），`CHECK_STATUS` 的压缩投影删除。异步命令（HTTP、存库、Composer 写入）仍在组件；D36/D37/D39/D40/D41 行为不变。 | 本文 §4.3、[`ai-panel-session.ts`](../src/client/utils/ai-panel-session.ts)、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
 
 ---
 

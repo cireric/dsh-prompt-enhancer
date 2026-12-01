@@ -11,36 +11,35 @@ import {
   ACTIONS, DISABLED_MODE, HEADER, MENU_BUTTON, MUTED, PANEL_BUTTON, pill, PILLS, PREVIEW, PRIMARY, RESULT_ACTIONS, RESULT_CONTENT, TEXTAREA,
 } from "./ai-panel-styles.ts";
 import {
-  createDraftSession, draftCheckIsStale, draftSuggestionFeedback, editDraftSession,
+  createDraftSession, draftCheckIsStale, draftSuggestionFeedback,
   generateDraft, prepareDraftGeneration, prepareDraftHandoff,
-  type DraftEdit, type DraftGeneration, type DraftSession,
+  type DraftEdit, type DraftGeneration,
 } from "../utils/draft-session.ts";
 import {
   applyCheckRevision, canUseCheckRevision, confirmDraftApplication, requestComposerApplication,
-  type ComposerApplication, type ComposerApplicationSource, type DraftReplacement,
+  type ComposerApplication, type ComposerApplicationSource,
 } from "../utils/composer-application.ts";
 import { aiErrorKey, keepVariablesFor, missingVariables } from "../utils/ai-flow.ts";
 import { createAIRequestLifecycle } from "../utils/ai-request-lifecycle.ts";
-import { recheckRoundTrip, retryRoundTrip, roundTripOutcome, type RoundTrip, type RoundTripSource } from "../utils/ai-round-trip.ts";
+import { recheckRoundTrip, roundTripOutcome, type RoundTripSource } from "../utils/ai-round-trip.ts";
 import { showsLabel } from "../utils/icon-only.ts";
 import { TemplateVariablesDialog } from "./TemplateVariablesDialog.tsx";
 import { api } from "../utils/api.ts";
 import { notifyDataChanged } from "../utils/data-sync.ts";
 import { useSettings } from "../utils/settings-store.ts";
 import { createFromCapture } from "../utils/capture.ts";
-import { retryTemplateWriteBack, saveTemplate, type TemplateSaveResult } from "../utils/template-save.ts";
-import {
-  createTemplateRefinement, deriveTemplateRefinement, editTemplateRefinement, type TemplateRefineSession,
-} from "../utils/template-refine-session.ts";
+import { retryTemplateWriteBack, saveTemplate } from "../utils/template-save.ts";
+import { createTemplateRefinement, deriveTemplateRefinement } from "../utils/template-refine-session.ts";
 import type { PromptEnhancerKey } from "../utils/i18n.ts";
 import { seedRefinedDirection } from "../utils/refined-direction.ts";
 import { TOKEN, overlayBase } from "../utils/theme.ts";
 import { claimOverlayIfFree, getOverlayClaimSnapshot, releaseOverlay, useOverlayClaim } from "../utils/ui-state.ts";
 import { useDismissOnOutside } from "../utils/dismiss-outside.ts";
+import { beginCheckRevision, canCheckAgain, startCheck } from "../utils/check-revision.ts";
 import {
-  beginCheckRevision, canCheckAgain, CHECK_STATUS,
-  editCheckSession, startCheck, type CheckSession,
-} from "../utils/check-revision.ts";
+  initialPanelState, isSettled, isWaiting, panelWanted, reducePanel, selectPanelView,
+  type CopyFeedback, type CopyTarget, type OptimizeMode,
+} from "../utils/ai-panel-session.ts";
 import { needsInsertionConfirmation } from "../utils/insert.ts";
 
 /** 输入框旁「AI 优化」按钮。 */
@@ -48,34 +47,12 @@ export type AIPolishButtonProps =
   PropsRuntime<"conversation.input.left"> & PropsLocale<"prompt-enhancer">;
 
 /**
- * 面板状态机。AI 请求失败进入 error，可返回模式选择：
- *   - 润色：polishing → done / error
- *   - 检查：checking → checked（Composer）/ draftChecked（起草）/ error
- *   - 完善：refining → refined（面内是 AI 标题/标签/摘要 + 可编辑完善稿）
- *   - 存库：saving → saved / saveFailed / writeBackFailed
+ * 面板接线层：相位、转移、重置与视图都在 `utils/ai-panel-session.ts`（面板会话）；
+ * 这里只做渲染与异步命令（HTTP、存库、Composer 写入），不再手写状态清单。
  * 注意面板里的 pill 对比（`done` 态）只是**同一份结果的两种样子**，不是库侧的版本切换：
  * 规格 §13.8 决定二把「原文 ↔ 优化稿」的并排对比与 `rollbackPrompt` swap 迁到管理面板详情页
  * （`PromptManagerModal`），故 `saved` 态只剩「已存入词库」+ **指向详情页的提示**，不再有切换按钮。
  */
-type Status =
-  | "idle"
-  | "choose"
-  | "polishing"
-  | "done"
-  | "checking"
-  | "draftChecked"
-  | "draftingPrompt"
-  | "searchingDraft"
-  | "draftPrompt"
-  | "error"
-  | "refining"
-  | "refined"
-  | "saving";
-
-type OptimizeMode = "polish" | "check" | "template";
-type CopyTarget = "result" | PromptCheckFinding;
-type CopyFeedback = { target: CopyTarget; label?: "ai.copied" | "ai.copyFail" };
-
 /** 「已复制」的回退时长（与 P4 notice 同款：自动消失，不打断输入）。 */
 const COPIED_MS = 2000;
 
@@ -101,40 +78,26 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
    * 形状随之即时生效——不再是「mount 时读一次」。无 scope 时 store 给默认值，且无未就绪的 null 态。
    */
   const settings = useSettings();
-  const [panelStatus, setStatus] = React.useState<Status>("idle");
-  /** 请求发起时的往返上下文；查看已有报告不改写它。 */
-  const [trip, setTrip] = React.useState<RoundTrip | null>(null);
-  /** 轻度润色的发起快照，模板原文单独由模板会话持有。 */
-  const [original, setOriginal] = React.useState("");
-  const [polished, setPolished] = React.useState("");
-  const [ownedCheck, setOwnedCheck] = React.useState<{ session: CheckSession | null; owner: typeof inputActions } | null>(null);
-  const checkOwner = ownedCheck?.owner;
-  const composerCheck = checkOwner === inputActions ? ownedCheck?.session : undefined;
-  const [saveResult, setSaveResult] = React.useState<TemplateSaveResult>();
-  const status = composerCheck ? CHECK_STATUS[composerCheck.phase]
-    : panelStatus === "refined" && saveResult ? saveResult.kind : panelStatus;
-  const editCheck = (edit: Parameters<typeof editCheckSession>[1]): void => {
-    setOwnedCheck((check) => check?.owner === inputActions && check.session
-      ? { ...check, session: editCheckSession(check.session, edit) }
-      : check);
-  };
-  const [draftSession, setDraftSession] = React.useState<DraftSession | null>(null);
-  const [replacement, setReplacement] = React.useState<DraftReplacement | null>(null);
-  const [showOriginal, setShowOriginal] = React.useState(false);
-  /**
-   * 本次调用**实际发出的**变量授权。`run()` 里算一次存这里，渲染期的提示文案读同一个值——
-   * 不是渲染期重算的推断。理由：提示说「可能新增变量」而请求根本没授权（或反过来），是组件面
-   * 唯一无人能自动发现的那类静默不一致（本仓库没有渲染测试通道）。
-   */
-  const [keepVars, setKeepVars] = React.useState(false);
-  const [templateSession, setTemplateSession] = React.useState<TemplateRefineSession | null>(null);
-  const [errorKey, setErrorKey] = React.useState<PromptEnhancerKey | null>(null);
-  const [fillTarget, setFillTarget] = React.useState<string | null>(null);
-  const [draftChanged, setDraftChanged] = React.useState(false);
+  const [state, dispatch] = React.useReducer(reducePanel, undefined, initialPanelState);
+  const view = selectPanelView(state);
+  const trip = state.request?.trip ?? null;
+  const original = state.request?.original ?? "";
+  const keepVars = state.request?.keepVars ?? false;
+  const errorKey = state.request?.errorKey ?? null;
+  const polished = state.result?.polished ?? "";
+  const showOriginal = state.result?.showOriginal ?? false;
+  const checkOwner = state.check?.owner as Parameters<typeof applyCheckRevision>[0] | undefined;
+  const composerCheck = checkOwner === inputActions ? state.check?.session : undefined;
+  const draftSession = state.draft?.session ?? null;
+  const replacement = state.draft?.replacement ?? null;
+  const templateSession = state.template;
+  const saveResult = state.save;
+  const fillTarget = state.panel.fillTarget;
+  const draftChanged = state.panel.draftChanged;
+  const copyFeedback = state.panel.copy;
   const finalTemplate = templateSession ? deriveTemplateRefinement(templateSession) : null;
   const resultBody = finalTemplate?.body ?? polished;
   const missing = missingVariables(original, polished);
-  const [copyFeedback, setCopyFeedback] = React.useState<CopyFeedback | null>(null);
   const copyLabel = (target: CopyTarget): PromptEnhancerKey =>
     (copyFeedback?.target === target ? copyFeedback.label : undefined) ??
     (target === "result" ? "ai.copy" : "ai.checkCopySuggestion");
@@ -151,8 +114,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     };
   }, [requests]);
 
-  const waiting = status === "polishing" || status === "checking" || status === "refining" || status === "revisingCheck" ||
-    status === "draftingPrompt" || status === "searchingDraft";
+  const waiting = isWaiting(view);
   React.useEffect(() => {
     if (!waiting) return;
     const id = window.setInterval(() => {
@@ -171,7 +133,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   });
 
   const claimed = useOverlayClaim();
-  const aiWanted = settings.showAIPolishButton && status !== "idle";
+  const aiWanted = panelWanted(settings.showAIPolishButton !== false, view);
   const aiVisible = aiWanted && canRender("ai", claimed);
 
   // 其他浮层可临时接管，AI 结果保留到用户关闭或应用。
@@ -182,96 +144,50 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
 
   React.useEffect(() => () => releaseOverlay("ai"), []);
 
-  const close = (): void => {
-    setStatus("idle");
-    setTrip(null);
-    setOriginal("");
-    setPolished("");
-    setOwnedCheck(null);
-    setDraftSession(null);
-    setReplacement(null);
-    setShowOriginal(false);
-    setTemplateSession(null);
-    setSaveResult(undefined);
-    setErrorKey(null);
-    setFillTarget(null);
-    setDraftChanged(false);
-    setCopyFeedback(null);
-  };
+  const close = (): void => dispatch({ type: "close" });
 
   React.useLayoutEffect(() => {
     if (checkOwner && checkOwner !== inputActions) {
       requests.cancel();
-      close();
+      dispatch({ type: "close" });
     }
   }, [checkOwner, inputActions, requests]);
 
-  const showDraftCheck = status === "draftChecked";
-  const showCheckReport = status === "checked" || showDraftCheck;
-  const settled = status === "choose" || status === "done" || showCheckReport || status === "error" ||
-    status === "refined" || status === "saved" || status === "saveFailed" || status === "writeBackFailed";
-  useDismissOnOutside(rootRef, aiVisible && settled && draftSession === null, close);
+  useDismissOnOutside(rootRef, aiVisible && isSettled(view) && draftSession === null, close);
 
   // 已复制提示自动消失。
   React.useEffect(() => {
     if (copyFeedback?.label !== "ai.copied") return;
-    const id = window.setTimeout(() => {
-      setCopyFeedback((current) => current === copyFeedback ? null : current);
-    }, COPIED_MS);
+    const id = window.setTimeout(() => dispatch({ type: "copyExpired", pending: copyFeedback }), COPIED_MS);
     return () => window.clearTimeout(id);
   }, [copyFeedback]);
 
-  const updateDraft = (edit: DraftEdit): void => {
-    setDraftSession((session) => session && editDraftSession(session, edit));
-  };
-
-  const openDraftCheck = (): void => setStatus("draftChecked");
+  const updateDraft = (edit: DraftEdit): void => dispatch({ type: "draftEdited", edit });
 
   const run = (mode: OptimizeMode, source: RoundTripSource): void => {
     const handoff = source === "draft" && draftSession ? prepareDraftHandoff(draftSession) : undefined;
     if (source === "draft" && !handoff) return;
     const snapshot = source === "draft" ? handoff?.body : draft;
     if (!snapshot?.trim()) return;
-    const roundTrip: RoundTrip | null = mode === "polish" ? null : { source, operation: mode };
-    const check = mode === "check" && source === "composer" ? startCheck({ draft: snapshot, draftRev }) : null;
+    const check = mode === "check" && source === "composer" ? startCheck({ draft: snapshot, draftRev }) : undefined;
     // 授权算一次，调用和结果提示共用。
     const keepVariables = keepVariablesFor(snapshot);
     const callbacks = {
-      onStart: () => {
-        setTrip(roundTrip);
-        setKeepVars(keepVariables);
-        setErrorKey(null);
-        setFillTarget(null);
-        setDraftChanged(false);
-        setOriginal(mode === "polish" ? snapshot : "");
-        setShowOriginal(false);
-        setCopyFeedback(null);
-        setPolished("");
-        setOwnedCheck(check ? { session: check, owner: inputActions } : null);
-        setTemplateSession(null);
-        setSaveResult(undefined);
-        if (!check) setStatus(mode === "polish" ? "polishing" : mode === "check" ? "checking" : "refining");
-      },
+      onStart: () => dispatch({
+        type: "requestStart", mode, source, snapshot, keepVars: keepVariables,
+        check: check ? { session: check, owner: inputActions } : undefined,
+      }),
       onError: (err: unknown) => {
         console.warn("[prompt-enhancer] AI 优化失败", err);
-        if (check) setOwnedCheck(null);
-        setErrorKey(aiErrorKey(err));
-        setStatus("error");
+        dispatch({ type: "requestFail", errorKey: aiErrorKey(err) });
       },
-      onCancel: () => {
-        if (check) setOwnedCheck(null);
-        const destination = roundTrip ? roundTripOutcome(roundTrip, "cancel").destination : "menu";
-        setStatus(destination === "draft" ? "draftPrompt" : "choose");
-      },
+      onCancel: () => dispatch({ type: "requestCancel" }),
     };
     if (mode === "template") {
       void startRequest({
         ...callbacks,
         request: (signal) => api.refinePrompt(snapshot, signal),
-        onSuccess: (result) => {
-          setTemplateSession(createTemplateRefinement(snapshot, result));
-          setStatus("refined");
-        },
+        onSuccess: (result) => dispatch({ type: "templateCreated", session: createTemplateRefinement(snapshot, result) }),
       });
     } else if (mode === "check") {
       void startRequest({
@@ -279,19 +195,17 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
         request: (signal) => api.checkPrompt(snapshot, signal, handoff?.generatedFrom),
         onSuccess: (report) => {
           if (source === "draft") {
-            updateDraft({ type: "checked", snapshot: handoff!, report });
-            openDraftCheck();
-          } else editCheck({ type: "reported", report });
+            dispatch({ type: "draftChecked", edit: { type: "checked", snapshot: handoff!, report } });
+          } else {
+            dispatch({ type: "checkEdited", edit: { type: "reported", report } });
+          }
         },
       });
     } else {
       void startRequest({
         ...callbacks,
         request: (signal) => api.polishPrompt(snapshot, { keepVariables }, signal),
-        onSuccess: (result) => {
-          setPolished(result.polished);
-          setStatus("done");
-        },
+        onSuccess: (result) => dispatch({ type: "polishDone", text: result.polished }),
       });
     }
   };
@@ -300,59 +214,37 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     if (!composerCheck) return;
     const generation = beginCheckRevision(composerCheck);
     if (!generation) return;
-    const returnToReport = () => editCheck({ type: "returnToReport" });
+    const returnToReport = (): void => { dispatch({ type: "checkEdited", edit: { type: "returnToReport" } }); };
     void startRequest({
-      onStart: () => {
-        setErrorKey(null);
-        setCopyFeedback(null);
-        setOwnedCheck({ owner: inputActions, session: generation.session });
-      },
+      onStart: () => dispatch({ type: "checkReplaced", session: generation.session }),
       request: (signal) => api.reviseCheckedPrompt(generation.request, signal),
-      onSuccess: (revision) => editCheck({ type: "revised", revision }),
+      onSuccess: (revision) => dispatch({ type: "checkEdited", edit: { type: "revised", revision } }),
       onError: (err) => {
         console.warn("[prompt-enhancer] 检查改稿失败", err);
-        setErrorKey(aiErrorKey(err));
+        dispatch({ type: "error", errorKey: aiErrorKey(err) });
         returnToReport();
       },
       onCancel: returnToReport,
     });
   };
 
-  const startDraft = (): void => {
-    setOwnedCheck(null);
-    setTrip(null);
-    setErrorKey(null);
-    setDraftSession(createDraftSession(draft));
-    setStatus("draftPrompt");
-  };
+  const startDraft = (): void => dispatch({ type: "draftStarted", session: createDraftSession(draft) });
 
-  const backToDraft = (): void => {
-    setTemplateSession(null);
-    setSaveResult(undefined);
-    setErrorKey(null);
-    setDraftChanged(false);
-    setReplacement(null);
-    setCopyFeedback(null);
-    setStatus("draftPrompt");
-  };
+  const backToDraft = (): void => dispatch({ type: "backToDraft" });
 
-  const backToDraftStatus = (): void => setStatus("draftPrompt");
+  const backToDraftStatus = (): void => dispatch({ type: "draftSettled" });
 
   const runDraftGeneration = (action: DraftGeneration): void => {
     if (!draftSession) return;
     const request = prepareDraftGeneration(draftSession, action);
     if (!request) return;
     void startRequest({
-      onStart: () => {
-        setErrorKey(null);
-        setCopyFeedback(null);
-        setStatus("draftingPrompt");
-      },
+      onStart: () => dispatch({ type: "draftGenerating" }),
       request: (signal) => generateDraft(draftSession, request, signal, api.draftPrompt),
-      onSuccess: (next) => { if (next) setDraftSession(next); },
+      onSuccess: (next) => { if (next) dispatch({ type: "draftReplaced", session: next }); },
       onError: (err) => {
         console.warn("[prompt-enhancer] 提示词起草失败", err);
-        setErrorKey(aiErrorKey(err));
+        dispatch({ type: "error", errorKey: aiErrorKey(err) });
       },
       onFinish: backToDraftStatus,
       onCancel: backToDraftStatus,
@@ -363,7 +255,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     const trimmed = query.trim();
     if (!trimmed) return;
     void startRequest({
-      onStart: () => setStatus("searchingDraft"),
+      onStart: () => dispatch({ type: "draftSearching" }),
       request: (signal) => api.searchDraft(trimmed, signal),
       onSuccess: (search) => updateDraft({ type: "searched", search }),
       onError: (err) => {
@@ -385,12 +277,10 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
 
   const runSave = (operation: () => ReturnType<typeof saveTemplate>): Promise<void> =>
     requests.runSave(async () => {
-      setSaveResult(undefined);
-      setStatus("saving");
+      dispatch({ type: "saveStart" });
       const result = await operation();
       if (!result || !aliveRef.current) return;
-      if (result.kind !== "cancelled") setSaveResult(result);
-      setStatus("refined");
+      dispatch({ type: "saveSettled", result: result.kind === "cancelled" ? undefined : result });
     });
 
   const save = (): void => {
@@ -407,9 +297,9 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
 
   const copy = (text: string, target: CopyTarget = "result"): void => {
     const pending: CopyFeedback = { target };
-    setCopyFeedback(pending);
+    dispatch({ type: "copy", feedback: pending });
     void (async () => {
-      let label: CopyFeedback["label"] = "ai.copied";
+      let label: "ai.copied" | "ai.copyFail" = "ai.copied";
       try {
         await navigator.clipboard.writeText(text);
       } catch (err) {
@@ -418,7 +308,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
       }
       if (!aliveRef.current) return;
       // A late clipboard result must not change feedback for a newer click or a cleared panel.
-      setCopyFeedback((current) => current === pending ? { target, label } : current);
+      dispatch({ type: "copySettled", pending, label });
     })();
   };
 
@@ -426,14 +316,14 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
 
   const writeComposer = (text: string): void => {
     inputActions.setDraft(text);
-    close();
+    dispatch({ type: "close" });
   };
 
   const handleApplication = (application: ComposerApplication, variable = ""): void => {
     switch (application.kind) {
-      case "fill": setFillTarget(variable); break;
-      case "blocked": setDraftChanged(true); setFillTarget(null); break;
-      case "confirm": setReplacement(application); setFillTarget(null); break;
+      case "fill": dispatch({ type: "fillTarget", value: variable }); break;
+      case "blocked": dispatch({ type: "draftChanged", value: true }); dispatch({ type: "fillTarget", value: null }); break;
+      case "confirm": dispatch({ type: "draftReplacement", replacement: application }); dispatch({ type: "fillTarget", value: null }); break;
       case "apply": writeComposer(application.text); break;
     }
   };
@@ -468,9 +358,10 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
       body: comparedCheck.revision.body,
     }, input);
     if (result.kind === "ignored") return;
-    setErrorKey(result.kind === "rejected" ? "error.insert" : null);
-    if (result.kind === "confirm") editCheck({ type: "confirm", reviewed: result.reviewed });
-    else if (result.kind === "applied") close();
+    if (result.kind === "rejected") dispatch({ type: "error", errorKey: "error.insert" });
+    else dispatch({ type: "clearError" });
+    if (result.kind === "confirm") dispatch({ type: "checkEdited", edit: { type: "confirm", reviewed: result.reviewed } });
+    else if (result.kind === "applied") dispatch({ type: "close" });
   };
 
   if (settings.showAIPolishButton === false) return null;
@@ -478,29 +369,19 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   // 调用/完善/存库三态同属「忙」：按钮置灰、aria-busy、状态行可见，重入由请求生命周期同步拦截。
   // 提示文案按阶段取值：refining 是另一次 AI 调用、saving 是本地写库，都不该沿用
   // polishing 那句「正在调用 AI…（最长约 2 分钟）」。
-  const busyKey: PromptEnhancerKey | null =
-    status === "polishing"
-      ? "ai.polishing"
-      : status === "checking" ? "ai.checking"
-      : status === "revisingCheck" ? "ai.checkGenerating"
-      : status === "draftingPrompt" ? "ai.draft.generating"
-      : status === "searchingDraft" ? "ai.draft.searching"
-      : status === "refining" ? "ai.refining"
-      : status === "saving" ? "ai.saving"
-      : null;
   const empty = draft.trim() === "";
+  const busyKey = view.busyKey;
   const triggerDisabled = busyKey !== null;
   const hint = busyKey !== null ? t(busyKey) : t("ai.tip");
-  const showRefined = status === "refined" || status === "saveFailed";
-  const showTemplateResult = showRefined || status === "saved" || status === "writeBackFailed";
-  const showCheck = status === "checking" || showCheckReport;
-  const showDraft = status === "draftPrompt" || status === "draftingPrompt" || status === "searchingDraft";
+  const showRefined = view.showRefined;
+  const showTemplateResult = view.showTemplateResult;
+  const showDraft = view.showDraft;
+  const showCheckReport = view.showCheckReport;
+  const showCheckRevision = view.showCheckRevision;
+  const showMenu = view.showMenu;
+  const reportOwner = view.reportOwner;
   const successOutcome = trip ? roundTripOutcome(trip, "success") : undefined;
-  const failureOutcome = trip ? roundTripOutcome(trip, "failure") : undefined;
-  const failureRetry = trip && failureOutcome ? retryRoundTrip(trip, failureOutcome) : undefined;
-  const failedTripKey: PromptEnhancerKey = trip?.operation === "check" ? "ai.check" : "ai.refine";
-  const reportOwner = showDraftCheck ? "draft-check" : status === "checked" ? "composer-check" : undefined;
-  const showMenu = status === "choose" || (status === "error" && (failureOutcome?.actions.menu ?? true));
+  const failureRetry = view.failureRetry;
   const reportedCheck = composerCheck?.phase === "report" ? composerCheck : undefined;
   const draftCheck = reportOwner === "draft-check" ? draftSession?.checked : undefined;
   const checkStale = reportOwner === "draft-check"
@@ -510,19 +391,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const checkAgain = recheckTrip && canCheckAgain(
     checkStale, recheckTrip.source === "draft" ? draftSession?.body ?? "" : draft,
   ) ? () => run("check", recheckTrip.source) : undefined;
-  const showCheckRevision = status === "revisedCheck";
-  const dialogLabel =
-    showCheckRevision ? t("ai.checkRevised")
-    : status === "error" && trip?.source === "draft" ? t(failedTripKey)
-    : showDraft ? t("ai.draft.title")
-    : showCheck ? t("ai.check")
-    : status === "done"
-      ? t("ai.result")
-      : showRefined || status === "saving" || status === "writeBackFailed"
-        ? t("ai.refined")
-        : status === "saved"
-          ? t("ai.saved")
-          : t("ai.button");
+  const dialogLabel = t(view.dialogLabelKey);
 
   return (
     <div ref={rootRef} style={WRAP}>
@@ -537,7 +406,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
         disabled={triggerDisabled}
         onClick={() => {
           if (aiVisible) close();
-          else if (status === "idle") setStatus("choose");
+          else if (view.kind === "closed") dispatch({ type: "open" });
         }}
       >
         <SparkleIcon />
@@ -555,7 +424,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
               confirmUnfilled
               confirmLabel={t("ai.apply")}
               onFilled={applyFilled}
-              onCancel={() => setFillTarget(null)}
+              onCancel={() => dispatch({ type: "fillTarget", value: null })}
             />
           ) : (
             <div
@@ -564,7 +433,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
               style={showCheckRevision ? CHECK_COMPARE_PANEL : showRefined || showDraft || replacement ? TEMPLATE_PANEL : showCheckReport ? CHECK_PANEL : showMenu ? MENU_PANEL : PANEL}
             >
               <span style={showCheckReport ? { ...PANEL_HEADER, flexShrink: 0 } : PANEL_HEADER}>
-                <strong>{showCheckRevision ? t("ai.checkRevised") : status === "error" && trip?.source === "draft" ? t(failedTripKey) : t(showDraft ? "ai.draft.title" : showCheck ? "ai.check" : showRefined ? "ai.refine" : "ai.button")}</strong>
+                <strong>{t(view.headerKey)}</strong>
                 <button type="button" style={PANEL_BUTTON} disabled={!waiting && busyKey !== null} onClick={waiting ? requests.cancel : close}>
                   {t(waiting ? "ai.cancelRequest" : "ai.close")}
                 </button>
@@ -590,7 +459,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                     <pre style={PREVIEW}>{replacement.proposed}</pre>
                   </div>
                   <footer style={RESULT_ACTIONS}>
-                    <button type="button" style={PANEL_BUTTON} onClick={() => setReplacement(null)}>{t("ai.draft.keepEditing")}</button>
+                    <button type="button" style={PANEL_BUTTON} onClick={() => dispatch({ type: "draftReplacement", replacement: null })}>{t("ai.draft.keepEditing")}</button>
                     <button type="button" style={PRIMARY} onClick={confirmReplacement}>
                       {t(replacement.current === draft ? "ai.draft.replace" : "ai.draft.confirmCurrent")}
                     </button>
@@ -605,19 +474,19 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   update={updateDraft}
                   generate={runDraftGeneration}
                   onSearch={searchDraft}
-                  onBack={() => { setDraftSession(null); setErrorKey(null); setStatus("choose"); }}
+                  onBack={() => dispatch({ type: "draftAbandoned" })}
                   onApply={() => handleApplication(requestComposerApplication(
                     { kind: "draft", composer: draftSession.composer }, draft, { kind: "submit", text: draftSession.body },
                   ))}
                   onCheck={() => run("check", "draft")}
-                  onViewCheck={openDraftCheck}
+                  onViewCheck={() => dispatch({ type: "draftReport" })}
                   onEnhance={() => run("template", "draft")}
                   onCopy={() => copy(draftSession.body)}
                   copyLabel={copyLabel("result")}
                 />
               )}
               {!showRefined && draftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
-              {status === "done" && missing.length > 0 && (
+              {view.kind === "done" && missing.length > 0 && (
                 <span role="alert" style={MUTED}>{t("ai.missingVariables")} {missing.join(", ")}</span>
               )}
               {busyKey !== null && (
@@ -626,12 +495,12 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   {waiting && <span style={WAIT_ELAPSED}>{t("ai.elapsed").replace("{seconds}", String(elapsedSeconds))}</span>}
                 </div>
               )}
-              {status === "error" && (
+              {view.kind === "error" && (
                 <>
                   <span role="alert" style={MUTED}>{t(errorKey ?? "ai.fail")}</span>
                   {failureRetry && (
                     <div style={ACTIONS}>
-                      {failureOutcome?.actions.backToDraft && (
+                      {view.failureActions?.backToDraft && (
                         <button type="button" style={PANEL_BUTTON} onClick={backToDraft}>{t("ai.draft.backToResult")}</button>
                       )}
                       <button type="button" style={PRIMARY} onClick={() => run(failureRetry.operation, failureRetry.source)}>{t("ai.retry")}</button>
@@ -641,14 +510,10 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
               )}
               {reportedCheck && (
                 <PromptCheckReport t={t} report={reportedCheck.report} stale={checkStale} onCheckAgain={checkAgain}
-                  onBack={() => {
-                    // Discard report data but keep the menu scoped to this Composer until the next action.
-                    setOwnedCheck({ owner: inputActions, session: null });
-                    setStatus("choose");
-                  }}
+                  onBack={() => dispatch({ type: "checkAbandoned" })}
                   onCopy={copySuggestion} copyLabel={copyLabel}
                   actions={{ kind: "composer", selected: reportedCheck.selected, error: errorKey,
-                    onSelect: (index, selected) => editCheck({ type: "select", index, selected }), onGenerate: generateCheckRevision }} />
+                    onSelect: (index, selected) => dispatch({ type: "checkEdited", edit: { type: "select", index, selected } }), onGenerate: generateCheckRevision }} />
               )}
               {draftSession && draftCheck && (
                 <PromptCheckReport t={t} report={draftCheck.report} stale={checkStale} onCheckAgain={checkAgain}
@@ -660,13 +525,13 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                 <PromptCheckRevisionPanel t={t} original={comparedCheck.baseline.draft} revision={comparedCheck.revision}
                   confirmation={checkApproval ? {
                     draft: checkApproval.draft, stale: needsInsertionConfirmation("overwrite", checkApproval, input),
-                    onKeepEditing: () => { editCheck({ type: "keepEditing" }); setErrorKey(null); },
+                    onKeepEditing: () => { dispatch({ type: "checkEdited", edit: { type: "keepEditing" } }); dispatch({ type: "clearError" }); },
                   } : undefined}
                   error={errorKey} copyLabel={copyLabel("result")} canUseRevision={canUseCheckRevision(comparedCheck.revision.body)}
-                  onEdit={(body) => { editCheck({ type: "editRevision", body }); setCopyFeedback(null); }}
+                  onEdit={(body) => { dispatch({ type: "checkEdited", edit: { type: "editRevision", body } }); dispatch({ type: "copy", feedback: null }); }}
                   onCopy={() => copy(comparedCheck.revision.body)} onApply={applyReviewedCheck} />
               )}
-              {status === "done" && (
+              {view.kind === "done" && (
                 <>
                   <span style={HEADER}>{t("ai.result")}</span>
                   <span style={PILLS}>
@@ -674,7 +539,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                       type="button"
                       style={pill(!showOriginal)}
                       aria-pressed={!showOriginal}
-                      onClick={() => setShowOriginal(false)}
+                      onClick={() => dispatch({ type: "showOriginal", value: false })}
                     >
                       {t("ai.polished")}
                     </button>
@@ -682,7 +547,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                       type="button"
                       style={pill(showOriginal)}
                       aria-pressed={showOriginal}
-                      onClick={() => setShowOriginal(true)}
+                      onClick={() => dispatch({ type: "showOriginal", value: true })}
                     >
                       {t("ai.original")}
                     </button>
@@ -692,7 +557,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                     readOnly={showOriginal}
                     rows={7}
                     aria-label={t(showOriginal ? "ai.original" : "ai.polished")}
-                    onChange={(ev) => setPolished(ev.target.value)}
+                    onChange={(ev) => dispatch({ type: "polishEdited", text: ev.target.value })}
                     style={{ ...TEXTAREA, opacity: showOriginal ? 0.75 : 1 }}
                   />
                   {/*
@@ -723,7 +588,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   saveResult={saveResult}
                   draftChanged={draftChanged}
                   copyLabel={copyLabel("result")}
-                  onEdit={(edit) => setTemplateSession((session) => session && editTemplateRefinement(session, edit))}
+                  onEdit={(edit) => dispatch({ type: "templateEdited", edit })}
                   applyLabel={applyLabel}
                   onTry={tryResult}
                   onCopy={() => copy(finalTemplate.body)}

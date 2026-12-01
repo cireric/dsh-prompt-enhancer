@@ -30,7 +30,7 @@ export function canGenerateCheckRevision(selected: readonly number[]): boolean {
   return selected.length > 0;
 }
 
-type CheckEdit =
+export type CheckEdit =
   | { type: "reported"; report: PromptCheckResult }
   | { type: "select"; index: number; selected: boolean }
   | { type: "returnToReport" }
