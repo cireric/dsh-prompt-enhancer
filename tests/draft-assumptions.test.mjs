@@ -74,7 +74,8 @@ test("两轮仍未把假设写进正文时失败，不缓存不完整稿", async
     },
   });
   const request = { idea: "构建很慢", answers: [] };
-  assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: false, code: "schema-mismatch" });
-  assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: false, code: "schema-mismatch" });
+  const rejected = { ok: false, code: "schema-mismatch", detail: "输出不符合系统消息的 JSON 结构或内容要求，请核对字段与内容后重新输出。" };
+  assert.deepEqual(await ai.draftPromptCore(request, settings), rejected);
+  assert.deepEqual(await ai.draftPromptCore(request, settings), rejected);
   assert.equal(calls, 4);
 });

@@ -75,10 +75,10 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 
 | 面 | 行为与源码入口 |
 |---|---|
-| 候选发现 | [ai.ts](../src/host/ai.ts) 的 `discoverCandidates` 先尝试显式设置的 provider/model，不要求它出现在目录里。自动选择或回退时按宿主顺序惰性查询，每个 provider 取一个模型（优先 ID 含 `chat` 或 `deepseek`，否则取第一个），目录缓存 30s。 |
-| 调用与取消 | `attemptAllCandidates` 通过进程内串行锁运行单次尝试；每次上限取单次配额与排队后剩余预算的较小值。[AiBudget](../src/host/ai-budget.ts) 覆盖目录、模型元数据、排队、流式调用和重试。到期或取消会停止请求等待与后续尝试；底层流何时释放锁取决于宿主对取消信号的响应。上限见 D10，结构化输出设置见 D21。 |
-| 候选验收与重试 | 传输成功且能力解析器验收后才记录 `candidate-accepted`；否则记录 `candidate-rejected` 并继续候选。`callPrompt` 可再跑一轮诊断重试：纯文本追加诊断，JSON 请求增加 `retryDiagnosis` 字段。技能描述符最多三轮，不注入诊断。错误码由 [ai-errors.ts](../src/host/ai-errors.ts) 定义，界面按 code 映射 i18n。 |
-| 结果缓存 | [ai-cache.ts](../src/host/ai-cache.ts) 对 `callPrompt` 结果做进程内 LRU + TTL，以 system、user、首选路由为键。只缓存首选候选通过验收的结果；回退候选不能填充首选项，技能描述符不走结果缓存。清模型目录不等于清结果缓存。 |
+| 候选发现 | [ai-execution.ts](../src/host/ai-execution.ts) 的候选执行实例先尝试显式设置的 provider/model，不要求它出现在目录里。自动选择或回退时按宿主顺序惰性查询，每个 provider 取一个模型（优先 ID 含 `chat` 或 `deepseek`，否则取第一个），目录缓存 30s（实例私有）。 |
+| 调用与取消 | 能力层只调 [ai-execution.ts](../src/host/ai-execution.ts) 的 `run(请求, 验收, 策略)`；实现里通过进程内串行锁运行单次尝试，每次上限取单次配额与排队后剩余预算的较小值。[AiBudget](../src/host/ai-budget.ts) 覆盖目录、模型元数据、排队、流式调用和重试。到期或取消会停止请求等待与后续尝试；底层流何时释放锁取决于宿主对取消信号的响应。上限见 D10，结构化输出设置见 D21，模块形状见 D43。 |
+| 候选验收与重试 | 传输成功且能力验收器通过后才记录 `candidate-accepted`；否则记录 `candidate-rejected` 并继续候选。策略允许时再跑一轮诊断重试：纯文本追加诊断，JSON 请求增加 `retryDiagnosis` 字段。技能描述符最多三轮，不注入诊断。错误码由 [ai-errors.ts](../src/host/ai-errors.ts) 定义，失败结果带 `detail?`（仅开发诊断），界面按 code 映射 i18n。 |
+| 结果缓存 | [ai-cache.ts](../src/host/ai-cache.ts) 对能力调用结果做进程内 LRU + TTL，以 system、user、首选路由为键。只缓存首选候选通过验收的结果；回退候选不能填充首选项，技能描述符不走结果缓存。回填前复核目录 epoch 与当前绑定（D43），清模型目录不等于清结果缓存。 |
 | 字面校验 | 润色和模板增强保护占位符及可识别的命令、路径、权限约束；检查报告的引用须出现在原文，普通检查改稿校验原占位符；起草的假设须出现在正文（D29）。解析入口见 [ai.ts](../src/host/ai.ts) 及 `host/` 下的 [text.ts](../src/host/text.ts)、[refine.ts](../src/host/refine.ts)、[check.ts](../src/host/check.ts)、[draft.ts](../src/host/draft.ts)。 |
 | 请求诊断 | [review-trace.ts](../src/host/review-trace.ts) 在正式构建也写 `$DSH_HOME/prompt-enhancer/log/review-YYYY-MM-DD.jsonl`（UTC 日期）。匹配到的 `/ai/` 请求按 `id` 串联阶段、耗时和结果；不写提示词、模型输出或错误原文。日志用法见 [AI 模型排障](troubleshooting-ai.md)。 |
 
@@ -141,6 +141,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D40 | **应用判定共享，覆盖策略不共享**：应用模块按来源处理试填和覆盖，组件负责呈现结果。直接润色、增强按各自的原文快照阻止覆盖；起草及其增强沿用 D34；只有普通检查走 D35 的修订号复核与宿主写入保护。试填取消不应用，提交时才核对 Composer。 | `composer-application.ts`、`AIPolishButton.tsx` |
 | D41 | **请求来源与报告归属分开**：检查与模板增强在发起时认定来源（Composer 或起草稿），据此交付结果并决定取消、失败后的去向。当前报告的归属决定报告动作及「检查新版」的请求来源。重开起草报告不改写最近一次请求的来源；失败重试保留原操作与来源。失效请求不能更新视图。 | `ai-round-trip.ts`、`AIPolishButton.tsx`、`ai-round-trip.test.mjs` |
 | D42 | 非空查询时，`#` 候选和 Composer 词库选择器在截断前优先排列完整标题匹配；同档保留列表来序。管理面板共用匹配范围，仍按用户选择的排序方式列出结果。 | [`search-match.ts`](../src/search-match.ts)、[`hash-token.ts`](../src/client/utils/hash-token.ts) |
+| D43 | **候选执行模块收口**：一次能力调用（候选发现、总预算、全局串行、诊断重试、多轮、逐候选验收、缓存回填）只由 `ai-execution.ts` 的实例实现；能力层只声明验收规则与策略（轮数 / 诊断 / 缓存，数值取预设）。验收先于 `candidate-accepted`；缓存回填以目录 epoch 与当前绑定为门，不再依赖对象同一性。成功字段仍是各能力的 payload，失败统一为 `{ code, detail? }`。 | 本文 §5、[`ai-execution.ts`](../src/host/ai-execution.ts)、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
 
 ---
 

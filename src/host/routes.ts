@@ -117,6 +117,14 @@ function devMessage(detail: string): string | undefined {
   return __DEV__ ? detail : undefined;
 }
 
+/**
+ * 六项 AI 能力共用的失败出口：code 是跨层契约，detail 只作开发诊断（生产构建不下发）。
+ * 能力层已把 detail 带到这里，不再由路由按 code 复读。
+ */
+function failAi(res: ServerResponse, failure: { code: string; detail?: string }, trace?: ReviewTrace): void {
+  return failWithCode(res, 503, { code: failure.code, message: devMessage(failure.detail ?? failure.code) }, trace);
+}
+
 /** 解析已读满的请求体；空体按空对象处理（GET 语义的 POST 也照旧）。 */
 function parseJsonBody(raw: string): Record<string, unknown> {
   if (!raw) return {};
@@ -535,9 +543,9 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       const outcome = await ai.polishPromptBodyCore(text, getSettings(), opts).then((core) =>
         core.ok
           ? { ok: true as const, data: { polished: core.polished } }
-          : { ok: false as const, code: core.code },
+          : { ok: false as const, code: core.code, detail: core.detail },
       );
-      if (!outcome.ok) return failWithCode(res, 503, { code: outcome.code, message: devMessage(outcome.code) }, trace);
+      if (!outcome.ok) return failAi(res, outcome, trace);
       return ok(res, outcome.data);
     },
   },
@@ -554,7 +562,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         return fail(res, 400, "起草上下文格式不正确");
       }
       const checked = await ai.checkPromptCore(text, getSettings(), trace, signal, draftContext);
-      if (!checked.ok) return failWithCode(res, 503, { code: checked.code, message: devMessage(checked.code) }, trace);
+      if (!checked.ok) return failAi(res, checked, trace);
       return ok(res, checked.report);
     },
   },
@@ -566,7 +574,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       const request = readCheckRevisionRequest(await readBody(req, res, signal));
       if (!request) return fail(res, 400, "检查改稿参数不正确");
       const revised = await ai.reviseCheckedPromptCore(request, getSettings(), trace, signal);
-      if (!revised.ok) return failWithCode(res, 503, { code: revised.code, message: devMessage(revised.code) }, trace);
+      if (!revised.ok) return failAi(res, revised, trace);
       return ok(res, revised.value);
     },
   },
@@ -578,7 +586,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       const request = readDraftRequest(await readBody(req, res, signal));
       if (!request) return fail(res, 400, "起草参数格式不正确");
       const result = await ai.draftPromptCore(request, getSettings(), trace, signal);
-      if (!result.ok) return failWithCode(res, 503, { code: result.code, message: devMessage(result.code) }, trace);
+      if (!result.ok) return failAi(res, result, trace);
       return ok(res, result.draft);
     },
   },
@@ -602,7 +610,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       if (!text?.trim()) return fail(res, 400, "缺少 body");
       const existingTags = store.listTags().map((t) => t.name);
       const refined = await ai.refinePromptCore(text, getSettings(), existingTags, { trace, signal });
-      if (!refined.ok) return failWithCode(res, 503, { code: refined.code, message: devMessage(refined.code) }, trace);
+      if (!refined.ok) return failAi(res, refined, trace);
       return ok(res, refined.refined);
     },
   },
@@ -628,7 +636,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       );
       return "desc" in result
         ? ok(res, result.desc)
-        : failWithCode(res, 503, { code: result.fail, message: devMessage(result.fail) }, trace);
+        : failAi(res, { code: result.fail }, trace);
     },
   },
 

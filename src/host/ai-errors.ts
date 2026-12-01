@@ -30,8 +30,14 @@ export interface AiFailure {
 /** 单次候选调用的结果：拿到文本，或带回失败形态。 */
 export type AiAttempt = { ok: true; text: string } | { ok: false; failure: AiFailure };
 
-/** 一项 AI 能力的结果：成功带文本；失败带跨层 code。 */
-export type AiCallResult = { ok: true; text: string } | { ok: false; code: AiErrorCode; detail?: string };
+/**
+ * 一次能力调用的失败形态（跨层契约）：code 是用户结果，detail 只进开发诊断。
+ * detail 缺席时不落键——空串与「没有」不是一回事。
+ */
+export type AiFailureResult = { ok: false; code: AiErrorCode; detail?: string };
+
+/** 候选执行模块的 interface：成功值或失败形态。能力层再把它映射成各自的成功字段。 */
+export type AiOutcome<T> = { ok: true; value: T } | AiFailureResult;
 
 /** 构造失败形态（detail 统一压成单行，便于日志与信封）。 */
 export function attemptFailure(code: AiErrorCode, detail: string): AiFailure {
@@ -72,13 +78,13 @@ export function failureDiagnosis(failure: AiFailure, expectation: DiagnosisExpec
  * - 首试失败 → 重试一次，重试请求**携带上次失败诊断**（`failureDiagnosis`）；
  * - 仍失败 → 返回**最终那次**的 code / detail（若重试换了一种失败形态，以重试的为准）。
  *
- * 重试与否由调用方（`ai.ts`）按能力决定：技能描述符有自己的 3 轮循环，不再叠加本重试。
+ * 重试与否由调用方按能力决定（`CandidateExecution.run` 的 `diagnosis` 策略）：技能描述符有自己的 3 轮循环，不再叠加本重试。
  * `expectation` 只影响诊断文案（R1：润色是纯文本，其余是 JSON），编排语义两种形态完全一致。
  */
 export async function withDiagnosticRetry<T extends Extract<AiAttempt, { ok: true }>>(
   attempt: (diagnosis?: string) => Promise<T | Extract<AiAttempt, { ok: false }>>,
   expectation: DiagnosisExpectation = "json",
-): Promise<T | Extract<AiCallResult, { ok: false }>> {
+): Promise<T | AiFailureResult> {
   const first = await attempt();
   if (first.ok) return first;
   const second = await attempt(failureDiagnosis(first.failure, expectation));
