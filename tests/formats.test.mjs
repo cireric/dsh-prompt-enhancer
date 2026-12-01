@@ -74,22 +74,27 @@ test("往返：export → 清空 → import(confirm) → 再 export 逐字段等
 
 test("N4 信封版本不符必须拒绝，且库内行数不变", () => {
   const before = store.listPrompts().length;
-  const res = store.importPrompts(
-    { version: 2, exportedAt: 0, prompts: [entry({ id: "v2-id" })], tags: [] },
-    { confirm: true },
+  assert.throws(
+    () => store.importPrompts(
+      { version: 2, exportedAt: 0, prompts: [entry({ id: "v2-id" })], tags: [] },
+      { confirm: true },
+    ),
+    (e) => e instanceof store.StoreError && e.code === "invalid" && /备份版本不匹配/.test(e.message),
+    "N4：version !== 1 必须拒绝",
   );
-  assert.equal(res.ok, false, "N4：version !== 1 必须拒绝");
-  assert.ok(res.error);
   assert.equal(store.listPrompts().length, before, "N4：拒绝时不得写入任何行");
   assert.equal(store.getPrompt("v2-id"), undefined);
 });
 
 test("结构不合法必须拒绝（prompts 非数组 / 元素缺 body）", () => {
   const before = store.listPrompts().length;
-  assert.equal(store.importPrompts({ version: 1, exportedAt: 0, tags: [] }, { confirm: true }).ok, false);
-  assert.equal(
-    store.importPrompts({ version: 1, exportedAt: 0, prompts: [{ id: "no-body", title: "t" }], tags: [] }, { confirm: true }).ok,
-    false,
+  assert.throws(
+    () => store.importPrompts({ version: 1, exportedAt: 0, tags: [] }, { confirm: true }),
+    (e) => e instanceof store.StoreError && e.code === "invalid",
+  );
+  assert.throws(
+    () => store.importPrompts({ version: 1, exportedAt: 0, prompts: [{ id: "no-body", title: "t" }], tags: [] }, { confirm: true }),
+    (e) => e instanceof store.StoreError && e.code === "invalid",
     "缺 body 的条目必须被拒绝（不得静默落库空正文）",
   );
   assert.equal(store.listPrompts().length, before);

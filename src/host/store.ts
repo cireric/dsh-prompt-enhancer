@@ -36,7 +36,6 @@ import {
   type PromptInput,
   type PromptInternalPatch,
   type PromptSort,
-  type RollbackResult,
   type TrashItem,
 } from "../types.ts";
 
@@ -305,7 +304,19 @@ function seedDefaultPromptIfEmpty(cur: DatabaseSync): void {
 
 // ── 行读写（内部）──────────────────────────────────────────────────────────
 
-export class PromptConflict extends Error {}
+export type StoreErrorCode = "not-found" | "conflict" | "invalid" | "in-use" | "eviction-changed";
+
+/**
+ * 单条写失败的唯一通道：`code` 给路由映射状态码，`message` 是用户文案。
+ * 批量/计数操作（恢复、清空、改名）仍用返回值表达「处理了几条」——0 是合法结果，不是失败。
+ */
+export class StoreError extends Error {
+  readonly code: StoreErrorCode;
+  constructor(code: StoreErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
 
 export function promptContentVersion(prompt: Prompt): string {
   return createHash("sha256").update(JSON.stringify([
@@ -315,7 +326,7 @@ export function promptContentVersion(prompt: Prompt): string {
 
 function assertPromptVersion(prompt: Prompt, expected: string | undefined): void {
   if (expected !== undefined && expected !== promptContentVersion(prompt)) {
-    throw new PromptConflict("提示词已在别处修改，请保留当前输入并重新打开条目核对");
+    throw new StoreError("conflict", "提示词已在别处修改，请保留当前输入并重新打开条目核对");
   }
 }
 
@@ -456,13 +467,15 @@ export function createPrompt(input: PromptInput): Prompt {
 /** Check the approved set under the same transaction that creates and evicts. */
 export function createPromptWithEvictions(
   input: PromptInput, maxCount: number, approvedEvictions: readonly string[],
-): { prompt: Prompt; evicted: string[] } | undefined {
+): { prompt: Prompt; evicted: string[] } {
   const cur = getDb();
   return inTransaction(cur, () => {
     const existing = selectAllPrompts().map(rowToPrompt);
     const victims = selectEvictions(existing, existing.length + 1 - maxCount);
     const approved = new Set(approvedEvictions);
-    if (victims.length !== approved.size || victims.some(({ id }) => !approved.has(id))) return undefined;
+    if (victims.length !== approved.size || victims.some(({ id }) => !approved.has(id))) {
+      throw new StoreError("eviction-changed", "待淘汰的提示词已变化，请重试并重新确认");
+    }
     const prompt = createPrompt(input);
     return { prompt, evicted: deleteEvictionVictims(cur, victims) };
   });
@@ -476,7 +489,7 @@ export function updatePrompt(
   id: string,
   patch: PromptInternalPatch,
   options: { aiWriteBack?: boolean; contentVersion?: string } = {},
-): Prompt | undefined {
+): Prompt {
   const cur = getDb();
   return inTransaction(cur, () => updateStoredPrompt(cur, id, patch, options));
 }
@@ -484,9 +497,9 @@ export function updatePrompt(
 function updateStoredPrompt(
   cur: DatabaseSync, id: string, patch: PromptInternalPatch,
   options: { aiWriteBack?: boolean; contentVersion?: string },
-): Prompt | undefined {
+): Prompt {
   const existing = selectPrompt(id);
-  if (!existing) return undefined;
+  if (!existing) throw new StoreError("not-found", "提示词不存在");
   assertPromptVersion(existing, options.contentVersion);
 
   const next: Prompt = { ...existing };
@@ -536,13 +549,13 @@ export function recordSkillExport(
     owned: boolean;
     competingClaims: readonly { id: string; skillName: string; inTrash: number; skillExportedAt: number }[];
   }) => void,
-): { ok: true; prompt: Prompt; name: string } | { ok: false; error: "not-found" | "invalid-name" } {
+): { ok: true; prompt: Prompt; name: string } {
   const cur = getDb();
   return inTransaction(cur, () => {
     const prompt = selectPrompt(id);
-    if (!prompt) return { ok: false, error: "not-found" };
+    if (!prompt) throw new StoreError("not-found", "提示词不存在");
     const name = toKebab(prompt.skillName?.trim() || candidate);
-    if (!isValidSkillName(name)) return { ok: false, error: "invalid-name" };
+    if (!isValidSkillName(name)) throw new StoreError("invalid", "技能名非法：需要小写 kebab-case");
 
     // Legacy rows could store different spellings for the same skill directory.
     const claims = cur.prepare(`
@@ -564,10 +577,10 @@ export function recordSkillExport(
 }
 
 /** 记一次使用（插入 / 覆盖 / 插入并发送 / `#` 选中 都要调）。 */
-export function recordUsage(id: string): Prompt | undefined {
+export function recordUsage(id: string): Prompt {
   const cur = getDb();
   const existing = selectPrompt(id);
-  if (!existing) return undefined;
+  if (!existing) throw new StoreError("not-found", "提示词不存在");
   const now = Date.now();
   const maxCount = Number.MAX_SAFE_INTEGER;
   cur.prepare("UPDATE prompts SET usageCount = MIN(usageCount + 1, ?), lastUsedAt = ? WHERE id = ?")
@@ -576,15 +589,15 @@ export function recordUsage(id: string): Prompt | undefined {
 }
 
 /** 软删除：整行搬进回收站，**含** skill 两列（规格 §13.5 补列后，恢复不再丢导出记录）。 */
-export function deletePrompt(id: string): boolean {
+export function deletePrompt(id: string): true {
   const cur = getDb();
   const existing = selectPrompt(id);
-  if (!existing) return false;
+  if (!existing) throw new StoreError("not-found", "提示词不存在");
   const deletedAt = Date.now();
 
   inTransaction(cur, () => {
     if (cur.prepare("SELECT 1 FROM trash WHERE id = ?").get(id)) {
-      throw new PromptConflict("回收站已有同 ID 提示词，请先处理该条目");
+      throw new StoreError("conflict", "回收站已有同 ID 提示词，请先处理该条目");
     }
     cur.prepare(
       `INSERT INTO trash (${PROMPT_COLUMNS}, deletedAt)
@@ -596,14 +609,14 @@ export function deletePrompt(id: string): boolean {
 }
 
 /** 「原文 ↔ 优化稿」双向切换；没有原文时拒绝且不写任何行（N2）。 */
-export function rollbackPrompt(id: string, contentVersion?: string): RollbackResult {
+export function rollbackPrompt(id: string, contentVersion?: string): { ok: true; prompt: Prompt } {
   const cur = getDb();
   return inTransaction(cur, () => {
     const existing = selectPrompt(id);
-    if (!existing) return { ok: false, error: "提示词不存在" };
+    if (!existing) throw new StoreError("not-found", "提示词不存在");
     assertPromptVersion(existing, contentVersion);
     const original = existing.sourceBody;
-    if (!original) return { ok: false, error: "该提示词没有可回退的原文（sourceBody 为空）" };
+    if (!original) throw new StoreError("invalid", "该提示词没有可回退的原文（sourceBody 为空）");
 
     const swapped: Prompt = { ...existing, body: original, sourceBody: existing.body, updatedAt: Date.now() };
     writePrompt(cur, swapped);
@@ -665,12 +678,13 @@ export function renameTag(from: string, to: string): number {
 }
 
 /** 删除标签：**在用则拒绝**并返回用量（N3）。 */
-export function deleteTag(name: string): { deleted: boolean; inUse: number } {
+export function deleteTag(name: string): { deleted: true; inUse: 0 } {
   const cur = getDb();
   const inUse = countTagUsage(name);
-  if (inUse > 0) return { deleted: false, inUse };
+  if (inUse > 0) throw new StoreError("in-use", `标签正在被 ${inUse} 条提示词使用，无法删除`);
   const res = cur.prepare("DELETE FROM tags WHERE name = ?").run(name);
-  return { deleted: res.changes !== undefined && Number(res.changes) > 0, inUse: 0 };
+  if (res.changes === undefined || Number(res.changes) === 0) throw new StoreError("not-found", "标签不存在");
+  return { deleted: true, inUse: 0 };
 }
 
 // ── 回收站 ─────────────────────────────────────────────────────────────────
@@ -696,7 +710,7 @@ export function restorePrompts(ids: string[]): number {
       const row = rows.get(id);
       if (!row) continue;
       if (cur.prepare("SELECT 1 FROM prompts WHERE id = ?").get(id)) {
-        throw new PromptConflict("词库已有同 ID 提示词，恢复会覆盖当前条目");
+        throw new StoreError("conflict", "词库已有同 ID 提示词，恢复会覆盖当前条目");
       }
       const item = rowToTrash(row);
       insertPrompt(cur, item);
@@ -765,7 +779,7 @@ export function exportPrompts(ids?: string[]): PromptBackup {
  */
 export function importPrompts(input: unknown, options: { confirm?: boolean } = {}): ImportResult {
   const validated = validateBackup(input);
-  if (!validated.ok) return { ok: false, error: validated.error };
+  if (!validated.ok) throw new StoreError("invalid", validated.error);
 
   const { prompts, tags } = validated.value;
   const cur = getDb();
@@ -785,7 +799,7 @@ export function importPrompts(input: unknown, options: { confirm?: boolean } = {
       // A backup can replace prompt data, not claim a local skill directory.
       const localNames = rows.flatMap(({ skillName }) => skillName?.trim() ? [skillName] : []);
       const identities = new Set(localNames.map((name) => toKebab(name) || name));
-      if (identities.size > 1) throw new PromptConflict(`提示词 ${p.id} 在词库和回收站绑定了不同技能，请先处理冲突`);
+      if (identities.size > 1) throw new StoreError("conflict", `提示词 ${p.id} 在词库和回收站绑定了不同技能，请先处理冲突`);
       const skillName = localNames.find(isValidSkillName) ?? localNames[0];
       if (skillName) preservedSkillIds.push(p.id);
       // A fast source clock must not make a later local export appear stale.

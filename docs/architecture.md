@@ -31,6 +31,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 - **条目元数据**：[prompt-meta.ts](../src/client/utils/prompt-meta.ts) 枚举每条目的方向、技能描述符和模板填值记忆键。软删除不清键；永久删除、淘汰、导入覆盖由客户端分别收尾。导入的清理边界见 D32。
 - **JSON 备份**：`exportPrompts` 只导出在库条目和标签，不是整个 SQLite 库。确认导入按 ID 覆盖，客户端使用事务回执清理元数据；备份不能认领技能目录，详见 D32–D33。
 - **纯策略在 store 之外**：排序 [prompt-sort.ts](../src/host/prompt-sort.ts)（可注入时钟）、备份 wire 校验 [backup-schema.ts](../src/host/backup-schema.ts)（错误文案逐字保留）、首启欢迎词 [prompt-seed.ts](../src/host/prompt-seed.ts)（只构造，写入走 `insertPrompt`）。`store.ts` 仍是唯一事务所有者。
+- **写失败单一通道**：单条写失败抛 `StoreError { code }`（`not-found` / `conflict` / `invalid` / `in-use` / `eviction-changed`），路由按 code 映射 404 / 409 / 400；`message` 是用户文案。批量与计数操作（恢复、清空回收站、改名）仍返回处理条数——0 是合法结果。读未命中仍是 `undefined`。
 
 ---
 
@@ -148,6 +149,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D45 | **结构化输出提取收口**：模型文本 → JSON 对象只由 `structured-output.ts#readJsonObject` 实现（整串 → 围栏块 → 字符串感知的花括号候选；字符串内的括号与转义不计，数组不算对象），所有能力共用同一容忍策略；字段校验仍在各能力解析器，解析失败仍归 `schema-mismatch`。`check` / `draft` 不再要求整串围栏。 | 本文 §5、[`structured-output.ts`](../src/host/structured-output.ts)、[`structured-output.test.mjs`](../tests/structured-output.test.mjs) |
 | D46 | **HTTP 传输与端点分离**：`http.ts` 只管发请求、解信封、抛 `ApiError`（`request({ method, path, body?, signal?, timeoutMs?, probe?, cache? })`）；`api.ts` 只声明端点。wire 类型（`SkillDescriptor` / `AiSelectable` / `SkillExportReceipt` / `PromptPayload`）收进 `types.ts`，宿主与客户端 type-only 共享；读取端点的 `contentVersion` 在类型上必填（wire 恒有，路由 `versioned()` 补齐）。 | 本文 §4.1、[`http.ts`](../src/client/utils/http.ts)、[`http.test.mjs`](../tests/http.test.mjs) |
 | D47 | **store 的纯策略外移**：`sortPrompts`（`prompt-sort.ts`，`now` 可注入）、`validateBackup`（`backup-schema.ts`，错误文案逐字保留）、`welcomePrompt`（`prompt-seed.ts`，只构造）搬出 `store.ts`；store 仍是提示词/回收站/标签/meta/技能归属与淘汰执行的唯一事务所有者。失败约定的统一不在本决策内，另单处理。 | 本文 §3、[`prompt-sort.ts`](../src/host/prompt-sort.ts)、[`backup-schema.ts`](../src/host/backup-schema.ts)、[`prompt-seed.ts`](../src/host/prompt-seed.ts) |
+| D48 | **store 写失败统一**：单条写失败一律抛 `StoreError(code, message)`；路由 `failStore` 把 `not-found` / `conflict` / `invalid` / `in-use` / `eviction-changed` 映射为 404 / 409 / 400 / 400 / 409，message 仍由 store 提供。批量/计数操作保持返回条数（0 合法）；读未命中仍 `undefined`；`PromptConflict` 删除。成功形态不变。 | 本文 §3、[`store.ts`](../src/host/store.ts)、[`routes.ts`](../src/host/routes.ts) |
 
 ---
 

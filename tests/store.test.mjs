@@ -139,8 +139,10 @@ test("CRUD 与列表：搜索大小写不敏感、标签过滤、四种排序", 
   assert.equal(store.deletePrompt(b.id), true);
   assert.equal(store.getPrompt(b.id), undefined, "软删除后详情不可见");
   assert.equal(store.listPrompts().some((p) => p.id === b.id), false);
-  assert.equal(store.deletePrompt("不存在"), false);
-  assert.equal(store.updatePrompt("不存在", { title: "x" }), undefined);
+  assert.throws(() => store.deletePrompt("不存在"),
+    (e) => e instanceof store.StoreError && e.code === "not-found");
+  assert.throws(() => store.updatePrompt("不存在", { title: "x" }),
+    (e) => e instanceof store.StoreError && e.code === "not-found");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -195,11 +197,11 @@ test("AI 写回回填 sourceBody；rollback 双向切换；N2 无原文时必须
 
   // N2：没有原文时必须拒绝，且正文一动不动
   const q = store.createPrompt({ title: "没有原文", body: "正文必须保住" });
-  const bad = store.rollbackPrompt(q.id);
-  assert.equal(bad.ok, false, "N2：sourceBody 为空时必须拒绝回滚");
-  assert.ok(bad.error);
+  assert.throws(() => store.rollbackPrompt(q.id),
+    (e) => e instanceof store.StoreError && e.code === "invalid", "N2：sourceBody 为空时必须拒绝回滚");
   assert.equal(store.getPrompt(q.id).body, "正文必须保住", "N2：拒绝时不得清空正文");
-  assert.equal(store.rollbackPrompt("不存在").ok, false);
+  assert.throws(() => store.rollbackPrompt("不存在"),
+    (e) => e instanceof store.StoreError && e.code === "not-found");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,7 +220,8 @@ test("使用统计：usageCount 与 lastUsedAt 累加", async () => {
   assert.equal(u2.usageCount, 2);
   assert.ok(u2.lastUsedAt >= u1.lastUsedAt);
 
-  assert.equal(store.recordUsage("不存在"), undefined);
+  assert.throws(() => store.recordUsage("不存在"),
+    (e) => e instanceof store.StoreError && e.code === "not-found");
   assert.equal(store.listPrompts({ sort: "used" })[0].id, p.id, "used 排序：最常使用在前");
 });
 
@@ -312,9 +315,8 @@ test("标签：in-use 拒绝（N3）、重命名连带更新提示词、计数",
   const before = store.listTags().find((t) => t.name === "在用标签");
   assert.equal(before.count, 1);
 
-  const del = store.deleteTag("在用标签");
-  assert.equal(del.deleted, false, "N3：在用标签必须拒绝删除");
-  assert.equal(del.inUse, 1);
+  assert.throws(() => store.deleteTag("在用标签"), (e) =>
+    e instanceof store.StoreError && e.code === "in-use" && e.message.includes("1 条"), "N3：在用标签必须拒绝删除");
   assert.ok(store.listTags().some((t) => t.name === "在用标签"), "N3：拒绝后字典表不得改动");
   assert.ok(store.getPrompt(p1.id).tags.includes("在用标签"), "N3：拒绝后提示词不得改动");
 
@@ -528,4 +530,27 @@ test("# 查询完整标题：较新的五个标题变体不能挤掉目标条目
   const matched = filterPrompts(store.listPrompts(), query, Number.MAX_SAFE_INTEGER);
   assert.equal(matched.length, 6);
   assert.deepEqual(ids(matched.slice(0, 5)), [target.id, ...newer.slice(0, 4)], "截断前必须提升完整标题，子串同档仍按来序");
+});
+
+test("单条写失败统一为 StoreError：五个 code 各一条", () => {
+  const codeOf = (fn) => {
+    try { fn(); } catch (e) { assert.ok(e instanceof store.StoreError); return e.code; }
+    assert.fail("必须抛出 StoreError");
+  };
+
+  assert.equal(codeOf(() => store.updatePrompt("不存在", { title: "x" })), "not-found");
+
+  const plain = store.createPrompt({ title: "无原文", body: "正文" });
+  assert.equal(codeOf(() => store.rollbackPrompt(plain.id)), "invalid");
+
+  store.createPrompt({ title: "带标签", body: "正文", tags: ["在用"] });
+  assert.equal(codeOf(() => store.deleteTag("在用")), "in-use");
+
+  const versioned = store.createPrompt({ title: "版本", body: "v1" });
+  const stale = store.promptContentVersion(versioned);
+  store.updatePrompt(versioned.id, { body: "v2" });
+  assert.equal(codeOf(() => store.updatePrompt(versioned.id, { title: "x" }, { contentVersion: stale })), "conflict");
+
+  const total = store.listPrompts().length;
+  assert.equal(codeOf(() => store.createPromptWithEvictions({ title: "新", body: "n" }, total, ["bogus"])), "eviction-changed");
 });

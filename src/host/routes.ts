@@ -125,6 +125,15 @@ function failAi(res: ServerResponse, failure: { code: string; detail?: string },
   return failWithCode(res, 503, { code: failure.code, message: devMessage(failure.detail ?? failure.code) }, trace);
 }
 
+/** 单条写失败的状态码映射；message 是 store 提供的用户文案。 */
+function failStore(res: ServerResponse, error: store.StoreError, trace?: ReviewTrace): void {
+  const status = error.code === "not-found" ? 404
+    : error.code === "conflict" || error.code === "eviction-changed" ? 409
+    : 400;
+  trace?.("request-failed", { code: error.code });
+  return fail(res, status, error.message);
+}
+
 /** 解析已读满的请求体；空体按空对象处理（GET 语义的 POST 也照旧）。 */
 function parseJsonBody(raw: string): Record<string, unknown> {
   if (!raw) return {};
@@ -372,9 +381,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         summary: asString(body.summary),
         variables: requestVariables(body.variables),
       }, getSettings().maxPromptCount, approvedEvictions ?? []);
-      return created
-        ? ok(res, { ...created, prompt: versioned(created.prompt) })
-        : fail(res, 409, "待淘汰的提示词已变化，请重试并重新确认");
+      return ok(res, { ...created, prompt: versioned(created.prompt) });
     },
   },
   {
@@ -413,23 +420,24 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         aiWriteBack: body.aiWriteBack === true,
         contentVersion: requestVersion(body.contentVersion),
       });
-      return updated ? ok(res, versioned(updated)) : fail(res, 404, "提示词不存在");
+      return ok(res, versioned(updated));
     },
   },
   {
     method: "DELETE",
     pattern: "DELETE /prompts/:id",
     match: shape("prompts", null),
-    handle: ({ res, seg }) =>
-      store.deletePrompt(seg[1]!) ? ok(res, { deleted: true }) : fail(res, 404, "提示词不存在"),
+    handle: ({ res, seg }) => {
+      store.deletePrompt(seg[1]!);
+      return ok(res, { deleted: true });
+    },
   },
   {
     method: "POST",
     pattern: "POST /prompts/:id/use",
     match: shape("prompts", null, "use"),
     handle: ({ res, seg }) => {
-      const used = store.recordUsage(seg[1]!);
-      return used ? ok(res, versioned(used)) : fail(res, 404, "提示词不存在");
+      return ok(res, versioned(store.recordUsage(seg[1]!)));
     },
   },
   {
@@ -439,11 +447,6 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     handle: async ({ req, res, seg }) => {
       const body = await readBody(req, res);
       const result = store.rollbackPrompt(seg[1]!, requestVersion(body.contentVersion));
-      if (!result.ok) {
-        return result.error === "提示词不存在"
-          ? fail(res, 404, result.error)
-          : fail(res, 400, result.error ?? "回滚失败");
-      }
       return ok(res, versioned(result.prompt));
     },
   },
@@ -476,15 +479,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "DELETE",
     pattern: "DELETE /tags/:name",
     match: shape("tags", null),
-    handle: ({ res, seg }) => {
-      const result = store.deleteTag(seg[1]!);
-      if (!result.deleted) {
-        return result.inUse > 0
-          ? fail(res, 400, `标签正在被 ${result.inUse} 条提示词使用，无法删除`)
-          : fail(res, 404, "标签不存在");
-      }
-      return ok(res, result);
-    },
+    handle: ({ res, seg }) => ok(res, store.deleteTag(seg[1]!)),
   },
 
   // ── 回收站 ──────────────────────────────────────────────────────────────
@@ -698,8 +693,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     match: shape("import"),
     handle: async ({ req, res }) => {
       const body = await readBody(req, res);
-      const result = store.importPrompts(body.backup, { confirm: body.confirm === true });
-      return result.ok ? ok(res, result) : fail(res, 400, result.error ?? "导入被拒绝");
+      return ok(res, store.importPrompts(body.backup, { confirm: body.confirm === true }));
     },
   },
 
@@ -773,11 +767,6 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         if (result.conflict) throw new SkillConflict(message);
         throw new BadRequest(message);
       });
-      if (!updated.ok) {
-        return updated.error === "not-found"
-          ? fail(res, 404, "提示词不存在")
-          : fail(res, 400, "技能名非法：需要小写 kebab-case");
-      }
       return ok(res, { name: updated.name, path: skills.skillFilePath(updated.name), prompt: versioned(updated.prompt) });
     },
   },
@@ -829,7 +818,7 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, lifetime?: Ab
     if (requestCancellation && lifetime?.aborted) return failWithCode(res, 503, { code: "no-llm" }, trace);
     if (e instanceof BadRequest) return fail(res, 400, e.message);
     if (e instanceof SkillConflict) return json(res, 409, { ok: false, error: { message: e.message, conflict: e.conflict } });
-    if (e instanceof store.PromptConflict) return fail(res, 409, e.message);
+    if (e instanceof store.StoreError) return failStore(res, e, trace);
     if (trace) trace("request-threw", { code: safeErrorCode(e) });
     else console.error("[prompt-enhancer] 未预期错误 " + method + " " + url.pathname, e);
     return fail(res, 500, "internal error");

@@ -242,17 +242,15 @@ export interface ImportStats {
   total: number;
 }
 
-/** 导入结果：未确认时只返回预览，已确认时同时返回落库统计。 */
-export interface ImportResult {
-  ok: boolean;
-  error?: string;
-  stats?: ImportStats;
-  applied?: boolean;
-  /** 已确认导入在同一事务内替换的条目 ID（含回收站）；预览不返回。 */
-  overwrittenIds?: string[];
-  /** 被替换且保留本机技能归属的条目 ID；客户端保留其重导描述符。 */
-  preservedSkillIds?: string[];
-}
-
-/** 回滚结果：`sourceBody` 为空时拒绝（不得清空正文）。 */
-export type RollbackResult = { ok: true; prompt: Prompt } | { ok: false; error: string };
+/** 导入结果：未确认时只返回预览，已确认时同时返回落库统计；失败走 StoreError。 */
+export type ImportResult =
+  | { ok: true; applied: false; stats: ImportStats }
+  | {
+      ok: true;
+      applied: true;
+      stats: ImportStats;
+      /** 已确认导入在同一事务内替换的条目 ID（含回收站）。 */
+      overwrittenIds: string[];
+      /** 被替换且保留本机技能归属的条目 ID；客户端保留其重导描述符。 */
+      preservedSkillIds: string[];
+    };
