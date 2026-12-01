@@ -117,9 +117,34 @@ export interface Prompt {
   skillExportedAt: number;
 }
 
+/** 读取类端点返回的提示词：`contentVersion` 在 wire 上恒有（路由的 `versioned()` 补齐）。 */
+export type PromptPayload = Prompt & { contentVersion: string };
+
 /** 回收站条目（提示词行 + 删除时间）。 */
 export interface TrashItem extends Prompt {
   deletedAt: number;
+}
+
+/** 模型提供方与模型清单（设置页与 `/ai/providers` 共用）。 */
+export interface AiSelectable {
+  provider: string;
+  name: string;
+  models: Array<{ id: string; name: string }>;
+}
+
+/** AI 生成的技能描述符（三字段全部落盘）。 */
+export interface SkillDescriptor {
+  name: string;
+  description: string;
+  whenToUse?: string;
+}
+
+/** 技能导出回执。 */
+export interface SkillExportReceipt {
+  name: string;
+  /** 宿主算出的目标 SKILL.md 绝对路径；客户端不得自行拼接。 */
+  path?: string;
+  prompt?: PromptPayload;
 }
 
 /** 新建提示词的入参。 */

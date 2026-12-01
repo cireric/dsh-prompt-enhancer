@@ -37,7 +37,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 
 ### 4.1 HTTP（单条 prefix 路由）
 
-[routes.ts](../src/host/routes.ts) 的 `ROUTE_SPECS` 是 HTTP 方法和路径的真源，由 [api.test.mjs](../tests/api.test.mjs) 按 `pattern` 核对覆盖。客户端统一通过 [api.ts](../src/client/utils/api.ts) 读取 `{ ok: true, data }` 或 `{ ok: false, error }`。普通失败用字符串；模型能力失败用 `{ code, message? }`（`message` 仅开发构建下发）；技能冲突用 `{ message, conflict? }`。请求无效、跨源证据拦截、资源缺失、写入冲突、未预期异常和能力不可用分别对应 400、403、404、409、500 和 503。
+[routes.ts](../src/host/routes.ts) 的 `ROUTE_SPECS` 是 HTTP 方法和路径的真源，由 [api.test.mjs](../tests/api.test.mjs) 按 `pattern` 核对覆盖。客户端由 [http.ts](../src/client/utils/http.ts) 发请求并解 `{ ok: true, data }` / `{ ok: false, error }`，[api.ts](../src/client/utils/api.ts) 只声明端点；wire 类型在 [types.ts](../src/types.ts) 单点定义。普通失败用字符串；模型能力失败用 `{ code, message? }`（`message` 仅开发构建下发）；技能冲突用 `{ message, conflict? }`。请求无效、跨源证据拦截、资源缺失、写入冲突、未预期异常和能力不可用分别对应 400、403、404、409、500 和 503。
 
 **跨源写入闸**（D9）：除 GET、HEAD、OPTIONS 外，先检查 `Sec-Fetch-Site` 和 `Origin`，再读请求体。跨站标记、`Origin: null`、无法解析的 `Origin`，或 `Origin` 的 host（含端口）与 `Host` 不符会被拒绝。没有跨站标记且未带 `Origin` 的请求不被此闸拒绝；它防护带跨源证据的写入，不做认证。
 
@@ -145,6 +145,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D43 | **候选执行模块收口**：一次能力调用（候选发现、总预算、全局串行、诊断重试、多轮、逐候选验收、缓存回填）只由 `ai-execution.ts` 的实例实现；能力层只声明验收规则与策略（轮数 / 诊断 / 缓存，数值取预设）。验收先于 `candidate-accepted`；缓存回填以目录 epoch 与当前绑定为门，不再依赖对象同一性。成功字段仍是各能力的 payload，失败统一为 `{ code, detail? }`。 | 本文 §5、[`ai-execution.ts`](../src/host/ai-execution.ts)、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
 | D44 | **AI 面板会话下潜**：面板的相位、转移、重置与视图收进 `ai-panel-session.ts`；状态按 request / result / check / draft / template / save 切片，转移只操作切片，关闭、新请求、返回起草各自清自己的。`selectPanelView` 输出唯一视图（menu / working / report / revision / draft / template / done / error），`CHECK_STATUS` 的压缩投影删除。异步命令（HTTP、存库、Composer 写入）仍在组件；D36/D37/D39/D40/D41 行为不变。 | 本文 §4.3、[`ai-panel-session.ts`](../src/client/utils/ai-panel-session.ts)、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
 | D45 | **结构化输出提取收口**：模型文本 → JSON 对象只由 `structured-output.ts#readJsonObject` 实现（整串 → 围栏块 → 字符串感知的花括号候选；字符串内的括号与转义不计，数组不算对象），所有能力共用同一容忍策略；字段校验仍在各能力解析器，解析失败仍归 `schema-mismatch`。`check` / `draft` 不再要求整串围栏。 | 本文 §5、[`structured-output.ts`](../src/host/structured-output.ts)、[`structured-output.test.mjs`](../tests/structured-output.test.mjs) |
+| D46 | **HTTP 传输与端点分离**：`http.ts` 只管发请求、解信封、抛 `ApiError`（`request({ method, path, body?, signal?, timeoutMs?, probe?, cache? })`）；`api.ts` 只声明端点。wire 类型（`SkillDescriptor` / `AiSelectable` / `SkillExportReceipt` / `PromptPayload`）收进 `types.ts`，宿主与客户端 type-only 共享；读取端点的 `contentVersion` 在类型上必填（wire 恒有，路由 `versioned()` 补齐）。 | 本文 §4.1、[`http.ts`](../src/client/utils/http.ts)、[`http.test.mjs`](../tests/http.test.mjs) |
 
 ---
 

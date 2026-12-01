@@ -52,28 +52,19 @@ import { parseRefineResult, type AiRefineResult } from "./refine.ts";
 import { parseCheckRevision, parsePromptCheck } from "./check.ts";
 import { parseDraftResult } from "./draft.ts";
 import { executionLiterals, extractVariables, preservesLiterals, placeholderLiterals, stripAiFillerDetailed } from "./text.ts";
-import type { PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, PromptDraftContext, PromptDraftRequest, PromptDraftResult } from "../types.ts";
+import type {
+  AiSelectable, PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, PromptDraftContext,
+  PromptDraftRequest, PromptDraftResult, SkillDescriptor,
+} from "../types.ts";
 
 export type { AiRoute };
-
-/** 设置页下拉用的可选 provider / 模型清单。 */
-export interface AiSelectable {
-  provider: string;
-  name: string;
-  models: Array<{ id: string; name: string }>;
-}
 
 /** 技能描述符生成结果：失败形态 = 全码契约（T3 映射无损——超时轮报 timeout、路由失败报 route）。 */
 export type SkillDescribeResult =
   | { desc: SkillDescriptor }
   | { fail: AiErrorCode };
 
-/** AI 生成的技能描述符（三个字段都要落盘，修上游「生成了又丢弃」的缺陷）。 */
-export interface SkillDescriptor {
-  name: string;
-  description: string;
-  whenToUse?: string;
-}
+export type { AiSelectable, SkillDescriptor };
 
 /** 润色的**能力层**结果：成功带文本；失败带跨层 code（路由层负责信封，T3）。 */
 export type PolishCoreResult = { ok: true; polished: string } | AiFailureResult;
