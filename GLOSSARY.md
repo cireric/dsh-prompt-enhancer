@@ -8,7 +8,7 @@
 
 **候选执行模块（candidate-execution module）** — 执行一次能力调用的模块，实现候选轮询、接受 / 拒绝判定、预算、诊断重试与缓存回填。拒绝后同轮尝试下一个候选；整轮扫完全部失败，本轮才算失败。每个 LLM 绑定一个实例。
 
-**内容验收（content validation）** — 对候选返回文本的解析与结构校验，判定标准是各能力的解析器（如技能描述符的 `parseSkillJson`：非 JSON 或无 `name` 即不合格）。只有通过内容验收才记 `candidate-accepted`；不合格记 `candidate-rejected` 并带错误码（解析失败属 `schema-mismatch`）。
+**内容验收（content validation）** — 对候选返回文本的解析与结构校验：先取出 JSON 对象（容忍围栏与前后散文，数组不算对象），再按各能力的字段规则判定（如技能描述符的 `parseSkillJson`：非 JSON 或无 `name` 即不合格）。只有通过内容验收才记 `candidate-accepted`；不合格记 `candidate-rejected` 并带错误码（解析失败属 `schema-mismatch`）。
 
 **候选接受（candidate-accepted）** / **候选拒绝（candidate-rejected）** — 请求追踪里单次候选调用的结束状态事件。接受 = 传输成功且内容验收通过；拒绝 = 传输失败或内容不合格，事件带失败 code。
 

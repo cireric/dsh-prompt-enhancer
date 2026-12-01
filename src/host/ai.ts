@@ -42,6 +42,7 @@ import {
   type AiFailureResult,
 } from "./ai-errors.ts";
 import { waitForSignal } from "./abort.ts";
+import { readJsonObject } from "./structured-output.ts";
 import {
   createCandidateExecution,
   type AiRoute,
@@ -443,23 +444,16 @@ export async function draftPromptCore(
 // ── 技能描述符 ─────────────────────────────────────────────────────
 
 function parseSkillJson(text: string): SkillDescriptor | undefined {
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]! : text;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start === -1 || end <= start) return undefined;
-  try {
-    const obj = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
-    const name = typeof obj.name === "string" ? obj.name.trim() : "";
-    if (!name) return undefined;
-    return {
-      name,
-      description: typeof obj.description === "string" ? obj.description.trim() : "",
-      whenToUse: typeof obj.whenToUse === "string" && obj.whenToUse.trim() ? obj.whenToUse.trim() : undefined,
-    };
-  } catch {
-    return undefined;
-  }
+  const read = readJsonObject(text);
+  if (!read.ok) return undefined;
+  const obj = read.value;
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  if (!name) return undefined;
+  return {
+    name,
+    description: typeof obj.description === "string" ? obj.description.trim() : "",
+    whenToUse: typeof obj.whenToUse === "string" && obj.whenToUse.trim() ? obj.whenToUse.trim() : undefined,
+  };
 }
 
 /**

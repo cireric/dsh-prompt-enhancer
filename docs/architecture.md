@@ -80,7 +80,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | 调用与取消 | 能力层只调 [ai-execution.ts](../src/host/ai-execution.ts) 的 `run(请求, 验收, 策略)`；实现里通过进程内串行锁运行单次尝试，每次上限取单次配额与排队后剩余预算的较小值。[AiBudget](../src/host/ai-budget.ts) 覆盖目录、模型元数据、排队、流式调用和重试。到期或取消会停止请求等待与后续尝试；底层流何时释放锁取决于宿主对取消信号的响应。上限见 D10，结构化输出设置见 D21，模块形状见 D43。 |
 | 候选验收与重试 | 传输成功且能力验收器通过后才记录 `candidate-accepted`；否则记录 `candidate-rejected` 并继续候选。策略允许时再跑一轮诊断重试：纯文本追加诊断，JSON 请求增加 `retryDiagnosis` 字段。技能描述符最多三轮，不注入诊断。错误码由 [ai-errors.ts](../src/host/ai-errors.ts) 定义，失败结果带 `detail?`（仅开发诊断），界面按 code 映射 i18n。 |
 | 结果缓存 | [ai-cache.ts](../src/host/ai-cache.ts) 对能力调用结果做进程内 LRU + TTL，以 system、user、首选路由为键。只缓存首选候选通过验收的结果；回退候选不能填充首选项，技能描述符不走结果缓存。回填前复核目录 epoch 与当前绑定（D43），清模型目录不等于清结果缓存。 |
-| 字面校验 | 润色和模板增强保护占位符及可识别的命令、路径、权限约束；检查报告的引用须出现在原文，普通检查改稿校验原占位符；起草的假设须出现在正文（D29）。解析入口见 [ai.ts](../src/host/ai.ts) 及 `host/` 下的 [text.ts](../src/host/text.ts)、[refine.ts](../src/host/refine.ts)、[check.ts](../src/host/check.ts)、[draft.ts](../src/host/draft.ts)。 |
+| 字面校验 | 润色和模板增强保护占位符及可识别的命令、路径、权限约束；检查报告的引用须出现在原文，普通检查改稿校验原占位符；起草的假设须出现在正文（D29）。文本先经 [structured-output.ts](../src/host/structured-output.ts) 取出 JSON 对象（统一容忍围栏与散文），再由 [refine.ts](../src/host/refine.ts)、[check.ts](../src/host/check.ts)、[draft.ts](../src/host/draft.ts) 与 [ai.ts](../src/host/ai.ts) 的 `parseSkillJson` 校验各自字段。 |
 | 请求诊断 | [review-trace.ts](../src/host/review-trace.ts) 在正式构建也写 `$DSH_HOME/prompt-enhancer/log/review-YYYY-MM-DD.jsonl`（UTC 日期）。匹配到的 `/ai/` 请求按 `id` 串联阶段、耗时和结果；不写提示词、模型输出或错误原文。日志用法见 [AI 模型排障](troubleshooting-ai.md)。 |
 
 **质量边界**：通过解析和字面校验并不证明原意没有改变，也不验证模型生成的事实。用户在复制、存库或应用前仍需核对结果。
@@ -144,6 +144,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D42 | 非空查询时，`#` 候选和 Composer 词库选择器在截断前优先排列完整标题匹配；同档保留列表来序。管理面板共用匹配范围，仍按用户选择的排序方式列出结果。 | [`search-match.ts`](../src/search-match.ts)、[`hash-token.ts`](../src/client/utils/hash-token.ts) |
 | D43 | **候选执行模块收口**：一次能力调用（候选发现、总预算、全局串行、诊断重试、多轮、逐候选验收、缓存回填）只由 `ai-execution.ts` 的实例实现；能力层只声明验收规则与策略（轮数 / 诊断 / 缓存，数值取预设）。验收先于 `candidate-accepted`；缓存回填以目录 epoch 与当前绑定为门，不再依赖对象同一性。成功字段仍是各能力的 payload，失败统一为 `{ code, detail? }`。 | 本文 §5、[`ai-execution.ts`](../src/host/ai-execution.ts)、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
 | D44 | **AI 面板会话下潜**：面板的相位、转移、重置与视图收进 `ai-panel-session.ts`；状态按 request / result / check / draft / template / save 切片，转移只操作切片，关闭、新请求、返回起草各自清自己的。`selectPanelView` 输出唯一视图（menu / working / report / revision / draft / template / done / error），`CHECK_STATUS` 的压缩投影删除。异步命令（HTTP、存库、Composer 写入）仍在组件；D36/D37/D39/D40/D41 行为不变。 | 本文 §4.3、[`ai-panel-session.ts`](../src/client/utils/ai-panel-session.ts)、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
+| D45 | **结构化输出提取收口**：模型文本 → JSON 对象只由 `structured-output.ts#readJsonObject` 实现（整串 → 围栏块 → 字符串感知的花括号候选；字符串内的括号与转义不计，数组不算对象），所有能力共用同一容忍策略；字段校验仍在各能力解析器，解析失败仍归 `schema-mismatch`。`check` / `draft` 不再要求整串围栏。 | 本文 §5、[`structured-output.ts`](../src/host/structured-output.ts)、[`structured-output.test.mjs`](../tests/structured-output.test.mjs) |
 
 ---
 

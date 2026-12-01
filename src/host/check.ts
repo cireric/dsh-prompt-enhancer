@@ -1,17 +1,8 @@
 import type { PromptCheckFinding, PromptCheckResult, PromptCheckRevision, PromptCheckRevisionRequest } from "../types.ts";
+import { readJsonObject } from "./structured-output.ts";
 import { placeholderLiterals, preservesLiterals } from "./text.ts";
 
 const MAX_FINDINGS = 5;
-
-function parseJsonObject(text: string): Record<string, unknown> | undefined {
-  const fenced = text.trim().match(/^```(?:json)?\s*\n([\s\S]*?)\n\s*```$/i);
-  try {
-    const data: unknown = JSON.parse(fenced?.[1] ?? text);
-    if (data && typeof data === "object" && !Array.isArray(data)) return data as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
-}
 
 function readFindings(value: unknown, draft: string): PromptCheckFinding[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -29,7 +20,9 @@ function readFindings(value: unknown, draft: string): PromptCheckFinding[] | und
 }
 
 export function parsePromptCheck(text: string, draft: string): PromptCheckResult | undefined {
-  const findings = readFindings(parseJsonObject(text)?.findings, draft);
+  const read = readJsonObject(text);
+  if (!read.ok) return;
+  const findings = readFindings(read.value.findings, draft);
   if (findings) return { findings: findings.slice(0, MAX_FINDINGS) };
 }
 
@@ -41,9 +34,9 @@ export function readCheckRevisionRequest(input: Record<string, unknown>): Prompt
 }
 
 export function parseCheckRevision(text: string, source: string): PromptCheckRevision | undefined {
-  const result = parseJsonObject(text);
-  if (!result) return;
-  const { body, pending } = result;
+  const read = readJsonObject(text);
+  if (!read.ok) return;
+  const { body, pending } = read.value;
   if (typeof body !== "string" || !body.trim() || !Array.isArray(pending) || pending.length > MAX_FINDINGS ||
       !pending.every((item): item is string => typeof item === "string" && !!item.trim()) ||
       !preservesLiterals(placeholderLiterals(source), placeholderLiterals(body))) return;

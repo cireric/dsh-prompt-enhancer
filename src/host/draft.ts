@@ -1,6 +1,7 @@
 import type { PromptDraftQuestion, PromptDraftRequest, PromptDraftResult } from "../types.ts";
 import { DRAFT_FEEDBACK_MAX_LENGTH } from "../types.ts";
 import { readDraftSources } from "./draft-search.ts";
+import { readJsonObject } from "./structured-output.ts";
 
 export function readDraftRequest(input: unknown): PromptDraftRequest | undefined {
   if (!isRecord(input)) return undefined;
@@ -48,13 +49,9 @@ function readStrings(value: unknown): string[] | undefined {
 }
 
 export function parseDraftResult(text: string, canClarify: boolean): PromptDraftResult | undefined {
-  const fenced = text.trim().match(/^```(?:json)?\s*\n([\s\S]*?)\n\s*```$/i);
-  let result: unknown;
-  try {
-    result = JSON.parse(fenced?.[1] ?? text);
-  } catch {
-    return undefined;
-  }
+  const read = readJsonObject(text);
+  if (!read.ok) return undefined;
+  const result: unknown = read.value;
   if (!isRecord(result)) return undefined;
   if (result.kind === "draft") {
     const assumptions = readStrings(result.assumptions);
