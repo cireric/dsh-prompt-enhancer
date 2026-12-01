@@ -20,6 +20,7 @@ import assert from "node:assert/strict";
 const home = mkdtempSync(join(tmpdir(), "dpe-store-"));
 process.env.DSH_HOME = home; // ← 必须在 import store 之前
 const store = await import("../src/host/store.ts");
+const { previewEvictions } = await import("../src/client/utils/eviction.ts");
 const { SCHEMA_VERSION } = await import("../src/types.ts");
 
 after(() => rmSync(home, { recursive: true, force: true }));
@@ -366,8 +367,10 @@ test("标签重命名：撞上该条已有的标签必须去重（不得写出�
 // ─────────────────────────────────────────────────────────────────────────────
 test("淘汰：N5 未超限不删；N6 aiRefined=0 优先于更旧的 aiRefined=1", async () => {
   const total = store.listPrompts().length;
-  assert.deepEqual(store.enforceMaxCount(total + 50), [], "N5：未超限必须一条都不删");
-  assert.equal(store.listPrompts().length, total);
+  const under = store.createPromptWithEvictions({ title: "未超限新增", body: "n" }, total + 50, []);
+  assert.ok(under, "未超限：创建事务必须成功");
+  assert.deepEqual(under.evicted, [], "N5：未超限必须一条都不删");
+  assert.equal(store.listPrompts().length, total + 1);
 
   // 构造唯一的受控数据集：A 未使用但已 AI 优化；B 较新且被使用过
   for (const p of store.listPrompts()) store.deletePrompt(p.id);
@@ -380,18 +383,22 @@ test("淘汰：N5 未超限不删；N6 aiRefined=0 优先于更旧的 aiRefined=
   const B = store.createPrompt({ title: "B 未优化", body: "b" });
   store.recordUsage(B.id);
 
-  const evicted = store.enforceMaxCount(1);
+  const predicted = previewEvictions(store.listPrompts(), 2, 1).map((p) => p.id);
+  assert.deepEqual(predicted, [B.id], "预演：aiRefined=0 的 B 必须先被淘汰");
+  const created = store.createPromptWithEvictions({ title: "新增", body: "c" }, 2, predicted);
+  assert.ok(created, "批准的受害者名单必须与宿主事务内的计算一致");
   assert.deepEqual(
-    evicted,
+    created.evicted,
     [B.id],
     "N6：aiRefined=0 的行必须先被淘汰——即使它比 aiRefined=1 的行更新（规格 §4.4，非上游的 usageCount 升序）",
   );
   assert.ok(store.getPrompt(A.id), "aiRefined=1 的行不得被提前淘汰");
   assert.equal(store.getPrompt(B.id), undefined);
+  assert.ok(store.getPrompt(created.prompt.id), "本次新增的条目必须存活");
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 淘汰的孤儿标签清理（D-P6-6 / R37 / R46）：与 enforceMaxCount 同事务、只清本次受害者引用过的
+// 淘汰的孤儿标签清理（D-P6-6 / R37 / R46）：与 createPromptWithEvictions 同事务、只清本次受害者引用过的
 // 标签、不越界到软删除路径
 // ─────────────────────────────────────────────────────────────────────────────
 test("淘汰同事务清理孤儿标签：受害者引用过的 count===0 被清掉，仍被引用的不被误删", () => {
@@ -409,8 +416,11 @@ test("淘汰同事务清理孤儿标签：受害者引用过的 count===0 被清
   assert.ok(before, "构造前提：孤儿候选标签必须已在字典表");
   assert.equal(before.count, 1);
 
-  const evicted = store.enforceMaxCount(1);
-  assert.deepEqual(evicted, [doomed.id], "aiRefined=0 的 doomed 必须先被淘汰");
+  const predicted = previewEvictions(store.listPrompts(), 2, 1).map((p) => p.id);
+  assert.deepEqual(predicted, [doomed.id], "aiRefined=0 的 doomed 必须先被淘汰");
+  const created = store.createPromptWithEvictions({ title: "新增", body: "n" }, 2, predicted);
+  assert.ok(created, "批准的受害者名单必须与宿主事务内的计算一致");
+  assert.deepEqual(created.evicted, [doomed.id], "aiRefined=0 的 doomed 必须先被淘汰");
 
   assert.ok(
     !store.listTags().some((t) => t.name === "孤儿候选"),
@@ -447,8 +457,11 @@ test("淘汰同事务清理孤儿标签：受害者引用过的 count===0 被清
     const keeper = store.createPrompt({ title: "必须保留", body: "k", tags: ["在用候选"] });
     store.updatePrompt(keeper.id, { body: "k2" }, { aiWriteBack: true }); // aiRefined=1 → 排序在后
 
-    const evicted = store.enforceMaxCount(1);
-    assert.deepEqual(evicted, [doomed.id], "构造前提：本次只淘汰 doomed 一条");
+    const predicted = previewEvictions(store.listPrompts(), 2, 1).map((p) => p.id);
+    assert.deepEqual(predicted, [doomed.id], "构造前提：本次只淘汰 doomed 一条");
+    const created = store.createPromptWithEvictions({ title: "新增", body: "n" }, 2, predicted);
+    assert.ok(created, "批准的受害者名单必须与宿主事务内的计算一致");
+    assert.deepEqual(created.evicted, [doomed.id], "构造前提：本次只淘汰 doomed 一条");
 
     assert.ok(
       !store.listTags().some((t) => t.name === "受害者标签"),

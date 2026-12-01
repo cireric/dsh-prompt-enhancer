@@ -10,7 +10,7 @@
  *   3. 用户取消 → `{ ok: false, reason: "cancelled" }`：**不创建、不留半成品、不渲染成错误**；
  *   4. 同意或无需淘汰 → `api.createPrompt` → 成功后 `notifyDataChanged()` → `{ ok: true, … }`；
  *   5. **淘汰者的 per-prompt meta 由本层清**（T7 ①）：被超限淘汰的提示词**不进回收站**（宿主
- *      `store.enforceMaxCount` 直接 `DELETE FROM prompts`）⇒ 它的键**没有第二个清理点**，
+ *      `store.createPromptWithEvictions` 直接 `DELETE FROM prompts`）⇒ 它的键**没有第二个清理点**，
  *      `pl:refined-dir:<id>` / `pl:skill-descriptor:<id>` 会永久残留；
  *   6. `api` 抛错**照旧上抛**（调用方已有失败分支，本层不吞——全局硬约束 15）。
  *
@@ -44,7 +44,7 @@ export async function createFromCapture(input: CaptureInput): Promise<CaptureOut
   //    呈现可读原因），**不得**按快照里的默认上限继续。
   //
   //    为什么这是承重的：宿主真实上限（如 20）低于快照默认值（300）时，`previewEvictions` 得到**空**
-  //    受害者 ⇒ 跳过二次确认 ⇒ 宿主 `store.enforceMaxCount` **静默淘汰**，且**不可逆**（被淘汰的行
+  //    受害者 ⇒ 跳过二次确认 ⇒ 宿主 `store.createPromptWithEvictions` **静默淘汰**，且**不可逆**（被淘汰的行
   //    不进回收站）。改造前这里读的是**宿主设置路由**（`GET /settings`）——读失败即**抛出**
   //    （失败**关闭**、可见报错）；改读快照后，快照拿不到真值时会用默认值顶上，于是同一场景从
   //    「可见报错」退化成「静默数据损失」。
@@ -63,7 +63,7 @@ export async function createFromCapture(input: CaptureInput): Promise<CaptureOut
   //    （它要的是「此刻生效的上限」，不是一份需要跟随重渲染的快照）。
   const prompts = await api.listPrompts();
 
-  // 2) 预演「再新增 1 条」的受害者；排序键与 store.enforceMaxCount 同源。
+  // 2) 预演「再新增 1 条」的受害者；排序键与 store.createPromptWithEvictions 同源。
   const victims = previewEvictions(prompts, settings.maxPromptCount, 1);
   if (victims.length > 0) {
     const approved = await requestConfirm({

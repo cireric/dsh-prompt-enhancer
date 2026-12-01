@@ -939,7 +939,7 @@ export function importPrompts(input: unknown, options: { confirm?: boolean } = {
  * 既有孤儿标签，这个 workaround 本身就是气味）。全库清理交给标签页已有的「清理无用标签」按钮
  * （R37，逐个走既有 `DELETE /tags/:name`，由用户显式触发）。
  *
- * **只被 `enforceMaxCount` 在淘汰事务内调用**——软删除（进回收站）刻意**不**清标签：那条路要能
+ * **只被 `deleteEvictionVictims` 在淘汰事务内调用**——软删除（进回收站）刻意**不**清标签：那条路要能
  * 「恢复后标签仍在」。用传入的连接（与淘汰同一事务），不经 `getDb()` 重入。
  */
 function pruneOrphanTags(cur: DatabaseSync, candidateNames: Iterable<string>): void {
@@ -954,16 +954,6 @@ function pruneOrphanTags(cur: DatabaseSync, candidateNames: Iterable<string>): v
   for (const name of candidates) {
     if (!used.has(name)) cur.prepare("DELETE FROM tags WHERE name = ?").run(name);
   }
-}
-
-/** 删除超出上限的条目，且可豁免指定 ID。 */
-export function enforceMaxCount(maxCount: number, options: { exceptId?: string } = {}): string[] {
-  const cur = getDb();
-  return inTransaction(cur, () => {
-    const all = selectAllPrompts().map(rowToPrompt);
-    const candidates = all.filter(({ id }) => id !== options.exceptId);
-    return deleteEvictionVictims(cur, selectEvictions(candidates, all.length - maxCount));
-  });
 }
 
 function deleteEvictionVictims(cur: DatabaseSync, victims: readonly Prompt[]): string[] {

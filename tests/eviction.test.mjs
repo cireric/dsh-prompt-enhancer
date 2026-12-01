@@ -1,15 +1,15 @@
 /**
  * 淘汰预检的「真实序列对照」（§13.9 四 / T4 约束 E、T8 约束 C/R45b）：`previewEvictions` 与宿主
- * `store.enforceMaxCount` 必须**逐 id 相等**，且**刚保存的那一条必须存活**。
+ * `store.createPromptWithEvictions` 的实际淘汰必须**逐 id 相等**，且**刚保存的那一条必须存活**。
  *
  * 隔离：本文件在自己的进程里把 `DSH_HOME` 指向临时目录后再 import store
  * （与 tests/store.test.mjs 同一手法，生产代码无 test-only API）。
  *
  * ⚠️ **对照口径（T8/R45b 订正）**：复刻 `POST /prompts` 的**真实调用序**——
  *   ① `listPrompts()` 取插入前集合 → ② `previewEvictions(before, max, 1)` 预演
- *   → ③ **真的插入**一条新项（`createPrompt`）→ ④ **真的** `enforceMaxCount(max, { exceptId: created.id })`。
+ *   → ③ **真的**走 `createPromptWithEvictions`：插入新项与物理删除在同一事务里完成。
  *
- * **旧口径已废止**：`previewEvictions(prompts, max, incoming) ≡ enforceMaxCount(max - incoming)`
+ * **旧口径已废止**：`previewEvictions(prompts, max, incoming) ≡ createPromptWithEvictions(max, incoming)`
  * 把「在插入**前**集合上降低上限」当成了「先插入、再按 max 淘汰」的等价物——两者在**候选集合**上
  * 根本不同：宿主读到的是插入**后**的集合（含新项），而新项的键
  * `(aiRefined=false, lastUsedAt=0)` 是候选最小元，于是旧实现必然淘汰**刚保存的那条**，
@@ -77,7 +77,7 @@ async function buildDataset() {
  * 复刻 `POST /prompts` 的**真实调用序**（T8/R45b）：
  *   ① `listPrompts()`（= 客户端预演看到的集合与顺序）→ ② `previewEvictions(before, max, 1)`
  *   → ③ **真的插入**一条新项（`createPrompt`，键恒为 `aiRefined=false / lastUsedAt=0`）
- *   → ④ **真的** `enforceMaxCount(max, { exceptId: created.id })`。
+ *   → ④ **真的** `createPromptWithEvictions(max, predicted)`：插入与淘汰同事务。
  *
  * `predicted` = 二次确认框会列出的受害者；`actual` = 宿主真正物理删除的 id（按淘汰次序）。
  * 新项**不豁免**时 ④ 必然先删它自己 —— 这正是 D-1 的复现路径。
@@ -85,9 +85,13 @@ async function buildDataset() {
 function saveThroughRoute(maxCount) {
   const before = store.listPrompts();
   const predicted = previewEvictions(before, maxCount, 1).map((p) => p.id);
-  const created = store.createPrompt({ title: "刚刚保存的一条", body: "new" });
-  const actual = store.enforceMaxCount(maxCount, { exceptId: created.id });
-  return { before, predicted, actual, created };
+  const result = store.createPromptWithEvictions(
+    { title: "刚刚保存的一条", body: "new" },
+    maxCount,
+    predicted,
+  );
+  assert.ok(result, "批准的受害者名单必须与宿主事务内的计算一致");
+  return { before, predicted, actual: result.evicted, created: result.prompt };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -132,9 +136,12 @@ test("未超限：length + incoming <= maxCount 时预演为空，真实淘汰�
   const before = store.listPrompts();
 
   assert.deepEqual(previewEvictions(before, before.length + 1, 1), [], "未超限必须空结果");
-  // 恰好等于上限时，未超限的判定与 exceptId 无关（`all.length <= maxCount` 先短路），故这里不传 options。
-  assert.deepEqual(store.enforceMaxCount(before.length), [], "对照：该情形下真实淘汰也必须为空");
-  assert.equal(store.listPrompts().length, before.length, "一条都不许删");
+  const result = store.createPromptWithEvictions(
+    { title: "未超限新增", body: "n" }, before.length + 1, [],
+  );
+  assert.ok(result, "未超限：创建事务必须成功");
+  assert.deepEqual(result.evicted, [], "对照：该情形下真实淘汰也必须为空");
+  assert.equal(store.listPrompts().length, before.length + 1, "一条都不许删");
 
   // 边界：恰好等于上限时，再新增 1 条就会触发淘汰 → 预检必须报出 1 名受害者
   assert.equal(previewEvictions(before, before.length, 1).length, 1, "length === maxCount 时必须预演出 1 名受害者");
@@ -196,7 +203,7 @@ test("不改动入参：previewEvictions 不得就地排序调用方给的数组
 // 修复轮 1（评审阻断项）：客户端读到的顺序 ≠ 存储层的行序
 //
 // 客户端读 `GET /prompts`（api.listPrompts 不传 sort → 宿主的 default 排序 = 最新优先），
-// 而 `enforceMaxCount` 读 `selectAllPrompts()`（无 ORDER BY = 插入序）。同一集合、**不同顺序**：
+// 而 `createPromptWithEvictions` 读 `selectAllPrompts()`（无 ORDER BY = 插入序）。同一集合、**不同顺序**：
 // 键并列时排序稳定性只会各自保持输入序，两端就会给出不同的受害者（实测：弹窗报最新的一条、
 // 实际物理删除最旧的一条）。下面三组用例分别锁住「复现场景 / ≥4 条并列 / createdAt 也并列」。
 // ─────────────────────────────────────────────────────────────────────────────

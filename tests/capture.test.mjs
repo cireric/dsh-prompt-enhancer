@@ -205,7 +205,7 @@ test("出口 2 超限：弹确认，detail 逐字等于预演出的受害者标�
     routes({
       prompts,
       settings,
-      // 宿主回执里的 evicted 是**被物理删除的 id 列表**（store.enforceMaxCount 的返回值），不是标题。
+      // 宿主回执里的 evicted 是**被物理删除的 id 列表**（store.createPromptWithEvictions 的返回值），不是标题。
       create: () => jsonRes({ ok: true, data: { prompt: created, evicted: [prompts[0].id] } }),
     }),
   );
@@ -440,7 +440,7 @@ test("出口 6（重要-4）：一条 DELETE 永远挂着，保存反馈照样�
 //
 // 缺陷形态（改造后回归出来的「失败开放」）：淘汰预检读 `getSettingsSnapshot()`，快照拿不到真值时
 // 按默认值（`maxPromptCount: 300`）顶上 ⇒ 宿主真实上限更低（如 20）时 `previewEvictions` 得到**空**
-// 受害者 ⇒ 跳过二次确认 ⇒ 宿主 `enforceMaxCount` **静默淘汰**，且不可逆（淘汰者不进回收站）。
+// 受害者 ⇒ 跳过二次确认 ⇒ 宿主 `createPromptWithEvictions` **静默淘汰**，且不可逆（淘汰者不进回收站）。
 // 改造前是 `await api.getSettings()`：读失败即抛出（失败关闭 + 可见报错）——下面两条正负成对复原
 // 那一性质，负条在「无闸门 / 按默认值继续」的写法下必红。
 
