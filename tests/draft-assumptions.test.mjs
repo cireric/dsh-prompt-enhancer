@@ -52,7 +52,7 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
       yield { type: "finish", reason: { kind: "stop" } };
     },
   });
-  assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: true, draft: complete });
+  assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: true, value: complete });
   assert.equal(calls.length, 2);
   assert.ok(calls[0].system.includes("assumptions 引用正文中说明关键假设的原句，不另写同义说明"));
   assert.ok(calls[0].system.includes("assumptions、missingInputs 和 toVerify 的每条必须逐字包含在 body"));

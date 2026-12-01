@@ -535,13 +535,9 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       // 此前的 `body.withSummary === true` 变体已删（审查 #9）：唯一发送方 `client/utils/api.ts`
       // 恒传 false，那条分支连同它的 Core 在客户端不可达（死代码）；用途摘要由 `/ai/refine`
       // 的 summary 字段提供，UI 走的就是那条。
-      const outcome = await ai.polishPromptBodyCore(text, getSettings(), opts).then((core) =>
-        core.ok
-          ? { ok: true as const, data: { polished: core.polished } }
-          : { ok: false as const, code: core.code, detail: core.detail },
-      );
+      const outcome = await ai.polishPromptBodyCore(text, getSettings(), opts);
       if (!outcome.ok) return failAi(res, outcome, trace);
-      return ok(res, outcome.data);
+      return ok(res, outcome.value);
     },
   },
   {
@@ -558,7 +554,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       }
       const checked = await ai.checkPromptCore(text, getSettings(), trace, signal, draftContext);
       if (!checked.ok) return failAi(res, checked, trace);
-      return ok(res, checked.report);
+      return ok(res, checked.value);
     },
   },
   {
@@ -582,7 +578,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       if (!request) return fail(res, 400, "起草参数格式不正确");
       const result = await ai.draftPromptCore(request, getSettings(), trace, signal);
       if (!result.ok) return failAi(res, result, trace);
-      return ok(res, result.draft);
+      return ok(res, result.value);
     },
   },
   {
@@ -606,7 +602,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       const existingTags = store.listTags().map((t) => t.name);
       const refined = await ai.refinePromptCore(text, getSettings(), existingTags, { trace, signal });
       if (!refined.ok) return failAi(res, refined, trace);
-      return ok(res, refined.refined);
+      return ok(res, refined.value);
     },
   },
   {
@@ -629,9 +625,8 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         trace,
         signal,
       );
-      return "desc" in result
-        ? ok(res, result.desc)
-        : failAi(res, { code: result.fail }, trace);
+      if (!result.ok) return failAi(res, result, trace);
+      return ok(res, result.value);
     },
   },
 

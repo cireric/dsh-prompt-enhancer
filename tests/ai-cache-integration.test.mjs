@@ -70,7 +70,7 @@ test("缓存命中：同输入第二次润色零模型调用、结果一致", as
   ai.registerLlm(fake.runtime);
   const first = await ai.polishPromptBodyCore("草稿", settings);
   const second = await ai.polishPromptBodyCore("草稿", settings);
-  assert.deepEqual(first, { ok: true, polished: "润色稿 A" });
+  assert.deepEqual(first, { ok: true, value: { polished: "润色稿 A" } });
   assert.deepEqual(second, first, "命中缓存返回同一结果");
   assert.equal(fake.calls, 1, "第二次调用必须命中缓存（0 次模型调用）");
 });
@@ -91,7 +91,7 @@ test("键含 route 维度：换候选路由不命中旧缓存", async () => {
   ai.registerLlm(fakeB.runtime); // registerLlm 顺带清路由缓存
   ai.clearRouteCache();
   const second = await ai.polishPromptBodyCore("草稿", settings);
-  assert.deepEqual(second, { ok: true, polished: "B 的润色稿" }, "route 不同 ⇒ 不得命中 A 的缓存");
+  assert.deepEqual(second, { ok: true, value: { polished: "B 的润色稿" } }, "route 不同 ⇒ 不得命中 A 的缓存");
   assert.equal(fakeB.calls, 1, "换路由后必须真实调用");
 });
 
@@ -107,7 +107,7 @@ test("失败不入缓存：失败后再次调用 = 再次真实调用（拿到�
   const first = await ai.polishPromptBodyCore("草稿", settings);
   assert.equal(first.ok, false);
   const second = await ai.polishPromptBodyCore("草稿", settings);
-  assert.deepEqual(second, { ok: true, polished: "失败后的成功稿" }, "失败不入缓存 ⇒ 第二次调用真实执行并成功");
+  assert.deepEqual(second, { ok: true, value: { polished: "失败后的成功稿" } }, "失败不入缓存 ⇒ 第二次调用真实执行并成功");
   assert.equal(fake.calls, 3, "2（首调含重试）+ 1（第二次调用）= 3 次模型调用");
 });
 
@@ -149,7 +149,7 @@ test("技能描述符：每轮恰一次模型调用（重试预算与文档一�
   ai.registerLlm(descFake.runtime);
   const prompt = { title: "t", body: "正文" };
   const r = await ai.generateSkillDescriptor(prompt, settings);
-  assert.ok(r.desc, "成功路径应产出描述符");
+  assert.ok(r.ok && r.value, "成功路径应产出描述符");
   assert.equal(descFake.calls, 1, "首轮成功 = 恰好 1 次模型调用（旧实现叠加诊断重试会变多）");
 });
 
@@ -161,7 +161,8 @@ test("技能描述符：全部轮次超时 → 最终 code = timeout（映射无
   ]);
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings);
-  assert.deepEqual(r, { fail: "timeout" }, "全部轮次超时必须报 timeout");
+  assert.equal(r.code, "timeout");
+  assert.ok(r.ok === false, "全部轮次超时必须报 timeout");
 });
 
 test("技能描述符：第 1 轮空输出 + 第 2 轮超时 → 最终 code = timeout（最后轮次优先，不掩码）", async () => {
@@ -172,7 +173,8 @@ test("技能描述符：第 1 轮空输出 + 第 2 轮超时 → 最终 code = t
   ]);
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings);
-  assert.deepEqual(r, { fail: "timeout" }, "最后轮次的失败形态决定最终 code");
+  assert.equal(r.code, "timeout");
+  assert.ok(r.ok === false, "最后轮次的失败形态决定最终 code");
 });
 
 test("技能描述符：全部轮次空输出 → 最终 code = empty-output（原有归并保留）", async () => {
@@ -183,7 +185,7 @@ test("技能描述符：全部轮次空输出 → 最终 code = empty-output（�
   ]);
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings);
-  assert.deepEqual(r, { fail: "empty-output" });
+  assert.equal(r.code, "empty-output");
 });
 test("技能描述符：解析失败轮不叠加诊断重试（每轮恰一次模型调用）", async () => {
   const descFake = countingRuntime([
@@ -192,7 +194,8 @@ test("技能描述符：解析失败轮不叠加诊断重试（每轮恰一次�
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings);
   assert.equal(descFake.calls, 3, "3 轮循环 = 恰 3 次模型调用（叠加诊断重试会到 6）");
-  assert.deepEqual(r, { fail: "schema-mismatch" }, "拿到文本但解析不出 name → schema-mismatch（映射无损）");
+  assert.equal(r.code, "schema-mismatch");
+  assert.ok(r.ok === false, "拿到文本但解析不出 name → schema-mismatch（映射无损）");
 });
 test("技能描述符：全部轮次失败 → 恰 3 次模型调用（重试预算与文档一致，不叠加诊断重试）", async () => {
   const descFake = countingRuntime([
@@ -201,7 +204,7 @@ test("技能描述符：全部轮次失败 → 恰 3 次模型调用（重试预
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings);
   assert.equal(descFake.calls, 3, "3 轮循环 = 恰 3 次模型调用（旧实现叠加诊断重试会到 6）");
-  assert.deepEqual(r, { fail: "timeout" });
+  assert.equal(r.code, "timeout");
 });
 
 // ── 阶段 5 · 模型候选验收 ────────────────────────────────────────────────
@@ -215,7 +218,7 @@ test("阶段 5：无效文本不被记作 candidate-accepted（内容验收在�
   ai.registerLlm(descFake.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings,
     startAiBudget(), (event, fields) => events.push({ event, ...fields }));
-  assert.deepEqual(r, { fail: "schema-mismatch" });
+  assert.equal(r.code, "schema-mismatch");
   assert.equal(events.filter((e) => e.event === "candidate-accepted").length, 0,
     "内容不合格的候选不得记为 candidate-accepted（旧实现在 parse 前就记了）");
   assert.ok(events.some((e) => e.event === "candidate-rejected" && e.code === "schema-mismatch"),
@@ -238,7 +241,7 @@ test("技能描述符：内容拒绝后同轮采用备选，成功验收只记�
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" },
     { aiProvider: "primary", aiModel: "chat" }, startAiBudget(),
     (event, fields) => events.push({ event, ...fields }));
-  assert.deepEqual(r, { desc: { name: "skill-ok", description: "d", whenToUse: undefined } });
+  assert.deepEqual(r, { ok: true, value: { name: "skill-ok", description: "d", whenToUse: undefined } });
   assert.deepEqual(calls, ["primary", "backup"]);
   assert.equal(events.filter((e) => e.event === "validation-end" && e.result === "descriptor").length, 1,
     "成功的描述符只能记录一次验收完成");
@@ -257,9 +260,9 @@ test("回退结果可返回，但无法遮蔽配置模型恢复后的结果", as
     },
   });
   const config = { aiProvider: "primary", aiModel: "chat" };
-  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, polished: "backup" });
+  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, value: { polished: "backup" } });
   primaryHealthy = true;
-  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, polished: "primary" });
-  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, polished: "primary" });
+  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, value: { polished: "primary" } });
+  assert.deepEqual(await ai.polishPromptBodyCore("草稿", config), { ok: true, value: { polished: "primary" } });
   assert.deepEqual(calls, ["primary", "backup", "primary"]);
 });

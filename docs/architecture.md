@@ -78,6 +78,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 
 | 面 | 行为与源码入口 |
 |---|---|
+| 结果形态 | 六项能力统一返回 `AiOutcome<wire payload>`：`{ ok: true, value }` 或 `{ ok: false, code, detail? }`；路由只做失败映射与 `ok(res, value)`，HTTP `data` 形状不变。 |
 | 候选发现 | [ai-execution.ts](../src/host/ai-execution.ts) 的候选执行实例先尝试显式设置的 provider/model，不要求它出现在目录里。自动选择或回退时按宿主顺序惰性查询，每个 provider 取一个模型（优先 ID 含 `chat` 或 `deepseek`，否则取第一个），目录缓存 30s（实例私有）。 |
 | 调用与取消 | 能力层只调 [ai-execution.ts](../src/host/ai-execution.ts) 的 `run(请求, 验收, 策略)`；实现里通过进程内串行锁运行单次尝试，每次上限取单次配额与排队后剩余预算的较小值。[AiBudget](../src/host/ai-budget.ts) 覆盖目录、模型元数据、排队、流式调用和重试。到期或取消会停止请求等待与后续尝试；底层流何时释放锁取决于宿主对取消信号的响应。上限见 D10，结构化输出设置见 D21，模块形状见 D43。 |
 | 候选验收与重试 | 传输成功且能力验收器通过后才记录 `candidate-accepted`；否则记录 `candidate-rejected` 并继续候选。策略允许时再跑一轮诊断重试：纯文本追加诊断，JSON 请求增加 `retryDiagnosis` 字段。技能描述符最多三轮，不注入诊断。错误码由 [ai-errors.ts](../src/host/ai-errors.ts) 定义，失败结果带 `detail?`（仅开发诊断），界面按 code 映射 i18n。 |
@@ -150,6 +151,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D46 | **HTTP 传输与端点分离**：`http.ts` 只管发请求、解信封、抛 `ApiError`（`request({ method, path, body?, signal?, timeoutMs?, probe?, cache? })`）；`api.ts` 只声明端点。wire 类型（`SkillDescriptor` / `AiSelectable` / `SkillExportReceipt` / `PromptPayload`）收进 `types.ts`，宿主与客户端 type-only 共享；读取端点的 `contentVersion` 在类型上必填（wire 恒有，路由 `versioned()` 补齐）。 | 本文 §4.1、[`http.ts`](../src/client/utils/http.ts)、[`http.test.mjs`](../tests/http.test.mjs) |
 | D47 | **store 的纯策略外移**：`sortPrompts`（`prompt-sort.ts`，`now` 可注入）、`validateBackup`（`backup-schema.ts`，错误文案逐字保留）、`welcomePrompt`（`prompt-seed.ts`，只构造）搬出 `store.ts`；store 仍是提示词/回收站/标签/meta/技能归属与淘汰执行的唯一事务所有者。失败约定的统一不在本决策内，另单处理。 | 本文 §3、[`prompt-sort.ts`](../src/host/prompt-sort.ts)、[`backup-schema.ts`](../src/host/backup-schema.ts)、[`prompt-seed.ts`](../src/host/prompt-seed.ts) |
 | D48 | **store 写失败统一**：单条写失败一律抛 `StoreError(code, message)`；路由 `failStore` 把 `not-found` / `conflict` / `invalid` / `in-use` / `eviction-changed` 映射为 404 / 409 / 400 / 400 / 409，message 仍由 store 提供。批量/计数操作保持返回条数（0 合法）；读未命中仍 `undefined`；`PromptConflict` 删除。成功形态不变。 | 本文 §3、[`store.ts`](../src/host/store.ts)、[`routes.ts`](../src/host/routes.ts) |
+| D49 | **能力结果统一**：六项能力返回 `AiOutcome<T>`，`value` 即 wire payload（`{polished}` / `AiRefineResult` / `PromptCheckResult` / `PromptCheckRevision` / `PromptDraftResult` / `SkillDescriptor`）；路由只做失败映射与 `ok(res, value)`。`PolishCoreResult` 等别名与技能描述符的 `{desc}|{fail}` 删除，HTTP data 形状逐字不变。 | 本文 §5、[`ai.ts`](../src/host/ai.ts)、[`routes.ts`](../src/host/routes.ts) |
 
 ---
 

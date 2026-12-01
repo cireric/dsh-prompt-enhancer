@@ -124,7 +124,7 @@ test("R1 润色：重试诊断必须是纯文本口径（不得出现 JSON 字�
   ai.registerLlm(cap.runtime);
   const r = await ai.polishPromptBodyCore("草稿", settings);
 
-  assert.deepEqual(r, { ok: true, polished: "润色稿A" });
+  assert.deepEqual(r, { ok: true, value: { polished: "润色稿A" } });
   assert.equal(cap.messages.length, 2, "首试 + 一次重试");
   assert.ok(!cap.messages[0].includes("上一次尝试失败"), "首试不得携带诊断");
   assert.ok(!/JSON/i.test(cap.messages[1]), "润色的重试诊断不得出现 JSON 字样（会与 system 的「直接输出正文」冲突）");
@@ -142,7 +142,7 @@ test("R1 回归：一键完善的诊断仍要求 JSON（不得被润色的口径
   const r = await ai.refinePromptCore("草稿", settings, []);
 
   assert.equal(r.ok, true, "重试成功后一键完善必须整体成功");
-  assert.equal(r.refined.body, "完善稿");
+  assert.equal(r.value.body, "完善稿");
   assert.equal(cap.messages.length, 2);
   const retry = JSON.parse(cap.messages[1]);
   assert.equal(retry.body, "草稿");
@@ -167,7 +167,8 @@ test("R3 预算耗尽：技能描述符的 3 轮循环同样不发请求", async
   ai.registerLlm(cap.runtime);
   const r = await ai.generateSkillDescriptor({ title: "t", body: "正文" }, settings, budgetMod.startAiBudget(0));
 
-  assert.deepEqual(r, { fail: "timeout" });
+  assert.equal(r.code, "timeout");
+  assert.equal(r.ok, false);
   assert.equal(cap.calls, 0);
 });
 
@@ -186,7 +187,7 @@ test("可用的配置模型无需等待未使用的回退目录", { timeout: 500
   });
 
   const result = await ai.polishPromptBodyCore("草稿", { aiProvider: "fake", aiModel: "fake-chat" });
-  assert.deepEqual(result, { ok: true, polished: "润色稿" });
+  assert.deepEqual(result, { ok: true, value: { polished: "润色稿" } });
   assert.ok(!calls.includes("slow"));
 });
 
@@ -205,7 +206,7 @@ test("冷目录访问消耗总预算，迟到目录不写入缓存", { timeout: 
   assert.equal(cap.calls, 0);
   catalog.resolve([{ id: "stale-model" }]);
   await new Promise((done) => setImmediate(done));
-  assert.deepEqual(await ai.polishPromptBodyCore("草稿", settings), { ok: true, polished: "润色稿" });
+  assert.deepEqual(await ai.polishPromptBodyCore("草稿", settings), { ok: true, value: { polished: "润色稿" } });
   assert.equal(lookups, 2);
 });
 
@@ -254,7 +255,7 @@ test("润色拒绝截断输出和清洗后的空文本，再保留指令及原�
     ...cap.runtime,
     listProviders: () => [{ id: "first" }, { id: "second" }],
   });
-  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, polished: body });
+  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, value: { polished: body } });
   assert.equal(cap.calls, 3);
   assert.match(cap.messages[2], /empty-output/);
 });
@@ -266,7 +267,7 @@ test("润色不能改写或删除原占位符", async () => {
     [body, STOP],
   ]);
   ai.registerLlm(cap.runtime);
-  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, polished: body });
+  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, value: { polished: body } });
   assert.equal(cap.calls, 2);
 });
 
@@ -277,7 +278,7 @@ test("润色保留明确命令和执行限制，缺失则进入诊断重试", as
     [body, STOP],
   ]);
   ai.registerLlm(cap.runtime);
-  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, polished: body });
+  assert.deepEqual(await ai.polishPromptBodyCore(body, settings), { ok: true, value: { polished: body } });
   assert.equal(cap.calls, 2);
 });
 
@@ -293,7 +294,7 @@ for (const [label, invalid] of [
   test(`增强拒绝缺少${label}的结果`, async () => {
     const cap = capturingRuntime([[JSON.stringify(invalid), STOP], [JSON.stringify(completeTemplate), STOP]]);
     ai.registerLlm(cap.runtime);
-    assert.deepEqual(await ai.refinePromptCore(originalTemplate, settings), { ok: true, refined: completeTemplate });
+    assert.deepEqual(await ai.refinePromptCore(originalTemplate, settings), { ok: true, value: completeTemplate });
     assert.equal(cap.calls, 2);
     assert.match(JSON.parse(cap.messages[1]).retryDiagnosis, /schema-mismatch/);
   });

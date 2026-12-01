@@ -37,9 +37,8 @@ import { startAiBudget, type AiBudget } from "./ai-budget.ts";
 import { safeErrorCode, type ReviewTrace } from "./review-trace.ts";
 import {
   attemptFailure,
-  type AiErrorCode,
   type AiFailure,
-  type AiFailureResult,
+  type AiOutcome,
 } from "./ai-errors.ts";
 import { waitForSignal } from "./abort.ts";
 import { readJsonObject } from "./structured-output.ts";
@@ -59,20 +58,7 @@ import type {
 
 export type { AiRoute };
 
-/** 技能描述符生成结果：失败形态 = 全码契约（T3 映射无损——超时轮报 timeout、路由失败报 route）。 */
-export type SkillDescribeResult =
-  | { desc: SkillDescriptor }
-  | { fail: AiErrorCode };
-
 export type { AiSelectable, SkillDescriptor };
-
-/** 润色的**能力层**结果：成功带文本；失败带跨层 code（路由层负责信封，T3）。 */
-export type PolishCoreResult = { ok: true; polished: string } | AiFailureResult;
-
-/** 一键完善的**能力层**结果（`refine.ts` 的解析产物 / 失败 code）。 */
-export type RefineCoreResult = { ok: true; refined: AiRefineResult } | AiFailureResult;
-
-type CheckCoreResult = { ok: true; report: PromptCheckResult } | AiFailureResult;
 
 /** 技能描述符的轮数（策略参数，不是预算常量）。 */
 const SKILL_DESCRIBE_ATTEMPTS = 3;
@@ -281,7 +267,7 @@ export async function polishPromptBodyCore(
   body: string,
   settings: PluginSettings,
   opts?: { keepVariables?: boolean; budget?: AiBudget; trace?: ReviewTrace; signal?: AbortSignal },
-): Promise<PolishCoreResult> {
+): Promise<AiOutcome<{ polished: string }>> {
   const execution = activeExecution();
   if (!execution) return { ok: false, code: "no-llm" };
   const keepVariables = opts?.keepVariables !== false;
@@ -313,7 +299,7 @@ export async function polishPromptBodyCore(
     { preset: "text" },
     { budget: opts?.budget, trace: opts?.trace, signal: opts?.signal },
   );
-  return outcome.ok ? { ok: true, polished: outcome.value } : outcome;
+  return outcome.ok ? { ok: true, value: { polished: outcome.value } } : outcome;
 }
 
 // ── 能力 2：一键完善 ───────────────────────────────────────────────────────
@@ -328,7 +314,7 @@ export async function refinePromptCore(
   settings: PluginSettings,
   existingTags: string[] = [],
   opts: { budget?: AiBudget; trace?: ReviewTrace; signal?: AbortSignal } = {},
-): Promise<RefineCoreResult> {
+): Promise<AiOutcome<AiRefineResult>> {
   const execution = activeExecution();
   if (!execution) return { ok: false, code: "no-llm" };
   const existingVars = extractVariables(body);
@@ -340,7 +326,7 @@ export async function refinePromptCore(
     { preset: "structured" },
     opts,
   );
-  return outcome.ok ? { ok: true, refined: outcome.value } : outcome;
+  return outcome;
 }
 
 const CHECK_SYSTEM = [
@@ -356,7 +342,7 @@ const CHECK_SYSTEM = [
 export async function checkPromptCore(
   body: string, settings: PluginSettings, trace?: ReviewTrace, signal?: AbortSignal,
   draftContext?: PromptDraftContext,
-): Promise<CheckCoreResult> {
+): Promise<AiOutcome<PromptCheckResult>> {
   const execution = activeExecution();
   if (!execution) return { ok: false, code: "no-llm" };
   const system = draftContext ? CHECK_SYSTEM + "\n" +
@@ -367,7 +353,7 @@ export async function checkPromptCore(
     { preset: "structured", maxTokens: 2048 },
     { trace, signal },
   );
-  return outcome.ok ? { ok: true, report: outcome.value } : outcome;
+  return outcome;
 }
 
 const CHECK_REVISION_SYSTEM = [
@@ -408,9 +394,7 @@ const DRAFT_SYSTEM = [
 
 export async function draftPromptCore(
   request: PromptDraftRequest, settings: PluginSettings, trace?: ReviewTrace, signal?: AbortSignal,
-): Promise<
-  { ok: true; draft: PromptDraftResult } | { ok: false; code: AiErrorCode }
-> {
+): Promise<AiOutcome<PromptDraftResult>> {
   const execution = activeExecution();
   if (!execution) return { ok: false, code: "no-llm" };
   const canClarify = request.answers === undefined && request.revision === undefined;
@@ -429,7 +413,7 @@ export async function draftPromptCore(
     { preset: "structured" },
     { trace, signal },
   );
-  return outcome.ok ? { ok: true, draft: outcome.value } : outcome;
+  return outcome;
 }
 
 // ── 技能描述符 ─────────────────────────────────────────────────────
@@ -461,9 +445,9 @@ export async function generateSkillDescriptor(
   budget: AiBudget = startAiBudget(),
   trace?: ReviewTrace,
   signal?: AbortSignal,
-): Promise<SkillDescribeResult> {
+): Promise<AiOutcome<SkillDescriptor>> {
   const execution = activeExecution();
-  if (!execution) return { fail: "no-llm" };
+  if (!execution) return { ok: false, code: "no-llm" };
 
   const vars = extractVariables(prompt.body);
   const system = skillSystemPrompt(vars);
@@ -486,5 +470,5 @@ export async function generateSkillDescriptor(
     { preset: "text", rounds: SKILL_DESCRIBE_ATTEMPTS, diagnosis: false, cache: false },
     { budget, trace, signal },
   );
-  return outcome.ok ? { desc: outcome.value } : { fail: outcome.code };
+  return outcome;
 }
