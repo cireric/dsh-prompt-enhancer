@@ -16,6 +16,9 @@ import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { createDatabase } from "./node-sqlite.ts";
 import { readTemplateVariables } from "../template-variables.ts";
+import { validateBackup } from "./backup-schema.ts";
+import { welcomePrompt } from "./prompt-seed.ts";
+import { sortPrompts } from "./prompt-sort.ts";
 import { dbPath } from "./paths.ts";
 import { selectEvictions } from "../eviction-order.ts";
 import { matchRank, normalizeQuery } from "../search-match.ts";
@@ -25,7 +28,6 @@ import {
   BACKUP_VERSION,
   SCHEMA_VERSION,
   clampTitle,
-  isNonnegativeSafeInteger,
   type ImportResult,
   type ImportStats,
   type ListPromptsOptions,
@@ -126,9 +128,6 @@ function migrateBackupIntegers(cur: DatabaseSync): void {
     }
   }
 }
-
-/** 新建提示词「置顶」的新鲜度窗口（默认排序用）。 */
-const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
 
 function getDb(): DatabaseSync {
   if (db) return db;
@@ -299,39 +298,7 @@ function countTagUsage(name: string): number {
 function seedDefaultPromptIfEmpty(cur: DatabaseSync): void {
   const row = cur.prepare("SELECT COUNT(*) AS c FROM prompts").get() as { c: number } | undefined;
   if ((row?.c ?? 0) > 0) return;
-
-  const now = Date.now();
-  const prompt: Prompt = {
-    id: randomUUID(),
-    title: "欢迎使用提示词增强",
-    body: [
-      "这是你保存的第一条提示词，也是本插件的上手引导。",
-      "",
-      "你可以这样使用它：",
-      "· 在输入框旁打开词库，插入 / 覆盖 / 插入并发送常用提示词；",
-      "· 输入 # 触发实时筛选，快速挑一条；",
-      "· 选中聊天里的文字，或把当前草稿一键存为提示词；",
-      "· 用 AI 优化润色正文，并随时在「原文 ↔ 优化稿」之间切换。",
-      "",
-      "也可以直接编辑这条提示词，换成你自己的内容。",
-    ].join("\n"),
-    tags: ["欢迎"],
-    aiRefined: false,
-    aiRefinedAt: 0,
-    createdAt: now,
-    updatedAt: now,
-    usageCount: 0,
-    lastUsedAt: 0,
-    skillExportedAt: 0,
-  };
-  cur.prepare(
-    `INSERT INTO prompts
-       (id, title, body, tags, summary, sourceBody, aiRefined, aiRefinedAt, createdAt, updatedAt, usageCount, lastUsedAt, skillName, skillExportedAt)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    prompt.id, prompt.title, prompt.body, tagsToJson(prompt.tags), null, null,
-    0, 0, now, now, 0, 0, null, 0,
-  );
+  insertPrompt(cur, welcomePrompt(Date.now()));
   // 播种必须**自己**把标签同步进字典表（上游同样是这么做的，也是 N7 的顺序要求）。
   syncTagsFromPrompts(cur);
 }
@@ -411,32 +378,6 @@ function inTransaction<T>(cur: DatabaseSync, work: () => T): T {
 
 // ── 排序（上游三段式语义）──────────────────────────────────────────────────
 
-function sortPrompts(prompts: Prompt[], sort: PromptSort): Prompt[] {
-  const list = [...prompts];
-  switch (sort) {
-    case "created":
-      return list.sort((a, b) => b.createdAt - a.createdAt);
-    case "updated":
-      return list.sort((a, b) => b.updatedAt - a.updatedAt);
-    case "used":
-      return list.sort((a, b) => b.usageCount - a.usageCount || b.lastUsedAt - a.lastUsedAt);
-    default: {
-      const now = Date.now();
-      const fresh = list.filter((p) => now - p.createdAt < FRESH_MS).sort((a, b) => b.createdAt - a.createdAt);
-      const freshIds = new Set(fresh.map((p) => p.id));
-      const rest = list.filter((p) => !freshIds.has(p.id));
-      const hot = rest
-        .filter((p) => p.usageCount > 0)
-        .sort((a, b) => b.usageCount - a.usageCount)
-        .slice(0, 3);
-      const hotIds = new Set(hot.map((p) => p.id));
-      const tail = rest
-        .filter((p) => !hotIds.has(p.id))
-        .sort((a, b) => b.updatedAt - a.updatedAt || b.usageCount - a.usageCount);
-      return [...fresh, ...hot, ...tail];
-    }
-  }
-}
 
 // ── meta ───────────────────────────────────────────────────────────────────
 
@@ -817,72 +758,6 @@ export function exportPrompts(ids?: string[]): PromptBackup {
   return { version: BACKUP_VERSION, exportedAt: Date.now(), prompts, tags };
 }
 
-interface ValidatedBackup {
-  prompts: Prompt[];
-  tags: Array<{ name: string; createdAt: number }>;
-}
-
-/** 校验信封：版本不符 / `prompts` 非数组 / 元素缺 `id` 或 `body` 一律拒绝（不静默跳过）。 */
-function validateBackup(input: unknown): { ok: true; value: ValidatedBackup } | { ok: false; error: string } {
-  if (typeof input !== "object" || input === null) return { ok: false, error: "备份内容不是对象" };
-  const raw = input as Record<string, unknown>;
-
-  if (raw.version !== BACKUP_VERSION) {
-    return { ok: false, error: `备份版本不匹配（期望 ${BACKUP_VERSION}，实际 ${String(raw.version)}）` };
-  }
-  if (!Array.isArray(raw.prompts)) return { ok: false, error: "备份缺少 prompts 数组" };
-
-  const prompts: Prompt[] = [];
-  const ids = new Set<string>();
-  for (const [index, item] of raw.prompts.entries()) {
-    if (typeof item !== "object" || item === null) return { ok: false, error: `第 ${index + 1} 条不是对象` };
-    const e = item as Record<string, unknown>;
-    if (typeof e.id !== "string" || !e.id) return { ok: false, error: `第 ${index + 1} 条缺少 id` };
-    if (ids.has(e.id)) return { ok: false, error: `第 ${index + 1} 条含重复的提示词 id：${e.id}` };
-    ids.add(e.id);
-    if (typeof e.body !== "string") return { ok: false, error: `第 ${index + 1} 条缺少 body` };
-    const variables = readTemplateVariables(e.variables);
-    if (e.variables !== undefined && !variables) {
-      return { ok: false, error: `第 ${index + 1} 条变量配置无效` };
-    }
-    const { updatedAt = 0, createdAt = updatedAt, aiRefinedAt = 0, usageCount = 0, lastUsedAt = 0, skillExportedAt = 0 } = e;
-    const numbers = { updatedAt, createdAt, aiRefinedAt, usageCount, lastUsedAt, skillExportedAt };
-    for (const [field, value] of Object.entries(numbers)) {
-      if (!isNonnegativeSafeInteger(value)) {
-        return { ok: false, error: `第 ${index + 1} 条的 ${field} 必须是非负安全整数` };
-      }
-    }
-    prompts.push({
-      id: e.id,
-      title: typeof e.title === "string" ? clampTitle(e.title) : "",
-      body: e.body,
-      tags: Array.isArray(e.tags) ? normalizeTags(e.tags.filter((t): t is string => typeof t === "string")) : [],
-      summary: typeof e.summary === "string" ? e.summary : undefined,
-      ...(variables?.length ? { variables } : {}),
-      sourceBody: typeof e.sourceBody === "string" ? e.sourceBody : undefined,
-      aiRefined: e.aiRefined === true || e.aiRefined === 1,
-      ...(numbers as Record<keyof typeof numbers, number>),
-      skillExportedAt: 0,
-    });
-  }
-
-  const tags: Array<{ name: string; createdAt: number }> = [];
-  if (Array.isArray(raw.tags)) {
-    for (const item of raw.tags) {
-      if (typeof item !== "object" || item === null) continue;
-      const t = item as Record<string, unknown>;
-      if (typeof t.name === "string" && t.name.trim()) {
-        const { createdAt = Date.now() } = t;
-        if (!isNonnegativeSafeInteger(createdAt)) {
-          return { ok: false, error: `标签 ${t.name.trim()} 的 createdAt 必须是非负安全整数` };
-        }
-        tags.push({ name: t.name.trim(), createdAt });
-      }
-    }
-  }
-
-  return { ok: true, value: { prompts, tags } };
-}
 
 /**
  * 导入：`confirm` 为假时**只返回预览统计**，不落库；为真时同 id 覆盖、新 id 追加。
