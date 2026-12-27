@@ -50,8 +50,7 @@ export async function createFromCapture(input: CaptureInput): Promise<CaptureOut
   //    「可见报错」退化成「静默数据损失」。
   //
   //    就绪面由 `settings-store.ts#isSettingsReady` 提供：有 scope ⇒ 宿主镜像 `status === "ready"`；
-  //    无 scope ⇒ 那次降级读**已成功落地**（失败或仍在途 ⇒ 永远不就绪）。窗口窄（无 scope 部署且
-  //    降级读失败、或有 scope 但镜像首推之前），但后果不可逆，故此处**失败关闭**。
+  //    无 scope ⇒ 当前缺失期已采纳 GET 或 PUT 返回的完整设置，否则失败关闭。
   //    `getSettingsSnapshot()` 仍照旧调用：它同时是「首次消费」那一次降级读的触发入口。
   const settings = getSettingsSnapshot();
   if (!isSettingsReady()) {

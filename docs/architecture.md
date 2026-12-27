@@ -155,6 +155,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D48 | **store 写失败统一**：单条写失败一律抛 `StoreError(code, message)`；路由 `failStore` 把 `not-found` / `conflict` / `invalid` / `in-use` / `eviction-changed` 映射为 404 / 409 / 400 / 400 / 409，message 仍由 store 提供。批量/计数操作保持返回条数（0 合法）；读未命中仍 `undefined`；`PromptConflict` 删除。成功形态不变。 | 本文 §3、[`store.ts`](../src/host/store.ts)、[`routes.ts`](../src/host/routes.ts) |
 | D49 | **能力结果统一**：六项能力返回 `AiOutcome<T>`，`value` 即 wire payload（`{polished}` / `AiRefineResult` / `PromptCheckResult` / `PromptCheckRevision` / `PromptDraftResult` / `SkillDescriptor`）；路由只做失败映射与 `ok(res, value)`。`PolishCoreResult` 等别名与技能描述符的 `{desc}|{fail}` 删除，HTTP data 形状逐字不变。 | 本文 §5、[`ai.ts`](../src/host/ai.ts)、[`routes.ts`](../src/host/routes.ts) |
 | D50 | **宿主绑定按插件实例归属**：设置读写、创建时的淘汰上限、AI 模型偏好与起草搜索只取自注册该路由的实例，缺少能力时不借用其他实例。路由卸载时，未交给宿主的设置写入返回 503；已提交的等待原宿主回执，不撤销、不转发。搜索沿用 D22，LLM 选择沿用 D30，词库仍按 `DSH_HOME` 共享。 | 本文 §4.2、`index.ts#apply`、`routes.ts#makeRoutes`、[`host-lifecycle.test.mjs`](../tests/host-lifecycle.test.mjs) |
+| D51 | **设置值与就绪状态一起发布**：切换绑定即作废此前的 HTTP 回执。表单值和状态取自同一份镜像；每个缺失期从默认值、未就绪开始，GET 至多一次。GET 和 PUT 均返回完整设置，采纳成功回执即就绪，发起更早的请求不能再覆盖它。写失败仍向调用方报错，不作废在途读取。 | 本文 §4.2、`settings-store.ts`、[`settings-store.test.mjs`](../tests/settings-store.test.mjs) |
 
 ---
 

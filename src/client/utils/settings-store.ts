@@ -57,24 +57,26 @@ let unsubscribeScope: (() => void) | undefined;
  * 故它重新武装——否则该触发点在首次尝试之后就永远是死代码。
  */
 let fallbackAttempted = false;
-/**
- * 无 scope 时那次降级读是否**已成功落地**（P8 二审 I2：失败开放回归的修复）。
- *
- * 语义是「当前快照可信」的无 scope 一半：成功采纳过 ⇒ true；**失败或仍在途 ⇒ 永远 false**
- * （本缺失期内不再重试，故真假一旦定下就不再变）。有 scope 时本标记不参与判定（权威镜像在场，
- * 就绪与否由 `getSnapshot().status` 说了算）。
- */
-let fallbackLanded = false;
-let snapshot: PluginSettings = { ...DEFAULT_SETTINGS };
+/** HTTP 按发起顺序编号；只有成功发布或切换绑定才作废更早的回执。 */
+let issued = 0;
+let published = 0;
+let snapshot = { value: normalizeSettings(DEFAULT_SETTINGS), ready: false };
 const listeners = new Set<() => void>();
 
-function emit(): void {
+function publish(value: unknown, ready: boolean): void {
+  snapshot = { value: normalizeSettings(value), ready };
   for (const listener of [...listeners]) listener();
 }
 
 function derive(): void {
-  snapshot = scope === null ? { ...DEFAULT_SETTINGS } : normalizeSettings(scope.getSnapshot().value);
-  emit();
+  const form = scope?.getSnapshot();
+  publish(form?.value, form?.status === "ready");
+}
+
+function publishFallback(request: number, value: PluginSettings): void {
+  if (request <= published) return;
+  published = request;
+  publish(value, true);
 }
 
 /**
@@ -82,21 +84,17 @@ function derive(): void {
  *
  * 触发点是**首次消费**与 `setSettingsScope(null)`——**不是模块初始化**：导入期做 I/O 会让任何
  * 只是 import 本模块的进程（单测、smoke 的假 ctx）继承一次网络副作用；而在有 `configForms`
- * 的部署里这次请求还会被 `if (scope !== null)` 直接丢弃（白跑一趟）。故改成惰性 + 至多一次。
+ * 的部署里，表单接管后这次请求的结果也会被丢弃。故改成惰性 + 至多一次。
  *
  * 失败静默回落默认值（只留一条可读 warn），**不重试、不轮询**；且必被 `then` 的拒绝分支接住
  * ——绝不产生未捕获的 rejection。
  */
 function readSettingsFallback(): void {
+  const request = ++issued;
   api.getSettings().then(
-    (value) => {
-      // 在途期间拿到了真 scope（权威镜像已接管）⇒ 丢弃这次 HTTP 结果，绝不用它盖住权威值。
-      if (scope !== null) return;
-      snapshot = normalizeSettings(value);
-      fallbackLanded = true; // 成功后快照才可信（isSettingsReady 的那一半）
-      emit();
-    },
+    (value) => publishFallback(request, value),
     (err: unknown) => {
+      if (request <= published) return;
       // 只打一行可读原因：这条降级是**预期内**的（smoke 的假 ctx 与无 configForms 的部署都走这里，
       // 计划 §7 要求每次 CI 都走到它），可见后果是界面按默认值显示。倾倒整个 error 对象会让
       // 每次 CI 多出一段堆栈、淹没真正的异常——**不要顺手把 err 整个对象加回来**。
@@ -141,16 +139,12 @@ export function setSettingsNsResolver(resolve: SettingsNsResolver | undefined): 
 export function setSettingsScope(next: ClientSettingsScope | null): void {
   unsubscribeScope?.();
   unsubscribeScope = undefined;
+  published = issued;
+  fallbackAttempted = false;
   scope = next;
   if (next !== null) unsubscribeScope = next.subscribe(derive);
   derive();
-  if (next === null) {
-    // 服务被运行时撤下 ⇒ 重新武装一次降级读（快照重新取真值）；就绪标记同时归零——上一期的
-    // 「已落地」不能替这一期担保。
-    fallbackAttempted = false;
-    fallbackLanded = false;
-    tryFallbackRead();
-  }
+  tryFallbackRead();
 }
 
 export interface ClientConfigForms {
@@ -187,18 +181,15 @@ export function bindSettingsForms(forms: ClientConfigForms): () => void {
 /** 当前快照（副本语义：调用方改它不影响 store）。**首次消费**即触发那一次降级读。 */
 export function getSettingsSnapshot(): PluginSettings {
   tryFallbackRead();
-  return { ...snapshot };
+  return { ...snapshot.value };
 }
 
 /**
  * **当前快照是否可信**（P8 二审 I2 的就绪面）：命令式消费者（落库前的淘汰预检、导入后的超限提示）
  * 必须先用它，再决定要不要把快照当成「此刻生效的设置」。
  *
- *   · 有宿主 scope ⇒ 宿主快照 `status === "ready"`。`ClientSettingsScope.getSnapshot()` 一向回
- *     `{ status, value }`，此前 value 被读、status 被丢——丢了 status 就等于把「还没就绪」的
- *     镜像当成权威值；
- *   · 无 scope ⇒ 那次**降级读是否已成功落地**。失败（或仍在途）⇒ **永远**不就绪，绝不因为
- *     快照里恰好是默认值而假装可信。
+ *   · 有宿主 scope ⇒ 与当前值同一次采样的 `status === "ready"`；
+ *   · 无 scope ⇒ 本期已采纳 GET 或 PUT 返回的完整设置。
  *
  * 为什么必须有这一面：淘汰预检此前读到的若是默认值（`maxPromptCount: 300`）而宿主真实上限更低
  * （如 20），`previewEvictions` 会得到空受害者 ⇒ **跳过二次确认** ⇒ 宿主静默淘汰，且不可逆。
@@ -211,8 +202,7 @@ export function getSettingsSnapshot(): PluginSettings {
  * `updateSettings`）触发，否则一个纯粹的就绪查询会变成 I/O 副作用。
  */
 export function isSettingsReady(): boolean {
-  if (scope !== null) return scope.getSnapshot().status === "ready";
-  return fallbackLanded;
+  return snapshot.ready;
 }
 
 /** 订阅快照替换（返回退订函数；重复退订安全）。**首次消费**即触发那一次降级读。 */
@@ -253,7 +243,6 @@ export async function updateSettings(patch: Partial<PluginSettings>): Promise<vo
     }
     return;
   }
-  const next = await api.updateSettings(patch);
-  snapshot = normalizeSettings(next);
-  emit();
+  const request = ++issued;
+  publishFallback(request, await api.updateSettings(patch));
 }

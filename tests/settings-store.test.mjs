@@ -186,7 +186,7 @@ test("settings-store：scope.set 返回 false（宿主拒绝）⇒ updateSetting
 // ── 就绪面（P8 二审 I2）───────────────────────────────────────────────────────
 //
 // 「当前快照是否可信」是命令式消费者（淘汰预检 / 导入后超限提示）按快照行事之前必须问的一句：
-// 有 scope ⇒ 看宿主镜像的 `status`（此前被整个丢掉）；无 scope ⇒ 看那次降级读有没有**成功落地**。
+// 有 scope ⇒ 看宿主镜像的 `status`（此前被整个丢掉）；无 scope ⇒ 看本期是否采纳过完整设置。
 // 两条无 scope 用例正负成对——「失败开放」的写法在反面那条必红。
 
 /** 假 scope 的 status 可变体：就绪面的唯一判据是 status，不是 value。 */
@@ -217,7 +217,7 @@ test("settings-store：无 scope + 降级读成功 ⇒ 就绪为真（快照按�
   }
 });
 
-test("settings-store：无 scope + 降级读失败 ⇒ **永远**不就绪（失败关闭，绝不拿默认值当权威）", async () => {
+test("settings-store：无 scope + 降级读失败 ⇒ 反复读取仍不就绪（失败关闭，绝不拿默认值当权威）", async () => {
   const { seen, restore } = spyWarn();
   getImpl = () => Promise.reject(new Error("模拟降级读取失败"));
   try {
@@ -234,6 +234,97 @@ test("settings-store：无 scope + 降级读失败 ⇒ **永远**不就绪（失
     getImpl = realGetSettings;
     restore();
   }
+});
+
+function controlledSettings(t) {
+  const reads = [];
+  const writes = [];
+  function request(queue) {
+    const pending = Promise.withResolvers();
+    queue.push(pending);
+    return pending.promise;
+  }
+  getImpl = () => request(reads);
+  t.mock.method(api, "updateSettings", () => request(writes));
+  t.after(() => { getImpl = realGetSettings; });
+  store.setSettingsScope(null);
+  const current = () => [store.getSettingsSnapshot().maxPromptCount, store.isSettingsReady()];
+  const events = [];
+  t.after(store.subscribeSettings(() => events.push(current())));
+  return { reads, writes, current, events };
+}
+
+test("降级 GET 失败后，完整 PUT 可建立就绪且不重读", async (t) => {
+  const { reads, writes, current, events } = controlledSettings(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  reads[0].reject(new Error("读失败"));
+  await assert.rejects(reads[0].promise, /读失败/);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.deepEqual(current(), [DEFAULT_SETTINGS.maxPromptCount, false]);
+  const saving = store.updateSettings({ panelWidth: 600 });
+  writes[0].resolve({ panelWidth: 600, maxPromptCount: 40 });
+  await saving;
+  assert.deepEqual(events, [[40, true]]);
+  assert.equal(reads.length, 1);
+});
+
+test("跨期 GET 和 PUT 不得提前放行新一期的淘汰预演", async (t) => {
+  const { reads, writes, current, events } = controlledSettings(t);
+  const saving = store.updateSettings({ maxPromptCount: 60 });
+  store.setSettingsScope(scopedWithStatus("ready"));
+  store.setSettingsScope(null);
+  events.length = 0;
+  reads[0].resolve({ maxPromptCount: 88 });
+  await reads[0].promise;
+  writes[0].resolve({ maxPromptCount: 60 });
+  await saving;
+  assert.deepEqual(current(), [DEFAULT_SETTINGS.maxPromptCount, false]);
+  assert.deepEqual(events, []);
+  assert.equal(reads.length, 2);
+  reads[1].resolve({ maxPromptCount: 44 });
+  await reads[1].promise;
+  assert.deepEqual(events, [[44, true]]);
+});
+
+test("表单接管后，降级 PUT 和 GET 均不再广播", async (t) => {
+  const { reads, writes, current, events } = controlledSettings(t);
+  const saving = store.updateSettings({ maxPromptCount: 60 });
+  const form = fakeScope();
+  form.push({ maxPromptCount: 33 });
+  store.setSettingsScope(form.scope);
+  writes[0].resolve({ maxPromptCount: 60 });
+  await saving;
+  reads[0].resolve({ maxPromptCount: 88 });
+  await reads[0].promise;
+  assert.deepEqual(current(), [33, true]);
+  assert.deepEqual(events, [[33, true]]);
+});
+
+test("完整 PUT 先返回即就绪，晚到的旧 PUT 和 GET 不能回退快照", async (t) => {
+  const { reads, writes, current, events } = controlledSettings(t);
+  const first = store.updateSettings({ maxPromptCount: 50 });
+  const second = store.updateSettings({ maxPromptCount: 60 });
+  writes[1].resolve({ maxPromptCount: 60 });
+  await second;
+  assert.deepEqual(current(), [60, true]);
+  writes[0].resolve({ maxPromptCount: 50 });
+  await first;
+  reads[0].resolve({ maxPromptCount: 88 });
+  await reads[0].promise;
+  assert.deepEqual(events, [[60, true]]);
+  assert.equal(reads.length, 1);
+});
+
+test("写失败不撤销在途 GET；重新进入缺失期在广播前清空就绪", async (t) => {
+  const { reads, writes, events } = controlledSettings(t);
+  const saving = store.updateSettings({ maxPromptCount: 60 });
+  writes[0].reject(new Error("写失败"));
+  await assert.rejects(saving, /写失败/);
+  reads[0].resolve({ maxPromptCount: 44 });
+  await reads[0].promise;
+  store.setSettingsScope(null);
+  assert.deepEqual(events, [[44, true], [DEFAULT_SETTINGS.maxPromptCount, false]]);
+  assert.equal(reads.length, 2);
 });
 
 /** 0.2.0 补充：有 resolver 时的重试契约（注入部署 ns 兜底）。 */
