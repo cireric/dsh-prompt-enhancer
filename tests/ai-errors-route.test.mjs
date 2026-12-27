@@ -579,7 +579,9 @@ test("起草拒绝无效的执行环境或改写参数", async (t) => {
 });
 
 test("起草核实：只搜索用户关键词，来源可用于起草，搜索不可用时仍可生成", async () => {
-  const { registerDraftSearch } = await import("../src/host/draft-search.ts");
+  const host = {};
+  const routes = makeRoutes(host);
+  const dispatch = makeDispatch({ makeRoutes: () => routes, API_PREFIX });
   const source = { url: "https://www.apple.com/airpods/compare/", title: "AirPods 官方对比" };
   const query = "AirPods 4 AirPods 5 Apple";
   const verification = "先根据 Apple 官方页面核实 AirPods 5 型号和版本，再比较。";
@@ -596,31 +598,27 @@ test("起草核实：只搜索用户关键词，来源可用于起草，搜索�
       return runtime.stream();
     },
   });
-  try {
-    registerDraftSearch({
-      async search(request, signal) {
-        assert.deepEqual(request, { query, maxResults: 4 });
-        assert.equal(signal.aborted, false);
-        return { sources: [source, { url: "javascript:void(0)" }, source] };
-      },
-    });
-    const lookup = await dispatch("POST", "/ai/draft/search", { query, idea: "只发送查询词" });
-    assert.deepEqual(lookup.envelope, { ok: true, data: { status: "found", sources: [source] } });
-    const fromSources = await dispatch("POST", "/ai/draft", { idea, references, sources: lookup.envelope.data.sources });
-    assert.equal(fromSources.status, 200);
-    assert.deepEqual(seen[0], { idea, references, sources: [source] });
-    assert.deepEqual(fromSources.envelope.data.toVerify, [verification]);
-    assert.equal(fromSources.envelope.data.body, idea + "\n\n- " + verification);
+  host.web = {
+    async search(request, signal) {
+      assert.deepEqual(request, { query, maxResults: 4 });
+      assert.equal(signal.aborted, false);
+      return { sources: [source, { url: "javascript:void(0)" }, source] };
+    },
+  };
+  const lookup = await dispatch("POST", "/ai/draft/search", { query, idea: "只发送查询词" });
+  assert.deepEqual(lookup.envelope, { ok: true, data: { status: "found", sources: [source] } });
+  const fromSources = await dispatch("POST", "/ai/draft", { idea, references, sources: lookup.envelope.data.sources });
+  assert.equal(fromSources.status, 200);
+  assert.deepEqual(seen[0], { idea, references, sources: [source] });
+  assert.deepEqual(fromSources.envelope.data.toVerify, [verification]);
+  assert.equal(fromSources.envelope.data.body, idea + "\n\n- " + verification);
 
-    registerDraftSearch({ async search() { throw Object.assign(new Error("missing provider"), { code: "WEB_PROVIDER_UNAVAILABLE" }); } });
-    const unavailable = await dispatch("POST", "/ai/draft/search", { query });
-    assert.deepEqual(unavailable.envelope, { ok: true, data: { status: "unavailable" } });
-    const offline = await dispatch("POST", "/ai/draft", { idea, references });
-    assert.equal(offline.status, 200);
-    assert.deepEqual(seen[1], { idea, references });
-  } finally {
-    registerDraftSearch(undefined);
-  }
+  host.web = { async search() { throw Object.assign(new Error("missing provider"), { code: "WEB_PROVIDER_UNAVAILABLE" }); } };
+  const unavailable = await dispatch("POST", "/ai/draft/search", { query });
+  assert.deepEqual(unavailable.envelope, { ok: true, data: { status: "unavailable" } });
+  const offline = await dispatch("POST", "/ai/draft", { idea, references });
+  assert.equal(offline.status, 200);
+  assert.deepEqual(seen[1], { idea, references });
 });
 
 // ── 失败形态 → code 映射（真流归因）────────────────────────────────────────

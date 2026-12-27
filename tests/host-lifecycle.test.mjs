@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Context } from "@deepseek-ai/cordis";
-import { fakeReq, fakeRes } from "./helpers/fake-http.mjs";
+import { fakeReq, fakeRes, makeDispatch } from "./helpers/fake-http.mjs";
 
 const home = mkdtempSync(join(tmpdir(), "dpe-host-lifecycle-"));
 process.env.DSH_HOME = home;
@@ -14,7 +14,7 @@ const { apply, Config } = await import("../src/index.ts");
 const { API_PREFIX } = await import("../src/types.ts");
 after(() => rmSync(home, { recursive: true, force: true }));
 
-async function installHost(services = {}) {
+async function installHost(services = {}, config = {}, entryId) {
   const ctx = new Context();
   let routes = [];
   ctx.provide("webServer", {
@@ -24,10 +24,100 @@ async function installHost(services = {}) {
     },
   });
   for (const [name, service] of Object.entries(services)) ctx.provide(name, service);
-  const fiber = ctx.plugin({ apply }, Config({}));
+  const fiber = ctx.plugin({
+    apply(scope, options) {
+      if (entryId) scope.fiber.entry = { id: `group:${entryId}`, options: { id: entryId } };
+      return apply(scope, options);
+    },
+  }, Config(config));
   await fiber;
-  return { fiber, routes: () => routes };
+  const currentRoutes = () => routes;
+  return { fiber, routes: currentRoutes, dispatch: makeDispatch({ makeRoutes: currentRoutes, API_PREFIX }) };
 }
+
+for (const firstOut of [0, 1]) {
+  test(`设置与起草搜索按实例归属，先卸载实例 ${firstOut} 不影响另一实例`, async (t) => {
+    const writes = [];
+    const searches = [];
+    const hosts = [];
+    for (const id of [0, 1]) {
+      const host = await installHost({
+        settings: { async update(entry, patch) { writes.push({ id, entry, patch }); } },
+        web: { async search({ query }) { searches.push({ id, query }); return { sources: [] }; } },
+      }, { maxPromptCount: 40 + id }, `dynamic-${id}`);
+      t.after(() => host.fiber.dispose());
+      hosts.push(host);
+    }
+    async function check(id) {
+      const { dispatch } = hosts[id];
+      assert.equal((await dispatch("GET", "/settings")).envelope.data.maxPromptCount, 40 + id);
+      const patch = { panelWidth: 500 + id };
+      assert.equal((await dispatch("PUT", "/settings", patch)).status, 200);
+      assert.deepEqual(writes.pop(), { id, entry: `dynamic-${id}`, patch });
+      const query = `search-${id}`;
+      assert.equal((await dispatch("POST", "/ai/draft/search", { query })).envelope.data.status, "empty");
+      assert.deepEqual(searches.pop(), { id, query });
+    }
+    await check(0);
+    await check(1);
+    await hosts[firstOut].fiber.dispose();
+    await check(1 - firstOut);
+  });
+}
+
+test("缺少可选能力时不借用其他实例的设置写入和搜索", async (t) => {
+  const calls = [];
+  const offline = await installHost();
+  t.after(() => offline.fiber.dispose());
+  const other = await installHost({
+    settings: { async update() { calls.push("update"); } },
+    web: { async search() { calls.push("search"); return { sources: [] }; } },
+  });
+  t.after(() => other.fiber.dispose());
+  const result = await offline.dispatch("POST", "/ai/draft/search", { query: "private" });
+  assert.equal(result.envelope.data.status, "unavailable");
+  assert.equal((await offline.dispatch("PUT", "/settings", { panelWidth: 500 })).status, 503);
+  assert.deepEqual(calls, []);
+});
+
+test("卸载时尚未读完请求体的设置写入不能转交新实例", async (t) => {
+  const writes = [];
+  const settings = { async update(entry) { writes.push(entry); } };
+  const host = await installHost({ settings });
+  t.after(() => host.fiber.dispose());
+  const req = Object.assign(new EventEmitter(), { method: "PUT", url: API_PREFIX + "/settings", headers: {} });
+  const res = fakeRes();
+  const pending = host.routes()[0].handler(req, res);
+  req.emit("data", Buffer.from('{"panelWidth":500}'));
+  await host.fiber.dispose();
+  const other = await installHost({ settings });
+  t.after(() => other.fiber.dispose());
+  req.emit("end");
+  await pending;
+  assert.deepEqual(writes, []);
+  assert.equal(res.statusCode, 503);
+  assert.equal(JSON.parse(res.body).ok, false);
+});
+
+test("已发出的设置写入等原宿主完成，回执不读取新实例配置", { timeout: 2000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const writes = [];
+  const host = await installHost({ settings: {
+    async update(entry) { writes.push(entry); started.resolve(); await release.promise; },
+  } }, { maxPromptCount: 40 });
+  t.after(() => host.fiber.dispose());
+  const pending = host.dispatch("PUT", "/settings", { panelWidth: 500 });
+  await started.promise;
+  await host.fiber.dispose();
+  const other = await installHost({ settings: { async update() { writes.push("other"); } } }, { maxPromptCount: 55 });
+  t.after(() => other.fiber.dispose());
+  release.resolve();
+  const result = await pending;
+  assert.equal(result.status, 200);
+  assert.equal(result.envelope.data.maxPromptCount, 40);
+  assert.deepEqual(writes, ["prompt-enhancer"]);
+});
 
 async function readProviders(host) {
   const res = fakeRes();

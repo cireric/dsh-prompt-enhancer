@@ -25,11 +25,11 @@ import { isAbsolute, join } from "node:path";
 import * as ai from "./ai.ts";
 import { readDraftRequest } from "./draft.ts";
 import { readCheckRevisionRequest } from "./check.ts";
-import { searchDraftSources } from "./draft-search.ts";
+import { searchDraftSources, type DraftSearchService } from "./draft-search.ts";
 import * as skills from "./skills.ts";
 import * as store from "./store.ts";
 import { clearRouteCache } from "./ai.ts";
-import { getSettings, isSettingsAvailable, updateSettings } from "./settings.ts";
+import { getSettings, isSettingsAvailable, updateSettings, type SettingsHostLike } from "./settings.ts";
 import { safeErrorCode, startReviewTrace, type ReviewTrace } from "./review-trace.ts";
 import { readTemplateVariables } from "../template-variables.ts";
 import { IMPORT_REQUEST_OVERHEAD, MAX_REQUEST_BODY_BYTES } from "../backup-transfer.ts";
@@ -304,8 +304,13 @@ function stamp(): string {
 
 // ── 路由清单（单一真源）────────────────────────────────────────────────────
 
-/** 处理函数拿到的上下文：请求、响应、**已切好的路径段**与已解析的 URL。 */
+/** 每次 apply 独有；路由保留绑定本身，以便读取随后注入或撤下的能力。 */
+export interface HostBinding extends SettingsHostLike {
+  web?: DraftSearchService;
+}
+
 interface RouteContext {
+  host: HostBinding;
   req: IncomingMessage;
   res: ServerResponse;
   /** API_PREFIX 之后、已 decodeURIComponent 的路径段。 */
@@ -365,7 +370,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /prompts",
     match: shape("prompts"),
-    handle: async ({ req, res }) => {
+    handle: async ({ req, res, host }) => {
       const body = await readBody(req, res);
       const text = asString(body.body);
       if (!text) return fail(res, 400, "缺少 body");
@@ -380,7 +385,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
         tags: asStringArray(body.tags),
         summary: asString(body.summary),
         variables: requestVariables(body.variables),
-      }, getSettings().maxPromptCount, approvedEvictions ?? []);
+      }, getSettings(host).maxPromptCount, approvedEvictions ?? []);
       return ok(res, { ...created, prompt: versioned(created.prompt) });
     },
   },
@@ -526,7 +531,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/polish",
     match: shape("ai", "polish"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const body = await readBody(req, res, signal);
       const text = asString(body.body);
       if (!text?.trim()) return fail(res, 400, "缺少 body");
@@ -535,7 +540,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       // 此前的 `body.withSummary === true` 变体已删（审查 #9）：唯一发送方 `client/utils/api.ts`
       // 恒传 false，那条分支连同它的 Core 在客户端不可达（死代码）；用途摘要由 `/ai/refine`
       // 的 summary 字段提供，UI 走的就是那条。
-      const outcome = await ai.polishPromptBodyCore(text, getSettings(), opts);
+      const outcome = await ai.polishPromptBodyCore(text, getSettings(host), opts);
       if (!outcome.ok) return failAi(res, outcome, trace);
       return ok(res, outcome.value);
     },
@@ -544,7 +549,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/check",
     match: shape("ai", "check"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const body = await readBody(req, res, signal);
       const text = asString(body.body);
       if (!text?.trim()) return fail(res, 400, "缺少 body");
@@ -552,7 +557,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       if (body.draftContext !== undefined && (!draftContext || draftContext.revision)) {
         return fail(res, 400, "起草上下文格式不正确");
       }
-      const checked = await ai.checkPromptCore(text, getSettings(), trace, signal, draftContext);
+      const checked = await ai.checkPromptCore(text, getSettings(host), trace, signal, draftContext);
       if (!checked.ok) return failAi(res, checked, trace);
       return ok(res, checked.value);
     },
@@ -561,10 +566,10 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/check/revise",
     match: shape("ai", "check", "revise"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const request = readCheckRevisionRequest(await readBody(req, res, signal));
       if (!request) return fail(res, 400, "检查改稿参数不正确");
-      const revised = await ai.reviseCheckedPromptCore(request, getSettings(), trace, signal);
+      const revised = await ai.reviseCheckedPromptCore(request, getSettings(host), trace, signal);
       if (!revised.ok) return failAi(res, revised, trace);
       return ok(res, revised.value);
     },
@@ -573,10 +578,10 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/draft",
     match: shape("ai", "draft"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const request = readDraftRequest(await readBody(req, res, signal));
       if (!request) return fail(res, 400, "起草参数格式不正确");
-      const result = await ai.draftPromptCore(request, getSettings(), trace, signal);
+      const result = await ai.draftPromptCore(request, getSettings(host), trace, signal);
       if (!result.ok) return failAi(res, result, trace);
       return ok(res, result.value);
     },
@@ -585,22 +590,22 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/draft/search",
     match: shape("ai", "draft", "search"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const query = asString((await readBody(req, res, signal)).query)?.trim();
       if (!query || query.length > 240) return fail(res, 400, "查询词为空或超长");
-      return ok(res, await searchDraftSources(query, trace, signal));
+      return ok(res, await searchDraftSources(host.web, query, trace, signal));
     },
   },
   {
     method: "POST",
     pattern: "POST /ai/refine",
     match: shape("ai", "refine"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const body = await readBody(req, res, signal);
       const text = asString(body.body);
       if (!text?.trim()) return fail(res, 400, "缺少 body");
       const existingTags = store.listTags().map((t) => t.name);
-      const refined = await ai.refinePromptCore(text, getSettings(), existingTags, { trace, signal });
+      const refined = await ai.refinePromptCore(text, getSettings(host), existingTags, { trace, signal });
       if (!refined.ok) return failAi(res, refined, trace);
       return ok(res, refined.value);
     },
@@ -609,7 +614,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/skill-descriptor",
     match: shape("ai", "skill-descriptor"),
-    handle: async ({ req, res, trace, signal }) => {
+    handle: async ({ req, res, host, trace, signal }) => {
       const body = await readBody(req, res, signal);
       const text = asString(body.body);
       if (!text?.trim()) return fail(res, 400, "缺少 body");
@@ -620,7 +625,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
           summary: asString(body.summary),
           tags: asStringArray(body.tags),
         },
-        getSettings(),
+        getSettings(host),
         undefined,
         trace,
         signal,
@@ -631,20 +636,23 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
   },
 
   // ── 设置 ────────────────────────────────────────────────────────────────
-  { method: "GET", pattern: "GET /settings", match: shape("settings"), handle: ({ res }) => ok(res, getSettings()) },
+  { method: "GET", pattern: "GET /settings", match: shape("settings"), handle: ({ res, host }) => ok(res, getSettings(host)) },
   {
     method: "PUT",
     pattern: "PUT /settings",
     match: shape("settings"),
-    handle: async ({ req, res }) => {
-      if (!isSettingsAvailable()) return fail(res, 503, "设置服务不可用（宿主未提供 settings 服务）");
-      const body = await readBody(req, res);
+    handle: async ({ req, res, host, signal }) => {
+      signal?.throwIfAborted();
+      if (!isSettingsAvailable(host)) return fail(res, 503, "设置服务不可用（宿主未提供 settings 服务）");
+      const body = await readBody(req, res, signal);
+      // 读体结束与续跑之间也可能卸载；已交给宿主的写入则等待原回执。
+      signal?.throwIfAborted();
       const patch: Record<string, unknown> = {};
-      for (const key of Object.keys(getSettings())) {
+      for (const key of Object.keys(getSettings(host))) {
         if (body[key] !== undefined) patch[key] = body[key];
       }
       try {
-        const next = await updateSettings(patch);
+        const next = await updateSettings(host, patch);
         // 设置改了 provider / 模型之后必须清路由缓存（规格 §6.2 的待修缺陷）
         clearRouteCache();
         return ok(res, next);
@@ -769,7 +777,7 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
 
 // ── 分发 ───────────────────────────────────────────────────────────────────
 
-async function dispatch(req: IncomingMessage, res: ServerResponse, lifetime?: AbortSignal): Promise<void> {
+async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBinding, lifetime?: AbortSignal): Promise<void> {
   const method = (req.method ?? "GET").toUpperCase();
   const url = new URL(req.url ?? "/", "http://localhost");
   const seg = segments(url.pathname);
@@ -803,14 +811,15 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, lifetime?: Ab
         if (res.destroyed) onClose();
         const signal = lifetime ? AbortSignal.any([lifetime, requestCancellation.signal]) : requestCancellation.signal;
         signal.throwIfAborted();
-        return await route.handle({ req, res, seg, url, trace, signal });
+        return await route.handle({ req, res, seg, url, host, trace, signal });
       }
-      return await route.handle({ req, res, seg, url });
+      return await route.handle({ req, res, seg, url, host, signal: lifetime });
     }
     return fail(res, 404, `no route ${method} ${url.pathname}`);
   } catch (e) {
     if (requestCancellation?.signal.aborted) return;
     if (requestCancellation && lifetime?.aborted) return failWithCode(res, 503, { code: "no-llm" }, trace);
+    if (lifetime?.aborted && e === lifetime.reason) return fail(res, 503, "插件已卸载");
     if (e instanceof BadRequest) return fail(res, 400, e.message);
     if (e instanceof SkillConflict) return json(res, 409, { ok: false, error: { message: e.message, conflict: e.conflict } });
     if (e instanceof store.StoreError) return failStore(res, e, trace);
@@ -824,6 +833,6 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, lifetime?: Ab
 }
 
 /** 构造注册用的路由数组（单条 prefix 路由）。 */
-export function makeRoutes(lifetime?: AbortSignal): PromptEnhancerRoute[] {
-  return [{ kind: "prefix", path: API_PREFIX, handler: (req, res) => dispatch(req, res, lifetime) }];
+export function makeRoutes(host: HostBinding = {}, lifetime?: AbortSignal): PromptEnhancerRoute[] {
+  return [{ kind: "prefix", path: API_PREFIX, handler: (req, res) => dispatch(req, res, host, lifetime) }];
 }

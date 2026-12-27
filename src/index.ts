@@ -29,14 +29,11 @@ import type {} from "@deepseek-ai/dsh-web";
 import type {} from "@deepseek-ai/cordis-plugin-loader";
 import type { Context } from "@deepseek-ai/cordis";
 import { clearRouteCache, registerLlm } from "./host/ai.ts";
-import { registerDraftSearch } from "./host/draft-search.ts";
-import { makeRoutes } from "./host/routes.ts";
+import { makeRoutes, type HostBinding } from "./host/routes.ts";
 import {
-  bindSettingsHost,
   CONFIG_NAMESPACE,
   PromptEnhancerSettingsSchema,
   type PluginRuntimeConfig,
-  type SettingsHostLike,
 } from "./host/settings.ts";
 
 export const name = "prompt-enhancer";
@@ -53,9 +50,11 @@ function onSettingsChanged(): void {
 }
 
 export function apply(ctx: Context, config: PluginRuntimeConfig): void {
-  bindSettingsHost({
-    get settings() { return ctx.get?.("settings") as SettingsHostLike["settings"]; },
-  }, config);
+  const host: HostBinding = {
+    config,
+    entryId: ctx.fiber?.entry?.options.id,
+    get settings() { return ctx.get("settings") as HostBinding["settings"]; },
+  };
   onSettingsChanged();
 
   ctx.inject(["llm"], (llmCtx) => {
@@ -63,14 +62,14 @@ export function apply(ctx: Context, config: PluginRuntimeConfig): void {
   });
 
   ctx.inject(["web"], (webCtx) => {
-    registerDraftSearch(webCtx.web);
-    return () => registerDraftSearch(undefined);
+    host.web = webCtx.web;
+    return () => { host.web = undefined; };
   });
 
   ctx.inject(["webServer"], (httpCtx) => {
     httpCtx.effect(() => {
       const lifetime = new AbortController();
-      const disposers = makeRoutes(lifetime.signal).map((route) => httpCtx.webServer.register(route));
+      const disposers = makeRoutes(host, lifetime.signal).map((route) => httpCtx.webServer.register(route));
       return () => {
         lifetime.abort();
         for (const dispose of disposers) dispose();
@@ -87,7 +86,6 @@ export function apply(ctx: Context, config: PluginRuntimeConfig): void {
     if (__DEV__) console.log("[prompt-enhancer] host loaded v" + __PLUGIN_VERSION__);
     return () => {
       if (__DEV__) console.log("[prompt-enhancer] host unloaded");
-      bindSettingsHost(undefined, undefined);
     };
   }, "prompt-enhancer: lifecycle");
 }

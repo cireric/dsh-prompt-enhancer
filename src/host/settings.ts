@@ -89,34 +89,24 @@ export function resolvePluginSettings(config: PluginRuntimeConfig): PluginSettin
  * harness packages/settings/settings/src/index.ts 的 SettingsForms.update / writable）。
  */
 export interface SettingsHostLike {
-  settings?: {
+  readonly config?: PluginRuntimeConfig;
+  readonly entryId?: string;
+  readonly settings?: {
     update(ns: string, patch: object): Promise<void>;
     writable?: boolean;
   };
 }
 
-let host: SettingsHostLike | undefined;
-let runtimeConfig: PluginRuntimeConfig | undefined;
-
-/**
- * `apply` 装配时绑定宿主 ctx 与运行中的 Config 引用（`src/index.ts` 调用）。
- * 传 `undefined` 即注销（fiber 卸载）。
- */
-export function bindSettingsHost(ctx: SettingsHostLike | undefined, config: PluginRuntimeConfig | undefined): void {
-  host = ctx;
-  runtimeConfig = config;
-}
-
-/** 设置服务当前是否可写（`PUT /settings` 据此决定是否返回 503）。 */
-export function isSettingsAvailable(): boolean {
-  return host?.settings !== undefined && host.settings.writable !== false;
+/** 可选能力随宿主变化；每次检查只取一次当前实例的引用。 */
+export function isSettingsAvailable({ settings }: SettingsHostLike): boolean {
+  return settings !== undefined && settings.writable !== false;
 }
 
 /** 读当前设置；未装配或读取失败时回落默认值（normalizeSettings 逐字段兜底）。 */
-export function getSettings(): PluginSettings {
-  if (!runtimeConfig) return { ...DEFAULT_SETTINGS };
+export function getSettings({ config }: SettingsHostLike): PluginSettings {
+  if (!config) return { ...DEFAULT_SETTINGS };
   try {
-    return resolvePluginSettings(runtimeConfig);
+    return resolvePluginSettings(config);
   } catch (e) {
     console.warn("[prompt-enhancer] 读取设置失败，已回落默认值：" + String(e));
     return { ...DEFAULT_SETTINGS };
@@ -134,10 +124,11 @@ export function getSettings(): PluginSettings {
  * 为什么不用 `mutate`（逐字段 path op）：设置页的语义就是「整段 13 键的合法子集」，
  * `update` 一次合并、schema 整体校验，与宿主设置页自己的批量写同一形状。
  */
-export async function updateSettings(patch: Partial<PluginSettings>): Promise<PluginSettings> {
-  if (!isSettingsAvailable() || !host?.settings) {
+export async function updateSettings(host: SettingsHostLike, patch: Partial<PluginSettings>): Promise<PluginSettings> {
+  const { settings } = host;
+  if (!settings || settings.writable === false) {
     throw new Error("设置服务不可用（宿主未提供 settings 服务）");
   }
-  await host.settings.update(CONFIG_NAMESPACE, patch);
-  return getSettings();
+  await settings.update(host.entryId ?? CONFIG_NAMESPACE, patch);
+  return getSettings(host);
 }

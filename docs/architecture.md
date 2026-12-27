@@ -14,7 +14,7 @@
 
 ## 2. 运行时结构
 
-- **宿主入口**：[src/index.ts](../src/index.ts) 导出 `Config`，无静态必需服务。`webServer` 就位时注册 `/api/prompt-enhancer`，卸载时取消在途 AI 请求并撤销路由。`llm` 缺席时，模型生成返回 503、模型清单为空；`web` 缺席时，起草来源搜索返回 `unavailable`，不影响手动补资料。设置绑定见 §4.2，LLM 绑定见 D30。
+- **宿主入口**：[src/index.ts](../src/index.ts) 导出 `Config`，无静态必需服务。`webServer` 就位时注册 `/api/prompt-enhancer`，卸载时取消在途 AI 请求并撤销路由。`llm` 缺席时，模型生成返回 503、模型清单为空；`web` 缺席时，起草来源搜索返回 `unavailable`，不影响手动补资料。每次 `apply` 把自己的宿主绑定交给 `makeRoutes`，分发时由同一份 `ROUTE_SPECS` 使用（D50）。LLM 绑定见 D30。
 - **浏览器入口**：[src/client/index.ts](../src/client/index.ts) 静态注入 `slots`、`locale`，在官方插槽注册词库、AI、`#` 候选、推荐条、侧栏入口和设置页。管理弹窗由常驻的 `shell.overlay` 托管，无需打开会话。插槽元数据与注入顺序由 [smoke 账本](../scripts/smoke.mjs) 核对。
 - **可选客户端服务**：无 `uiWorkspace` 时不能选目录导出备份；无 `uiConversation` 时只按当前草稿推荐；无配置表单绑定时，通过 HTTP 读取和写入设置。词库变更通过同页 `window` 事件通知组件重拉，不跨标签页同步（D6）。
 
@@ -56,7 +56,9 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 
 ### 4.2 设置
 
-[settings.ts](../src/host/settings.ts) 定义 volatile `Config`；宿主按 profile 条目 ID 保存，`loader/volatile-update` 刷新模型目录缓存。HTTP 写设置走 `ctx.settings.update`。[settings-store.ts](../src/client/utils/settings-store.ts) 订阅 `configForms`：优先识别固定条目，动态 ID 按设置键签名匹配；没有绑定时通过 HTTP 降级，读取每个缺失周期只试一次。初始默认值可用于渲染，但未就绪的快照不能当作淘汰预演的权威上限。
+[settings.ts](../src/host/settings.ts) 定义 volatile `Config`；宿主按 profile 条目 ID 保存，`loader/volatile-update` 刷新模型目录缓存。HTTP 写设置走 `ctx.settings.update(entryId, patch)`，条目 ID 取自 `ctx.fiber.entry.options.id`。没有 Loader 条目时沿用 `prompt-enhancer`；共用同一设置后端的多个无 ID 实例无法据此区分写入目标。
+
+[settings-store.ts](../src/client/utils/settings-store.ts) 订阅 `configForms`：优先识别固定条目，动态 ID 按设置键签名匹配；没有绑定时通过 HTTP 降级，读取每个缺失周期只试一次。初始默认值可用于渲染，但未就绪的快照不能当作淘汰预演的权威上限。
 
 设置键的归一化见 [settings-shape.ts](../src/settings-shape.ts)，默认值见 [types.ts](../src/types.ts)。
 
@@ -152,6 +154,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D47 | **store 的纯策略外移**：`sortPrompts`（`prompt-sort.ts`，`now` 可注入）、`validateBackup`（`backup-schema.ts`，错误文案逐字保留）、`welcomePrompt`（`prompt-seed.ts`，只构造）搬出 `store.ts`；store 仍是提示词/回收站/标签/meta/技能归属与淘汰执行的唯一事务所有者。失败约定的统一不在本决策内，另单处理。 | 本文 §3、[`prompt-sort.ts`](../src/host/prompt-sort.ts)、[`backup-schema.ts`](../src/host/backup-schema.ts)、[`prompt-seed.ts`](../src/host/prompt-seed.ts) |
 | D48 | **store 写失败统一**：单条写失败一律抛 `StoreError(code, message)`；路由 `failStore` 把 `not-found` / `conflict` / `invalid` / `in-use` / `eviction-changed` 映射为 404 / 409 / 400 / 400 / 409，message 仍由 store 提供。批量/计数操作保持返回条数（0 合法）；读未命中仍 `undefined`；`PromptConflict` 删除。成功形态不变。 | 本文 §3、[`store.ts`](../src/host/store.ts)、[`routes.ts`](../src/host/routes.ts) |
 | D49 | **能力结果统一**：六项能力返回 `AiOutcome<T>`，`value` 即 wire payload（`{polished}` / `AiRefineResult` / `PromptCheckResult` / `PromptCheckRevision` / `PromptDraftResult` / `SkillDescriptor`）；路由只做失败映射与 `ok(res, value)`。`PolishCoreResult` 等别名与技能描述符的 `{desc}|{fail}` 删除，HTTP data 形状逐字不变。 | 本文 §5、[`ai.ts`](../src/host/ai.ts)、[`routes.ts`](../src/host/routes.ts) |
+| D50 | **宿主绑定按插件实例归属**：设置读写、创建时的淘汰上限、AI 模型偏好与起草搜索只取自注册该路由的实例，缺少能力时不借用其他实例。路由卸载时，未交给宿主的设置写入返回 503；已提交的等待原宿主回执，不撤销、不转发。搜索沿用 D22，LLM 选择沿用 D30，词库仍按 `DSH_HOME` 共享。 | 本文 §4.2、`index.ts#apply`、`routes.ts#makeRoutes`、[`host-lifecycle.test.mjs`](../tests/host-lifecycle.test.mjs) |
 
 ---
 

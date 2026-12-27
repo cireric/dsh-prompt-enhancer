@@ -12,9 +12,8 @@ process.env.DSH_HOME = home;
 const { dbPath } = await import("../src/host/paths.ts");
 const { makeRoutes } = await import("../src/host/routes.ts");
 const { API_PREFIX } = await import("../src/types.ts");
-const { bindSettingsHost } = await import("../src/host/settings.ts");
 const store = await import("../src/host/store.ts");
-const dispatch = makeDispatch({ makeRoutes, API_PREFIX });
+const dispatch = makeDispatch({ makeRoutes: () => makeRoutes({ config: { maxPromptCount: 20 } }), API_PREFIX });
 
 after(() => {
   if (originalHome === undefined) delete process.env.DSH_HOME;
@@ -26,7 +25,6 @@ beforeEach(() => {
   store.emptyTrash();
   for (const prompt of store.listPrompts()) store.deletePrompt(prompt.id);
   store.emptyTrash();
-  bindSettingsHost(undefined, { maxPromptCount: 20 });
 });
 
 test("变量配置随条目经 API 保存、回收站恢复和 JSON 备份往返", async () => {

@@ -341,7 +341,7 @@ const ROUTES = [
   { route: "POST /ai/skill-descriptor", client: "aiSkillDescriptor", call: (a) => a.aiSkillDescriptor({ body: "草稿" }), method: "POST", url: "/api/prompt-enhancer/ai/skill-descriptor", body: { body: "草稿" }, data: { name: "weekly-report", description: "把要点整理成周报" } },
   // 设置
   { route: "GET /settings", client: "getSettings", call: (a) => a.getSettings(), method: "GET", url: "/api/prompt-enhancer/settings", data: {} },
-  { route: "PUT /settings", client: null },
+  { route: "PUT /settings", client: "updateSettings", call: (a) => a.updateSettings({ maxPromptCount: 50 }), method: "PUT", url: "/api/prompt-enhancer/settings", body: { maxPromptCount: 50 }, data: { maxPromptCount: 50 } },
   // 导入导出
   { route: "POST /export/save", client: "exportBackup", call: (a) => a.exportBackup("/tmp/dir"), method: "POST", url: "/api/prompt-enhancer/export/save", body: { dir: "/tmp/dir" }, data: { path: "/tmp/dir/backup.json", prompts: 1, tags: 0 } },
   { route: "POST /import", client: "importBackup", call: (a) => a.importBackup({ version: 1 }), method: "POST", url: "/api/prompt-enhancer/import", body: { backup: { version: 1 } }, data: { ok: true, applied: false, stats: { added: 0, overwritten: 0, total: 0 } } },
@@ -361,7 +361,6 @@ const ROUTES = [
  * 留在这里的只剩「本轮确实还没有客户端方法」与「已覆盖但保留说明」两类。
  */
 const EXEMPT_ROUTES = [
-  { route: "PUT /settings", why: "归 P8（设置页）" },
   { route: "PUT /meta/:key", why: "已由 P4 的 setMeta 覆盖（保留即可）", coveredBy: "setMeta" },
 ];
 
@@ -392,7 +391,7 @@ test("路由覆盖：覆盖账本与产物路由清单**双向对齐**（R19；�
   const exemptWithoutClient = EXEMPT_ROUTES.filter((e) => e.coveredBy === undefined).map((e) => e.route);
   // 顺序无关：两边只是同一批路由的两种枚举顺序，比集合而不是比序列。
   assert.deepEqual([...gaps].sort(), [...exemptWithoutClient].sort(), "未覆盖的路由必须逐条列在豁免清单里");
-  assert.equal(EXEMPT_ROUTES.length, 2, "豁免清单恰好 2 条（1 条归 P8 的设置页 + 1 条已由 setMeta 覆盖）");
+  assert.equal(EXEMPT_ROUTES.length, 1, "只保留已由 setMeta 覆盖的说明，不豁免任何路由");
   for (const e of EXEMPT_ROUTES) assert.ok(e.why.trim() !== "", e.route + " 的豁免理由不得为空");
   const noted = EXEMPT_ROUTES.filter((e) => e.coveredBy !== undefined);
   assert.equal(noted.length, 1, "只有 PUT /meta/:key 是「已覆盖但保留说明」");
@@ -448,7 +447,7 @@ test("api 表面：P6 的 12 个新方法都在，P4/P5 的 11 个不动", () =>
   ]) {
     assert.equal(typeof api[name], "function", name + " 应保留（P4/P5）");
   }
-  assert.equal(COVERED.length, 30, "31 条路由里 30 条有客户端方法");
+  assert.equal(COVERED.length, 31, "31 条路由均有客户端方法");
 });
 
 // P6-4 裁定：导入不自动淘汰，「确认」与否决定落库还是只预览——客户端只是信封封装，

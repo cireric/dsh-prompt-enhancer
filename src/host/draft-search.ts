@@ -1,16 +1,10 @@
 import type { PromptDraftSearchResult, PromptDraftSource } from "../types.ts";
 import { safeFailureCode, type ReviewTrace } from "./review-trace.ts";
 
-interface DraftSearchService {
+export interface DraftSearchService {
   search(request: { query: string; maxResults: number }, signal: AbortSignal): Promise<{
     sources: readonly PromptDraftSource[];
   }>;
-}
-
-let web: DraftSearchService | undefined;
-
-export function registerDraftSearch(service: DraftSearchService | undefined): void {
-  web = service;
 }
 
 export function readDraftSources(value: unknown): PromptDraftSource[] {
@@ -33,7 +27,9 @@ const unavailableCodes = new Set([
   "WEB_PROVIDER_AMBIGUOUS", "WEB_PROVIDER_CREDENTIAL_MISSING",
 ]);
 
-export async function searchDraftSources(query: string, trace?: ReviewTrace, requestSignal?: AbortSignal): Promise<PromptDraftSearchResult> {
+export async function searchDraftSources(
+  web: DraftSearchService | undefined, query: string, trace?: ReviewTrace, requestSignal?: AbortSignal,
+): Promise<PromptDraftSearchResult> {
   requestSignal?.throwIfAborted();
   if (!web) {
     trace?.("search-end", { status: "unavailable", code: "no-web" });
