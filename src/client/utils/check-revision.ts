@@ -18,10 +18,6 @@ export type CheckSession =
   | ({ phase: "report" | "generating" } & CheckReport)
   | CheckComparison;
 
-export const CHECK_STATUS = {
-  checking: "checking", report: "checked", generating: "revisingCheck", revision: "revisedCheck", confirming: "revisedCheck",
-} as const satisfies Record<CheckSession["phase"], string>;
-
 export function canCheckAgain(stale: boolean, current: string): boolean {
   return stale && !!current.trim();
 }

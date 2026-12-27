@@ -37,7 +37,7 @@ import { claimOverlayIfFree, getOverlayClaimSnapshot, releaseOverlay, useOverlay
 import { useDismissOnOutside } from "../utils/dismiss-outside.ts";
 import { beginCheckRevision, canCheckAgain, startCheck } from "../utils/check-revision.ts";
 import {
-  initialPanelState, isSettled, isWaiting, panelWanted, reducePanel, selectPanelView,
+  initialPanelState, panelWanted, reducePanel, selectPanelView,
   type CopyFeedback, type CopyTarget, type OptimizeMode,
 } from "../utils/ai-panel-session.ts";
 import { needsInsertionConfirmation } from "../utils/insert.ts";
@@ -83,11 +83,13 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const trip = state.request?.trip ?? null;
   const original = state.request?.original ?? "";
   const keepVars = state.request?.keepVars ?? false;
-  const errorKey = state.request?.errorKey ?? null;
+  const { errorKey, headerAction, waiting } = view;
   const polished = state.result?.polished ?? "";
   const showOriginal = state.result?.showOriginal ?? false;
   const checkOwner = state.check?.owner as Parameters<typeof applyCheckRevision>[0] | undefined;
-  const composerCheck = checkOwner === inputActions ? state.check?.session : undefined;
+  const reportedCheck = checkOwner === inputActions ? view.reportedCheck : undefined;
+  const comparedCheck = checkOwner === inputActions ? view.comparedCheck : undefined;
+  const checkApproval = view.checkApproval;
   const draftSession = state.draft?.session ?? null;
   const replacement = state.draft?.replacement ?? null;
   const templateSession = state.template;
@@ -114,7 +116,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     };
   }, [requests]);
 
-  const waiting = isWaiting(view);
   React.useEffect(() => {
     if (!waiting) return;
     const id = window.setInterval(() => {
@@ -153,7 +154,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     }
   }, [checkOwner, inputActions, requests]);
 
-  useDismissOnOutside(rootRef, aiVisible && isSettled(view) && draftSession === null, close);
+  useDismissOnOutside(rootRef, aiVisible && view.settled && draftSession === null, close);
 
   // 已复制提示自动消失。
   React.useEffect(() => {
@@ -211,8 +212,8 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   };
 
   const generateCheckRevision = (): void => {
-    if (!composerCheck) return;
-    const generation = beginCheckRevision(composerCheck);
+    if (!reportedCheck) return;
+    const generation = beginCheckRevision(reportedCheck);
     if (!generation) return;
     const returnToReport = (): void => { dispatch({ type: "checkEdited", edit: { type: "returnToReport" } }); };
     void startRequest({
@@ -345,8 +346,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     if (replacement) handleApplication(confirmDraftApplication(replacement, draft));
   };
 
-  const comparedCheck = composerCheck?.phase === "revision" || composerCheck?.phase === "confirming" ? composerCheck : undefined;
-  const checkApproval = comparedCheck?.phase === "confirming" ? comparedCheck.reviewed : undefined;
   const applyReviewedCheck = (): void => {
     if (!comparedCheck || !checkOwner) return;
     const result = applyCheckRevision(inputActions, {
@@ -382,7 +381,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const reportOwner = view.reportOwner;
   const successOutcome = trip ? roundTripOutcome(trip, "success") : undefined;
   const failureRetry = view.failureRetry;
-  const reportedCheck = composerCheck?.phase === "report" ? composerCheck : undefined;
   const draftCheck = reportOwner === "draft-check" ? draftSession?.checked : undefined;
   const checkStale = reportOwner === "draft-check"
     ? (draftSession ? draftCheckIsStale(draftSession) : false)
@@ -434,9 +432,11 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
             >
               <span style={showCheckReport ? { ...PANEL_HEADER, flexShrink: 0 } : PANEL_HEADER}>
                 <strong>{t(view.headerKey)}</strong>
-                <button type="button" style={PANEL_BUTTON} disabled={!waiting && busyKey !== null} onClick={waiting ? requests.cancel : close}>
-                  {t(waiting ? "ai.cancelRequest" : "ai.close")}
-                </button>
+                {headerAction && (
+                  <button type="button" style={PANEL_BUTTON} onClick={headerAction === "cancel" ? requests.cancel : close}>
+                    {t(headerAction === "cancel" ? "ai.cancelRequest" : "ai.close")}
+                  </button>
+                )}
               </span>
               {showMenu && (
                 <>
@@ -485,7 +485,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   copyLabel={copyLabel("result")}
                 />
               )}
-              {!showRefined && draftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
+              {!busyKey && !showRefined && draftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
               {view.kind === "done" && missing.length > 0 && (
                 <span role="alert" style={MUTED}>{t("ai.missingVariables")} {missing.join(", ")}</span>
               )}

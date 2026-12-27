@@ -74,6 +74,16 @@ test("检查报告 → 改稿 → 待确认：视图不用压缩字符串区分"
   state = reducePanel(state, { type: "checkEdited", edit: { type: "confirm", reviewed: baseline } });
   assert.equal(selectPanelView(state).kind, "revision");
   assert.equal(state.check.session.phase, "confirming");
+  state = reducePanel(state, { type: "error", errorKey: "error.insert" });
+  view = selectPanelView(state);
+  assert.equal(view.kind, "revision");
+  assert.equal(view.comparedCheck.revision, revision);
+  assert.equal(view.checkApproval, baseline);
+  assert.equal(view.errorKey, "error.insert");
+  assert.equal(view.headerKey, "ai.checkRevised");
+  assert.equal(view.showMenu, false);
+  assert.equal(view.reportedCheck, undefined);
+  assert.equal(view.failureActions, undefined);
 });
 
 test("起草来源的取消回到起草表单，不回到菜单", () => {
@@ -114,6 +124,37 @@ test("起草检查报告归属 draft-check，可返回起草", () => {
   assert.equal(view.kind, "report");
   assert.equal(view.reportOwner, "draft-check");
   assert.equal(state.panel.phase, "draftReport");
+});
+
+test("生成可取消并计时；首次存库与写回重试只显示进度", () => {
+  const start = { type: "requestStart", mode: "template", source: "draft", snapshot: "原文", keepVars: false };
+  let state = run({ type: "draftStarted", session: createDraftSession("原文") }, start);
+  function expectView(kind, action, waiting) {
+    const view = selectPanelView(state);
+    assert.equal(view.kind, kind);
+    assert.equal(view.headerAction, action);
+    assert.equal(view.waiting, waiting);
+    assert.equal(view.failureRetry, undefined);
+    assert.equal(view.showMenu, false);
+    assert.equal(view.showCheckReport, false);
+    assert.equal(view.showCheckRevision, false);
+    assert.equal(view.showDraft, kind === "draft");
+    return view;
+  }
+  expectView("working", "cancel", true);
+  state = reducePanel(state, { type: "requestCancel" });
+  expectView("draft", "close", false);
+  state = reducePanel(reducePanel(state, start), { type: "templateCreated", session: template });
+  for (const result of [{ kind: "writeBackFailed" }, { kind: "saved" }]) {
+    assert.equal(expectView("template", "close", false).showTemplateResult, true);
+    state = reducePanel(state, { type: "saveStart" });
+    const saving = expectView("working", null, false);
+    assert.equal(saving.busyKey, "ai.saving");
+    assert.equal(saving.showTemplateResult, false);
+    assert.equal(saving.settled, false);
+    state = reducePanel(state, { type: "saveSettled", result });
+  }
+  assert.equal(expectView("template", "close", false).dialogLabelKey, "ai.saved");
 });
 
 test("存库：saving 可见，saveFailed 保留可编辑稿，saved 切标题", () => {

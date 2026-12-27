@@ -294,9 +294,9 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       return { ...state, panel: { ...state.panel, draftChanged: intent.value } };
 
     case "error":
+      // 局部错误留在所属视图；只有 requestFail 切到独立错误页。
       return {
         ...state,
-        panel: { ...state.panel, phase: "error" },
         request: { ...(state.request ?? { trip: null, original: "", keepVars: false }), errorKey: intent.errorKey },
       };
 
@@ -322,7 +322,11 @@ export type PanelViewKind = "closed" | "menu" | "working" | "report" | "revision
 export interface PanelView {
   readonly kind: PanelViewKind;
   readonly busyKey: PromptEnhancerKey | null;
+  readonly headerAction: "cancel" | "close" | null;
   readonly waiting: boolean;
+  readonly reportedCheck?: Extract<CheckSession, { phase: "report" | "generating" }>;
+  readonly comparedCheck?: Extract<CheckSession, { phase: "revision" | "confirming" }>;
+  readonly checkApproval?: Extract<CheckSession, { phase: "confirming" }>["reviewed"];
   readonly settled: boolean;
   readonly headerKey: PromptEnhancerKey;
   readonly dialogLabelKey: PromptEnhancerKey;
@@ -342,7 +346,7 @@ export interface PanelView {
 /** 视图唯一出口：相位 + 切片 → 屏幕与派生开关。组件不再自己拼集合。 */
 export function selectPanelView(state: PanelState): PanelView {
   const phase = state.panel.phase;
-  const checkPhase = state.check?.session.phase;
+  const check = phase === "check" ? state.check?.session : undefined;
   const busyKey: PromptEnhancerKey | null =
     phase === "polishing" ? "ai.polishing"
     : phase === "checking" ? "ai.checking"
@@ -350,12 +354,15 @@ export function selectPanelView(state: PanelState): PanelView {
     : phase === "saving" ? "ai.saving"
     : phase === "drafting" ? "ai.draft.generating"
     : phase === "searching" ? "ai.draft.searching"
-    : phase === "check" && checkPhase === "checking" ? "ai.checking"
-    : phase === "check" && checkPhase === "generating" ? "ai.checkGenerating"
+    : check?.phase === "checking" ? "ai.checking"
+    : check?.phase === "generating" ? "ai.checkGenerating"
     : null;
 
-  const showCheckReport = (phase === "check" && checkPhase === "report") || phase === "draftReport";
-  const showCheckRevision = phase === "check" && (checkPhase === "revision" || checkPhase === "confirming");
+  const headerAction = phase === "saving" || phase === "closed" ? null : busyKey ? "cancel" : "close";
+  const reportedCheck = check?.phase === "report" ? check : undefined;
+  const comparedCheck = check?.phase === "revision" || check?.phase === "confirming" ? check : undefined;
+  const showCheckReport = !!reportedCheck || phase === "draftReport";
+  const showCheckRevision = !!comparedCheck;
   const showDraft = phase === "draft" || phase === "drafting" || phase === "searching";
   const showRefined = phase === "refined" && (state.save === undefined || state.save.kind === "saveFailed");
   const showTemplateResult = phase === "refined";
@@ -369,10 +376,10 @@ export function selectPanelView(state: PanelState): PanelView {
     : showCheckReport ? "report"
     : showCheckRevision ? "revision"
     : showDraft ? "draft"
-    : phase === "refined" || phase === "saving" ? "template"
+    : showTemplateResult ? "template"
     : "working";
 
-  const failureOutcome = state.request?.trip ? roundTripOutcome(state.request.trip, "failure") : undefined;
+  const failureOutcome = kind === "error" && state.request?.trip ? roundTripOutcome(state.request.trip, "failure") : undefined;
   const failureActions = failureOutcome?.actions;
   const failureRetry = state.request?.trip && failureOutcome
     ? retryRoundTrip(state.request.trip, failureOutcome)
@@ -387,25 +394,23 @@ export function selectPanelView(state: PanelState): PanelView {
     : phase === "error" && state.request?.trip?.source === "draft" ? failedTripKey
     : showDraft ? "ai.draft.title"
     : showCheck ? "ai.check"
-    : showRefined ? "ai.refine"
+    : phase === "saving" || showRefined ? "ai.refine"
     : "ai.button";
 
   const dialogLabelKey: PromptEnhancerKey =
-    showCheckRevision ? "ai.checkRevised"
-    : phase === "error" && state.request?.trip?.source === "draft" ? failedTripKey
-    : showDraft ? "ai.draft.title"
-    : showCheck ? "ai.check"
-    : phase === "done" ? "ai.result"
-    : showRefined || phase === "saving" || (state.save?.kind === "writeBackFailed") ? "ai.refined"
-    : state.save?.kind === "saved" ? "ai.saved"
-    : "ai.button";
+    kind === "done" ? "ai.result"
+    : phase === "saving" || kind === "template" ? (state.save?.kind === "saved" ? "ai.saved" : "ai.refined")
+    : headerKey;
 
   return {
     kind,
     busyKey,
-    waiting: busyKey !== null,
-    settled: kind === "menu" || kind === "done" || kind === "report" || kind === "revision" || kind === "error"
-      || (kind === "template" && phase !== "saving"),
+    headerAction,
+    waiting: headerAction === "cancel",
+    reportedCheck,
+    comparedCheck,
+    checkApproval: comparedCheck?.phase === "confirming" ? comparedCheck.reviewed : undefined,
+    settled: headerAction === "close" && kind !== "draft",
     headerKey,
     dialogLabelKey,
     errorKey: state.request?.errorKey ?? null,
@@ -425,13 +430,4 @@ export function selectPanelView(state: PanelState): PanelView {
 /** 任意非关闭的屏幕都让浮层显隐跟随设置；关掉按钮后不再占用浮层。 */
 export function panelWanted(showButton: boolean, view: PanelView): boolean {
   return showButton && view.kind !== "closed";
-}
-
-/** 组件只读视图，不再在 JSX 里重列「哪些屏幕算忙 / 算已落定」。 */
-export function isWaiting(view: PanelView): boolean {
-  return view.waiting;
-}
-
-export function isSettled(view: PanelView): boolean {
-  return view.settled;
 }
