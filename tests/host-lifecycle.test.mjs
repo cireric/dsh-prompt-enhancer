@@ -11,6 +11,7 @@ const home = mkdtempSync(join(tmpdir(), "dpe-host-lifecycle-"));
 process.env.DSH_HOME = home;
 globalThis.__DEV__ = false;
 const { apply, Config } = await import("../src/index.ts");
+const { makeRoutes } = await import("../src/host/routes.ts");
 const { API_PREFIX } = await import("../src/types.ts");
 after(() => rmSync(home, { recursive: true, force: true }));
 
@@ -78,6 +79,22 @@ test("缺少可选能力时不借用其他实例的设置写入和搜索", async
   assert.equal(result.envelope.data.status, "unavailable");
   assert.equal((await offline.dispatch("PUT", "/settings", { panelWidth: 500 })).status, 503);
   assert.deepEqual(calls, []);
+});
+
+test("请求体已结束但处理函数尚未恢复时卸载，不得提交设置写入", async () => {
+  const lifetime = new AbortController();
+  const writes = [];
+  const settings = { async update(entry) { writes.push(entry); } };
+  const [route] = makeRoutes({ settings }, lifetime.signal);
+  const req = Object.assign(new EventEmitter(), { method: "PUT", url: API_PREFIX + "/settings", headers: {} });
+  const res = fakeRes();
+  const pending = route.handler(req, res);
+  req.emit("data", Buffer.from('{"panelWidth":500}'));
+  req.emit("end");
+  lifetime.abort(); // 同步撤销，先于 await readBody 的续跑。
+  await pending;
+  assert.deepEqual(writes, []);
+  assert.equal(res.statusCode, 503);
 });
 
 test("卸载时尚未读完请求体的设置写入不能转交新实例", async (t) => {

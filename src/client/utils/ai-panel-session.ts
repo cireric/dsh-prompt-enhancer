@@ -190,7 +190,11 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
 
     case "checkReplaced":
       return state.check
-        ? { ...withPhase(state, "check"), check: { ...state.check, session: intent.session } }
+        ? {
+            ...withPhase(state, "check"),
+            request: state.request ? { ...state.request, errorKey: null } : null,
+            check: { ...state.check, session: intent.session },
+          }
         : state;
 
     case "checkEdited":
@@ -340,6 +344,7 @@ export interface PanelView {
   readonly showCheckReport: boolean;
   readonly showCheckRevision: boolean;
   readonly showRefined: boolean;
+  readonly showDraftChanged: boolean;
   readonly showTemplateResult: boolean;
 }
 
@@ -423,6 +428,7 @@ export function selectPanelView(state: PanelState): PanelView {
     showCheckReport,
     showCheckRevision,
     showRefined,
+    showDraftChanged: !busyKey && !showRefined && state.panel.draftChanged,
     showTemplateResult,
   };
 }

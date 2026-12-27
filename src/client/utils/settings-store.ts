@@ -60,6 +60,8 @@ let fallbackAttempted = false;
 /** HTTP 按发起顺序编号；只有成功发布或切换绑定才作废更早的回执。 */
 let issued = 0;
 let published = 0;
+/** 同一缺失期只允许一个在途 PUT，避免宿主提交顺序与调用顺序相反。 */
+let writeTail: Promise<void> | undefined;
 let snapshot = { value: normalizeSettings(DEFAULT_SETTINGS), ready: false };
 const listeners = new Set<() => void>();
 
@@ -140,6 +142,7 @@ export function setSettingsScope(next: ClientSettingsScope | null): void {
   unsubscribeScope?.();
   unsubscribeScope = undefined;
   published = issued;
+  writeTail = undefined;
   fallbackAttempted = false;
   scope = next;
   if (next !== null) unsubscribeScope = next.subscribe(derive);
@@ -244,5 +247,16 @@ export async function updateSettings(patch: Partial<PluginSettings>): Promise<vo
     return;
   }
   const request = ++issued;
-  publishFallback(request, await api.updateSettings(patch));
+  const write = async () => {
+    if (request <= published) throw new Error("设置绑定已变化，未提交写入");
+    publishFallback(request, await api.updateSettings(patch));
+  };
+  // 失败交给原调用方，后续写入仍可继续。换绑后新队列不等待旧请求。
+  const pending = writeTail ? writeTail.then(write, write) : write();
+  writeTail = pending;
+  try {
+    await pending;
+  } finally {
+    if (writeTail === pending) writeTail = undefined;
+  }
 }

@@ -485,7 +485,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   copyLabel={copyLabel("result")}
                 />
               )}
-              {!busyKey && !showRefined && draftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
+              {view.showDraftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
               {view.kind === "done" && missing.length > 0 && (
                 <span role="alert" style={MUTED}>{t("ai.missingVariables")} {missing.join(", ")}</span>
               )}

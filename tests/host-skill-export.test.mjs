@@ -48,6 +48,22 @@ test("目标文件变化使旧确认失效，重新确认后转移唯一归属",
   assert.equal(store.getPrompt(input.promptId).skillName, input.name);
 });
 
+test("手写技能消失后旧确认失效，不重建文件或取得归属", () => {
+  const name = "removed-file";
+  const dir = join(home, "skills", name);
+  const path = join(dir, "SKILL.md");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path, "手写技能");
+  const prompt = store.createPrompt({ title: name, body: "正文" });
+  const input = { promptId: prompt.id, name };
+  const conflictToken = conflict(input);
+  fs.unlinkSync(path);
+  assert.throws(() => exportPromptAsSkill({ ...input, conflictToken }), (error) =>
+    error instanceof SkillExportError && error.kind === "conflict" && error.conflict === undefined);
+  assert.equal(fs.existsSync(path), false);
+  assert.equal(store.getPrompt(prompt.id).skillName, undefined);
+});
+
 test("确认后部分写入失败，回滚双方归属并保留原文件", (t) => {
   const { owner, path, input, conflictToken } = competingExport("partial-write");
   const original = fs.readFileSync(path, "utf8");

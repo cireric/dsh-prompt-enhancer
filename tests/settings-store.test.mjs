@@ -300,19 +300,54 @@ test("表单接管后，降级 PUT 和 GET 均不再广播", async (t) => {
   assert.deepEqual(events, [[33, true]]);
 });
 
-test("完整 PUT 先返回即就绪，晚到的旧 PUT 和 GET 不能回退快照", async (t) => {
+test("跨字段及同字段 PUT 按调用顺序提交，完整回执就绪后旧 GET 不得回退快照", async (t) => {
   const { reads, writes, current, events } = controlledSettings(t);
-  const first = store.updateSettings({ maxPromptCount: 50 });
-  const second = store.updateSettings({ maxPromptCount: 60 });
-  writes[1].resolve({ maxPromptCount: 60 });
-  await second;
-  assert.deepEqual(current(), [60, true]);
-  writes[0].resolve({ maxPromptCount: 50 });
+  const first = store.updateSettings({ maxPromptCount: 20 });
+  const second = store.updateSettings({ panelWidth: 600 });
+  const third = store.updateSettings({ maxPromptCount: 60 });
+  assert.equal(writes.length, 1);
+  writes[0].resolve({ maxPromptCount: 20, panelWidth: 500 });
   await first;
+  assert.deepEqual(current(), [20, true]);
+  assert.equal(writes.length, 2);
+  writes[1].resolve({ maxPromptCount: 20, panelWidth: 600 });
+  await second;
+  assert.equal(store.getSettingsSnapshot().panelWidth, 600);
+  assert.equal(writes.length, 3);
+  writes[2].resolve({ maxPromptCount: 60, panelWidth: 600 });
+  await third;
   reads[0].resolve({ maxPromptCount: 88 });
   await reads[0].promise;
-  assert.deepEqual(events, [[60, true]]);
+  assert.deepEqual(events, [[20, true], [20, true], [60, true]]);
   assert.equal(reads.length, 1);
+});
+
+test("前一个 PUT 失败只拒绝自身，不阻塞队列", async (t) => {
+  const { writes, current } = controlledSettings(t);
+  const first = store.updateSettings({ panelWidth: 600 });
+  const second = store.updateSettings({ maxPromptCount: 20 });
+  assert.equal(writes.length, 1);
+  writes[0].reject(new Error("写失败"));
+  await assert.rejects(first, /写失败/);
+  writes[1].resolve({ maxPromptCount: 20 });
+  await second;
+  assert.deepEqual(current(), [20, true]);
+});
+
+test("换绑后旧期排队写入不得发出，也不阻塞新一期", async (t) => {
+  const { writes, current } = controlledSettings(t);
+  const first = store.updateSettings({ panelWidth: 600 });
+  const queued = store.updateSettings({ maxPromptCount: 20 });
+  store.setSettingsScope(null);
+  const fresh = store.updateSettings({ maxPromptCount: 70 });
+  assert.equal(writes.length, 2);
+  writes[1].resolve({ maxPromptCount: 70 });
+  await fresh;
+  writes[0].resolve({ maxPromptCount: 40 });
+  await first;
+  await assert.rejects(queued, /绑定已变化/);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(current(), [70, true]);
 });
 
 test("写失败不撤销在途 GET；重新进入缺失期在广播前清空就绪", async (t) => {

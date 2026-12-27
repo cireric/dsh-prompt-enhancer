@@ -66,8 +66,15 @@ test("检查报告 → 改稿 → 待确认：视图不用压缩字符串区分"
   assert.equal(view.kind, "working");
   assert.equal(view.busyKey, "ai.checkGenerating");
 
+  state = reducePanel(state, { type: "error", errorKey: "ai.fail" });
+  state = reducePanel(state, { type: "checkEdited", edit: { type: "returnToReport" } });
+  assert.equal(selectPanelView(state).errorKey, "ai.fail");
+  const retry = beginCheckRevision(state.check.session);
+  state = reducePanel(state, { type: "checkReplaced", session: retry.session });
+  assert.equal(selectPanelView(state).errorKey, null, "重试开始时清除旧的生成错误");
   state = reducePanel(state, { type: "checkEdited", edit: { type: "revised", revision } });
   view = selectPanelView(state);
+  assert.equal(view.errorKey, null);
   assert.equal(view.kind, "revision");
   assert.equal(view.showCheckRevision, true);
 
@@ -145,6 +152,8 @@ test("生成可取消并计时；首次存库与写回重试只显示进度", ()
   state = reducePanel(state, { type: "requestCancel" });
   expectView("draft", "close", false);
   state = reducePanel(reducePanel(state, start), { type: "templateCreated", session: template });
+  state = reducePanel(state, { type: "draftChanged", value: true });
+  assert.equal(selectPanelView(state).showDraftChanged, false, "编辑模板时由模板内部提示");
   for (const result of [{ kind: "writeBackFailed" }, { kind: "saved" }]) {
     assert.equal(expectView("template", "close", false).showTemplateResult, true);
     state = reducePanel(state, { type: "saveStart" });
@@ -152,7 +161,9 @@ test("生成可取消并计时；首次存库与写回重试只显示进度", ()
     assert.equal(saving.busyKey, "ai.saving");
     assert.equal(saving.showTemplateResult, false);
     assert.equal(saving.settled, false);
+    assert.equal(saving.showDraftChanged, false);
     state = reducePanel(state, { type: "saveSettled", result });
+    assert.equal(selectPanelView(state).showDraftChanged, true);
   }
   assert.equal(expectView("template", "close", false).dialogLabelKey, "ai.saved");
 });
