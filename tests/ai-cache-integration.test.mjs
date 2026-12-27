@@ -246,6 +246,32 @@ test("技能描述符：内容拒绝后同轮采用备选，成功验收只记�
   assert.equal(events.filter((e) => e.event === "validation-end" && e.result === "descriptor").length, 1,
     "成功的描述符只能记录一次验收完成");
 });
+test("展示名相同的路由分别参与回退，首选恢复后各自命中自己的缓存", async () => {
+  const primary = { aiProvider: "a", aiModel: "b/chat" };
+  const backup = { aiProvider: "a/b", aiModel: "chat" };
+  const calls = [];
+  const stop = { type: "finish", reason: { kind: "stop" } };
+  let healthy = false;
+  ai.registerLlm({
+    listProviders: () => [{ id: "a" }, { id: "a/b" }],
+    listModels: async (provider) => [{ id: provider === "a" ? "b/chat" : "chat" }],
+    stream({ provider, model }) {
+      calls.push([provider, model]);
+      return fakeStream(provider === "a" && !healthy ? [stop] : [provider, stop])();
+    },
+  });
+  const polish = (config) => ai.polishPromptBodyCore("草稿", config);
+  const preferred = { ok: true, value: { polished: "a" } };
+  const fallback = { ok: true, value: { polished: "a/b" } };
+  assert.deepEqual(await polish(primary), fallback);
+  healthy = true;
+  assert.deepEqual(await polish(primary), preferred);
+  assert.deepEqual(await polish(backup), fallback);
+  assert.deepEqual(await polish(primary), preferred);
+  assert.deepEqual(await polish(backup), fallback);
+  assert.deepEqual(calls, [["a", "b/chat"], ["a/b", "chat"], ["a", "b/chat"], ["a/b", "chat"]]);
+});
+
 test("回退结果可返回，但无法遮蔽配置模型恢复后的结果", async () => {
   const stop = { type: "finish", reason: { kind: "stop" } };
   const calls = [];

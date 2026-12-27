@@ -16,7 +16,7 @@ export const AI_CACHE_MAX_ENTRIES = 50;
 export interface AiCacheKeyInput {
   system: string;
   user: string;
-  /** 形如 `provider/model` 的路由标识。 */
+  /** 候选执行模块编码的路由身份，不是日志展示名。 */
   route: string;
 }
 

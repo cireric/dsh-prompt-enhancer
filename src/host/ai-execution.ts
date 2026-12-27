@@ -46,6 +46,11 @@ export interface AiRoute {
   model: string;
 }
 
+/** 两个 ID 都可能含斜杠，展示名不能用来判等。 */
+function routeIdentity({ provider, model }: AiRoute): string {
+  return JSON.stringify([provider, model]);
+}
+
 /** 结果缓存端口（生产是 `aiResultCache`）。 */
 export interface ResultCache {
   get(key: string): unknown;
@@ -229,16 +234,18 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     const { aiProvider, aiModel } = settings;
     trace?.("routing-start", { provider: aiProvider, model: aiModel });
     // Catalog membership is advisory in the host runtime. Exact configured routes need no catalog lookup.
-    if (aiProvider && aiModel) yield { provider: aiProvider, model: aiModel };
+    const configured = aiProvider && aiModel ? { provider: aiProvider, model: aiModel } : undefined;
+    const configuredKey = configured && routeIdentity(configured);
+    if (configured) yield configured;
 
     for (const provider of runtime.listProviders()) {
       signal.throwIfAborted();
       if (remainingMs(budget) <= 0) return;
       const models = await discoverModels(provider.id, budget, signal, trace);
       const pick = models.find((m) => /chat|deepseek/i.test(m.id)) ?? models[0];
-      if (pick && (provider.id !== aiProvider || pick.id !== aiModel)) {
-        yield { provider: provider.id, model: pick.id };
-      }
+      if (!pick) continue;
+      const route = { provider: provider.id, model: pick.id };
+      if (routeIdentity(route) !== configuredKey) yield route;
     }
   }
 
@@ -462,17 +469,18 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
         if (!primary) return { ok: false, code: "route" };
 
         const user = typeof request.input === "string" ? request.input : JSON.stringify(request.input);
-        const routeKey = `${primary.provider}/${primary.model}`;
+        const primaryKey = routeIdentity(primary);
         const key = hashCacheKey({
           system: request.system,
           user,
-          route: JSON.stringify([primary.provider, primary.model]),
+          route: primaryKey,
         });
         if (useCache) {
           const hit = cache.get(key);
           if (hit !== undefined) {
-            trace?.("cache-hit", { primaryRoute: routeKey });
-            log(`ai-cache hit ${key} (${routeKey})`);
+            const label = `${primary.provider}/${primary.model}`;
+            trace?.("cache-hit", { primaryRoute: label });
+            log(`ai-cache hit ${key} (${label})`);
             return { ok: true, value: hit as T };
           }
         }
@@ -504,7 +512,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
             : await sweep();
           requestSignal.throwIfAborted();
           if (result.ok) {
-            if (useCache && `${result.route.provider}/${result.route.model}` === routeKey
+            if (useCache && routeIdentity(result.route) === primaryKey
               && catalogEpoch === epoch && remainingMs(budget) > 0 && (deps.isActive?.() ?? true)) {
               cache.set(key, result.value);
             }

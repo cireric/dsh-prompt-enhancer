@@ -157,6 +157,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D50 | **宿主绑定按插件实例归属**：设置读写、创建时的淘汰上限、AI 模型偏好与起草搜索只取自注册该路由的实例，缺少能力时不借用其他实例。路由卸载时，未交给宿主的设置写入返回 503；已提交的等待原宿主回执，不撤销、不转发。搜索沿用 D22，LLM 选择沿用 D30，词库仍按 `DSH_HOME` 共享。 | 本文 §4.2、`index.ts#apply`、`routes.ts#makeRoutes`、[`host-lifecycle.test.mjs`](../tests/host-lifecycle.test.mjs) |
 | D51 | **设置值与就绪状态一起发布**：切换绑定即作废此前的 HTTP 回执。表单值和状态取自同一份镜像；每个缺失期从默认值、未就绪开始，GET 至多一次。GET 和 PUT 均返回完整设置，采纳成功回执即就绪，发起更早的请求不能再覆盖它。写失败仍向调用方报错，不作废在途读取。 | 本文 §4.2、`settings-store.ts`、[`settings-store.test.mjs`](../tests/settings-store.test.mjs) |
 | D52 | **面板动作随操作类型决定**：AI 请求允许取消并显示计时；模板存库和写回重试只显示进度，不提供取消或关闭。普通检查改稿拒写在原对照页提示，保留编辑稿与已有确认基线，不进入请求失败页。检查报告、对照和顶部动作由 `selectPanelView` 提供，入口仍负责校验 Composer 归属和执行命令。 | D38–D41、D44、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
+| D53 | **候选路由身份保留字段边界**：显式路由去重、结果缓存键和首选回填资格共用有序的 `(provider, model)` 二元组。斜杠拼接仅供展示，回退路由即使与首选同名也不能填充首选缓存。 | 本文 §5、D43、`ai-execution.ts#routeIdentity`、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
 
 ---
 
