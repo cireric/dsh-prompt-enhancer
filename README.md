@@ -17,17 +17,17 @@ A DSH (DeepSeek Harness) Web plugin for managing, improving, and reusing prompts
 - **Check prompt:** review findings for the current composer draft, select suggestions, and generate an editable revision. Applying it to the composer does not send a message or save a library entry.
 - **Draft from an idea:** start even with an empty composer. Add execution context or reference material if needed, then answer or skip clarification if asked. Edit the resulting prompt, review its assumptions and information still needed, or enhance it as a template. From a draft check, you can bring a suggestion back to the feedback field and decide whether to request another revision.
 - **Library rollback:** when a saved entry has an AI source version, switch between the original and the optimized body from its library details. This is not composer undo.
-- **Skill export:** export to `$DSH_HOME/skills/<name>/SKILL.md`. You can preview the file and ask AI to suggest a name and description. An outdated export is marked for re-export; it is not updated automatically or imported back into the library.
-- **Settings:** choose the AI model, manager size, entry visibility, composer button labels, `#` suggestions, context suggestions, selection capture, and the library limit.
+- **Skill export:** export to `$DSH_HOME/skills/<name>/SKILL.md`. You can preview the file and ask AI to suggest a name, description, and optional `whenToUse`. An outdated export is marked for re-export; it is not updated automatically or imported back into the library.
+- **Settings:** in DSH Settings, choose the AI provider and model, manager panel width and height (default 420 × 560, range 200–2000), library and AI button visibility and icon-or-text style, sidebar entry visibility, `#` and context suggestions, selection capture, and the library limit (default 300, range 1–10000).
 
 The plugin registers **zero `systemPrompt` sections**. It does not inject prompts, roles, or Skills into sessions.
 
 ## Install
 
-The package is not published to npm. Install it from a local checkout into an existing DSH Web profile. The checkout includes the runtime bundles, so you don't need to build first. Run DSH with Node.js 22.19 or later. `DSH_HOME` defaults to `~/.dsh`.
+The package is not published to npm. From the checkout root, install it into an existing DSH Web profile. The checkout includes the runtime bundles, so you don't need to build first. The package requires Node.js 22.19 or later; use a Node.js version supported by your DSH release. `DSH_HOME` defaults to `~/.dsh`.
 
 ```sh
-node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js" plugin --profile web add /path/to/dsh-prompt-enhancer
+node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js" plugin --profile web add "$(pwd)"
 ```
 
 After a `link:` install, the profile reads the checkout directly. When you change the source, run `npm run build` and restart `dsh web`; no file copying is needed. To confirm the profile entry:
@@ -40,7 +40,8 @@ node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js"
 
 - If the `#` overlay is open, dismiss it before opening the prompt picker with the keyboard. Closing the picker does not automatically reopen the `#` overlay.
 - Closing or unmounting the variable dialog discards in-progress values. A library template's previously remembered values are separate.
-- JSON backups contain active prompts and tags, not the recycle bin, remembered variable values, or exported Skill files. Confirming an import replaces local entries with matching IDs, including entries in the recycle bin.
+- JSON backups contain active prompts and tags, not the recycle bin, remembered variable values, or exported Skill files. Confirming an import replaces local entries with matching IDs, including entries in the recycle bin; local Skill bindings are kept, and replaced bound entries are marked for re-export.
+- Plugin data lives under `$DSH_HOME/prompt-enhancer/`: the SQLite library database is `db/prompts.db`, and AI request diagnostic logs are written to `log/review-YYYY-MM-DD.jsonl`.
 - Generative AI actions use DSH's configured model providers. The optional source search in **Draft from an idea** runs only when requested and sends the search keywords to DSH's search service; returned links are leads, not verified facts. If a structured AI request stalls or produces no answer, see [AI model troubleshooting (Chinese)](docs/troubleshooting-ai.md).
 
 ## Development

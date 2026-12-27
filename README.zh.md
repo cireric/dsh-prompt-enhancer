@@ -17,17 +17,17 @@ DSH（DeepSeek Harness）Web 插件：在聊天输入框旁管理、优化和复
 - **检查提示词**：检查输入框里的草稿，查看问题、勾选建议并生成可编辑的改稿。应用到输入框不会发送消息，也不会写入词库。
 - **从想法起草**：空输入框也可起草。按需补充执行环境或参考资料；如有澄清问题，可回答或跳过。出稿后可编辑正文、查看假设和待补材料，或增强为模板；也可把起草检查的一条建议带回反馈框，自行决定是否发起改写。
 - **词库回滚**：已存条目保留 AI 优化前原文时，可在词库详情双向切换原文和优化稿。这不是输入框撤销。
-- **技能导出**：导出到 `$DSH_HOME/skills/<name>/SKILL.md`，可预览文件并用 AI 补全名称与描述。导出内容过期时可手动重导，不会自动更新或反向导入词库。
-- **设置**：选择 AI 模型、管理面板尺寸、入口显隐、输入框按钮标签、`#` 触发、上下文推荐、选中捕获和词库条数上限。
+- **技能导出**：导出到 `$DSH_HOME/skills/<name>/SKILL.md`，可预览文件并用 AI 补全名称、描述和可选的 `whenToUse`。导出内容过期时可手动重导，不会自动更新或反向导入词库。
+- **设置**：在 DSH 设置页选择 AI 提供方与模型、管理面板宽高（默认 420 × 560，范围 200–2000）、词库与 AI 优化按钮的显隐及图标/文字样式、左侧栏入口显隐、`#` 触发、上下文推荐、选中捕获和词库条数上限（默认 300，范围 1–10000）。
 
 插件注册 **零个 `systemPrompt` section**，不向会话注入提示词、角色或技能。
 
 ## 安装
 
-本项目未发布到 npm。从本地检出安装到已有的 DSH Web profile；仓库自带运行产物，安装前无需构建。运行 DSH 需使用 Node.js 22.19 或更高版本。`DSH_HOME` 未设置时使用 `~/.dsh`。
+本项目未发布到 npm。在检出根目录执行以下命令，将它安装到已有的 DSH Web profile；仓库自带运行产物，安装前无需构建。本包要求 Node.js 22.19 或更高版本；运行 DSH 时请使用所用 DSH 版本支持的 Node.js。`DSH_HOME` 未设置时使用 `~/.dsh`。
 
 ```sh
-node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js" plugin --profile web add /path/to/dsh-prompt-enhancer
+node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js" plugin --profile web add "$(pwd)"
 ```
 
 使用 `link:` 安装后，profile 直接读取本地仓库。源码改动后运行 `npm run build`，再重启 `dsh web`，无需复制文件。用以下命令确认已安装到对应 profile：
@@ -40,7 +40,8 @@ node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js"
 
 - `#` 候选浮层显示时，先关闭它，再用键盘打开词库选择器。关闭选择器不会自动恢复 `#` 候选。
 - 变量填窗关闭或卸载时，进行中的输入值会丢失，与词库已记住的模板填值无关。
-- JSON 备份包含词库中未删除的提示词和标签，不含回收站、记住的模板填值或已导出的技能文件。确认导入会替换本地同 ID 条目，包括回收站中的同 ID 项。
+- JSON 备份包含词库中未删除的提示词和标签，不含回收站、记住的模板填值或已导出的技能文件。确认导入会替换本地同 ID 条目，包括回收站中的同 ID 项；本机技能归属会保留，被替换且已有归属的条目会标记为待重导。
+- 插件数据位于 `$DSH_HOME/prompt-enhancer/`：词库 SQLite 数据库为 `db/prompts.db`，AI 请求诊断日志写入 `log/review-YYYY-MM-DD.jsonl`。
 - 生成类 AI 操作使用 DSH 配置的模型服务。「从想法起草」的来源搜索由用户单独触发，只向 DSH 搜索服务提交关键词；返回链接是线索，不是已核实的事实。检查、改稿、增强或起草长时间无正文时，见 [AI 模型排障](docs/troubleshooting-ai.md)。
 
 ## 开发
