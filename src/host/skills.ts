@@ -5,8 +5,7 @@
  * frontmatter：`name`（必填）/ `description`（必填）/ `whenToUse`（可选）——三个字段**全部落盘**
  * （修上游「AI 生成了 whenToUse 却被客户端丢弃」的缺陷）。
  *
- * 本模块不 import store：目录归属判定所需的「这个技能名属于哪条提示词」由路由层查库后传入（P3-D8），
- * 因此它可以脱离宿主与数据库单测。
+ * 本模块不依赖数据库。skill-export.ts 在归属事务内传入归属和确认结果。
  */
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -97,9 +96,9 @@ export interface SkillExportInput {
   /** 目标技能名（AI 生成或用户指定）；与 `descriptor.name` 二选一。 */
   name?: string;
   descriptor?: SkillDescriptor;
-  /** 该技能名当前在**本插件内**归属的提示词 id（由路由查库传入）；用于区分「我们的」与「用户手写的」。 */
+  /** 当前提示词独占目标名时才提供其 id。 */
   ownerPromptId?: string;
-  /** 目标目录已有其他归属时，路由确认后的重试标记。 */
+  /** 导出流程已核实本次覆盖凭据，不直接采用客户端布尔值。 */
   conflictConfirmed?: boolean;
 }
 

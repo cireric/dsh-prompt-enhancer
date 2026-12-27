@@ -18,7 +18,7 @@
  * 状态码：400 参数错误 / 403 跨源写入被拒（见 isCrossSiteWrite）/ 404 未找到 / 409 同名冲突需确认 /
  * 503 AI 或设置服务不可用 / 500 未预期异常。
  */
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
@@ -26,7 +26,7 @@ import * as ai from "./ai.ts";
 import { readDraftRequest } from "./draft.ts";
 import { readCheckRevisionRequest } from "./check.ts";
 import { searchDraftSources, type DraftSearchService } from "./draft-search.ts";
-import * as skills from "./skills.ts";
+import { exportPromptAsSkill, SkillExportError } from "./skill-export.ts";
 import * as store from "./store.ts";
 import { clearRouteCache } from "./ai.ts";
 import { getSettings, isSettingsAvailable, updateSettings, type SettingsHostLike } from "./settings.ts";
@@ -44,16 +44,6 @@ export interface PromptEnhancerRoute {
 
 /** 请求体不是合法 JSON / 参数缺失时抛出，由分发层映射成 400。 */
 class BadRequest extends Error {}
-
-const skillConflictKey = randomBytes(32);
-
-class SkillConflict extends Error {
-  readonly conflict: { name: string; token: string } | undefined;
-  constructor(message: string, conflict?: { name: string; token: string }) {
-    super(message);
-    this.conflict = conflict;
-  }
-}
 
 function requestVersion(value: unknown): string | undefined {
   if (value === undefined) return undefined;
@@ -745,32 +735,11 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       const body = await readBody(req, res);
       const promptId = asString(body.promptId);
       if (!promptId) return fail(res, 400, "缺少 promptId");
-      const descriptor = requestSkillDescriptor(body.descriptor);
-      const candidate = asString(body.name) ?? descriptor?.name ?? "";
-      const confirmation = asString(body.conflictToken);
-      const updated = store.recordSkillExport(promptId, candidate, ({ prompt, name, owned, competingClaims }) => {
-        const file = skills.skillFileVersion(name);
-        const conflicts = competingClaims.length > 0 || (!owned && file !== undefined);
-        if (conflicts) {
-          const state = [prompt.id, store.promptContentVersion(prompt), prompt.skillName, prompt.skillExportedAt,
-            name, descriptor, competingClaims, file];
-          const token = createHmac("sha256", skillConflictKey).update(JSON.stringify(state)).digest("hex");
-          if (confirmation !== token) {
-            const message = confirmation === undefined ? "同名技能覆盖需要确认" : "技能冲突已变化，请重新发起导出";
-            throw new SkillConflict(message, { name, token });
-          }
-        } else if (confirmation !== undefined) {
-          throw new SkillConflict("技能冲突已变化，请重新发起导出");
-        }
-        const result = skills.exportSkill({
-          prompt, name, descriptor, ownerPromptId: owned ? prompt.id : undefined, conflictConfirmed: conflicts,
-        });
-        if (result.ok) return;
-        const message = result.error ?? "导出失败";
-        if (result.conflict) throw new SkillConflict(message);
-        throw new BadRequest(message);
+      const result = exportPromptAsSkill({
+        promptId, name: asString(body.name), descriptor: requestSkillDescriptor(body.descriptor),
+        conflictToken: asString(body.conflictToken),
       });
-      return ok(res, { name: updated.name, path: skills.skillFilePath(updated.name), prompt: versioned(updated.prompt) });
+      return ok(res, { ...result, prompt: versioned(result.prompt) });
     },
   },
 ];
@@ -821,7 +790,10 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     if (requestCancellation && lifetime?.aborted) return failWithCode(res, 503, { code: "no-llm" }, trace);
     if (lifetime?.aborted && e === lifetime.reason) return fail(res, 503, "插件已卸载");
     if (e instanceof BadRequest) return fail(res, 400, e.message);
-    if (e instanceof SkillConflict) return json(res, 409, { ok: false, error: { message: e.message, conflict: e.conflict } });
+    if (e instanceof SkillExportError) {
+      if (e.kind === "invalid") return fail(res, 400, e.message);
+      return json(res, 409, { ok: false, error: { message: e.message, conflict: e.conflict } });
+    }
     if (e instanceof store.StoreError) return failStore(res, e, trace);
     if (trace) trace("request-threw", { code: safeErrorCode(e) });
     else console.error("[prompt-enhancer] 未预期错误 " + method + " " + url.pathname, e);

@@ -350,8 +350,12 @@ const ROUTES = [
   { route: "PUT /meta/:key", client: "setMeta", call: (a) => a.setMeta("a/b", "v"), method: "PUT", url: "/api/prompt-enhancer/meta/a%2Fb", body: { value: "v" }, data: { key: "a/b", value: "v" } },
   // DELETE 是 T6 / O-1 新增的**通用**清键通道（键名约定归客户端，宿主不认识 pl: 前缀）。
   { route: "DELETE /meta/:key", client: "deleteMeta", call: (a) => a.deleteMeta("a/b"), method: "DELETE", url: "/api/prompt-enhancer/meta/a%2Fb", data: { key: "a/b", deleted: true } },
-  // 技能导出（T2 落地；T7 ②：本条与上面的 /ai/skill-descriptor 从「豁免」升级为**覆盖行**）
-  { route: "POST /skills/export", client: "exportPromptAsSkill", call: (a) => a.exportPromptAsSkill({ promptId: "p1" }), method: "POST", url: "/api/prompt-enhancer/skills/export", body: { promptId: "p1" }, data: { name: "weekly-report", path: "/skills/weekly-report/SKILL.md" } },
+  // 确认重试必须透传宿主返回的目标名和凭据。
+  { route: "POST /skills/export", client: "exportPromptAsSkill",
+    call: (a) => a.exportPromptAsSkill({ promptId: "p1", name: "weekly-report", conflictToken: "confirmation" }),
+    method: "POST", url: "/api/prompt-enhancer/skills/export",
+    body: { promptId: "p1", name: "weekly-report", conflictToken: "confirmation" },
+    data: { name: "weekly-report", path: "/skills/weekly-report/SKILL.md" } },
 ];
 
 /**

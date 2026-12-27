@@ -129,7 +129,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D22 | AI 面板等待时显示已用时长。取消返回发起处：操作菜单、起草面板或生成改稿前的检查报告。HTTP 响应提前关闭或插件卸载时，宿主取消在途等待，不启动后续候选或重试。 | `AIPolishButton.tsx`、`routes.ts#dispatch`、本文 §5 |
 | D23 | 写入冲突保护。管理器仅提交改动字段，保存和换稿携带宿主签发的 `contentVersion`。旧调用仍可省略该字段。创建需要淘汰时必须提交已确认的 ID，名单过期返回 409。确认导入按同 ID 覆盖在用条目或回收站条目，恢复遇到历史同 ID 冲突时保留两份并返回 409。 | `store.ts#createPromptWithEvictions`、`store.ts#importPrompts`、`prompt-edit.ts` |
 | D24 | 覆盖使用宿主整体替换正文和内联引用，不改独立附件。追加和替换尾部令牌用区间插入保留内联引用。公开输入状态未暴露引用选区卡片的完整坐标，含此类卡片的尾部编辑可能被宿主拒绝，界面保留草稿并提示失败。 | `insert.ts` |
-| D25 | 按实际落盘名识别同名归属，历史重复项不自动选主。宿主将确认凭据绑定到目标名、待导出内容、竞争归属和目标文件版本；状态变化时旧凭据不可写盘，旧布尔标记不授权覆盖。确认后转移唯一归属并撤销回收站旧归属。写盘失败回滚数据库归属；SQLite 与文件系统不共享原子提交。 | `routes.ts`、`store.ts#recordSkillExport`、`skills.ts#exportSkill` |
+| D25 | 按实际落盘名识别同名归属，历史重复项不自动选主。宿主将确认凭据绑定到目标名、待导出内容、竞争归属和目标文件版本；状态变化时旧凭据不可写盘，旧布尔标记不授权覆盖。确认后转移唯一归属并撤销回收站旧归属。写盘失败回滚数据库归属；SQLite 与文件系统不共享原子提交。 | D54、`skill-export.ts#exportPromptAsSkill`、`store.ts#recordSkillExport`、`skills.ts#exportSkill` |
 | D26 | 起草接收可选的下游执行环境，按模型能看到的上下文及可用工具生成自包含正文，交付前检查约束、能力和验收条件。按反馈改写时，同一接口携带生成本稿的输入、当前编辑稿及反馈，直接返回新版。失败或取消保留正文和反馈。 | `PromptDraftForm.tsx`、`draft.ts`、`ai.ts#draftPromptCore` |
 | D27 | 起草从已有信息补齐交付要求和验收条件，在正文写明影响执行的默认值和待补材料。一轮澄清只处理会改变任务的用户选择。结论依赖外部事实时，正文按需增加一手来源溯源、适用性检查和证据强度约束。 | `ai.ts#draftPromptCore` |
 | D28 | 起草按单次任务、可复用工作流或长期角色组织正文，并展示生成时理解的目标和执行前待补材料。起草面板触发的检查对照该稿的原始输入、澄清和按顺序采用的反馈。可把当前检查报告中的单条建议带回反馈框，由用户编辑并提交。 | `draft.ts`、`ai.ts#checkPromptCore`、`AIPolishButton.tsx` |
@@ -158,6 +158,7 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D51 | **设置值与就绪状态一起发布**：切换绑定即作废此前的 HTTP 回执。表单值和状态取自同一份镜像；每个缺失期从默认值、未就绪开始，GET 至多一次。GET 和 PUT 均返回完整设置，采纳成功回执即就绪，发起更早的请求不能再覆盖它。写失败仍向调用方报错，不作废在途读取。 | 本文 §4.2、`settings-store.ts`、[`settings-store.test.mjs`](../tests/settings-store.test.mjs) |
 | D52 | **面板动作随操作类型决定**：AI 请求允许取消并显示计时；模板存库和写回重试只显示进度，不提供取消或关闭。普通检查改稿拒写在原对照页提示，保留编辑稿与已有确认基线，不进入请求失败页。检查报告、对照和顶部动作由 `selectPanelView` 提供，入口仍负责校验 Composer 归属和执行命令。 | D38–D41、D44、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
 | D53 | **候选路由身份保留字段边界**：显式路由去重、结果缓存键和首选回填资格共用有序的 `(provider, model)` 二元组。斜杠拼接仅供展示，回退路由即使与首选同名也不能填充首选缓存。 | 本文 §5、D43、`ai-execution.ts#routeIdentity`、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
+| D54 | **技能覆盖确认归导出流程**：首次导出与重导共用 `exportPromptAsSkill`。HTTP 只校验输入和映射回执、错误；导出流程在 store 的归属事务内核验 D25 凭据并调用文件写入，拒绝或失败抛错以回滚归属。文件模块保留写前检查与临时文件替换。 | [`skill-export.ts`](../src/host/skill-export.ts)、[`host-skill-export.test.mjs`](../tests/host-skill-export.test.mjs)、[`skill-export-route.test.mjs`](../tests/skill-export-route.test.mjs) |
 
 ---
 

@@ -1,7 +1,7 @@
 /**
  * 技能导出**路由**的名字候选序（T6 / D-1 的宿主端；A / 重要-1 起改成**权威层**）。
  *
- * **现行次序**（`src/host/store.ts#recordSkillExport`，路由提供首次导出的候选）：
+ * **现行次序**（`src/host/store.ts#recordSkillExport`，`src/host/skill-export.ts` 提供首次导出的候选）：
  *   `prompt.skillName（非空）→ body.name → descriptor?.name`
  *
  * 为什么名字序必须在**权威层**（而不是只靠客户端每次都显式下发）：目录名是这个技能在官方根下的
