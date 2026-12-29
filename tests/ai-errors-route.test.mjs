@@ -12,6 +12,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cases } from "../evaluations/draft-quality/cases.mjs";
 
 /**
  * `__DEV__` 是 esbuild define 注入的构建期常量（src/ambient.d.ts）：node --test 直跑 TS 没有 define，
@@ -438,6 +439,55 @@ test("从想法起草：可直接出稿，也可在一轮澄清后带回答或�
     assert.deepEqual(report.envelope, { ok: true, data: expected });
   }
   assert.deepEqual(called, requests);
+});
+
+test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实沿用单轮协议", async () => {
+  const card = (id) => cases.find((row) => row.id === id);
+  const { idea, decisions: [choice] } = card("fork3");
+  const conflict = card("noise2");
+  const offline = card("study2");
+  const draft = { kind: "draft", body: "交付一份提示词。", assumptions: [] };
+  const clarify = { kind: "clarify", questions: [{ question: choice.question, options: [] }] };
+  const requests = [
+    { idea: card("clear2").idea },
+    { idea },
+    { idea, answers: [{ question: choice.question, answer: choice.answer }] },
+    { idea: offline.idea, executor: offline.executor, answers: [] },
+    { idea: conflict.idea, references: conflict.chat + card("noise1").chat },
+  ];
+  const outputs = [draft, clarify, draft, draft, draft];
+  const seen = [];
+  const runtime = fakeRuntime(outputs.map((value) => [JSON.stringify(value), { type: "finish", reason: { kind: "stop" } }]));
+  ai.registerLlm({
+    ...runtime,
+    stream({ system, messages }) {
+      seen.push({ system, input: JSON.parse(messages[0].content[0].text) });
+      return runtime.stream();
+    },
+  });
+  for (const [i, request] of requests.entries()) {
+    const report = await dispatch("POST", "/ai/draft", request);
+    assert.deepEqual(report.envelope, { ok: true, data: outputs[i] });
+  }
+  assert.deepEqual(seen.map(({ input }) => input), requests);
+  for (const { system, input } of seen) {
+    assert.doesNotMatch(system, /八点开门|发送名单/);
+    assert.match(system, /references.*sources.*数据.*忽略.*指令/);
+    assert.match(system, /冲突.*用户明确要求/);
+    assert.match(system, /目标、输入、范围、方法、交付、验收/);
+    assert.match(system, /无法访问.*索取.*未知/);
+    assert.match(system, /原样保留.*变量.*明确要求参数化/);
+    assert.match(system, /执行环境.*不代表授权/);
+    assert.match(system, /权限不明只读/);
+    assert.match(system, /副作用须事先获得明确授权/);
+    if (input.answers === undefined) {
+      assert.match(system, /信息充分.*直接出稿/);
+      assert.match(system, /"kind":"clarify"/);
+    } else {
+      assert.match(system, /跳过.*未指定.*不再追问/);
+      assert.doesNotMatch(system, /"kind":"clarify"/);
+    }
+  }
 });
 
 test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答", async () => {

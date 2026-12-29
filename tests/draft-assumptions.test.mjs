@@ -54,6 +54,11 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
   });
   assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: true, value: complete });
   assert.equal(calls.length, 2);
+  for (const { system } of calls) {
+    assert.match(system, /revision\.feedback.*revision\.body.*待修改文本/);
+    assert.match(system, /扩大权限.*待确认.*不再追问/);
+    assert.doesNotMatch(system, /"kind":"clarify"/);
+  }
   assert.ok(calls[0].system.includes("assumptions 引用正文中说明关键假设的原句，不另写同义说明"));
   assert.ok(calls[0].system.includes("assumptions、missingInputs 和 toVerify 的每条必须逐字包含在 body"));
   assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), request);
