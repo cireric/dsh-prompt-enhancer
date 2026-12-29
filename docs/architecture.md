@@ -159,6 +159,9 @@ SQLite 主库位于 `$DSH_HOME/prompt-enhancer/db/prompts.db`（[paths.ts](../sr
 | D52 | **面板动作随操作类型决定**：AI 请求允许取消并显示计时；模板存库和写回重试只显示进度，不提供取消或关闭。普通检查改稿拒写在原对照页提示，保留编辑稿与已有确认基线，不进入请求失败页。检查报告、对照和顶部动作由 `selectPanelView` 提供，入口仍负责校验 Composer 归属和执行命令。 | D38–D41、D44、[`ai-panel-session.test.mjs`](../tests/ai-panel-session.test.mjs) |
 | D53 | **候选路由身份保留字段边界**：显式路由去重、结果缓存键和首选回填资格共用有序的 `(provider, model)` 二元组。斜杠拼接仅供展示，回退路由即使与首选同名也不能填充首选缓存。 | 本文 §5、D43、`ai-execution.ts#routeIdentity`、[`ai-cache-integration.test.mjs`](../tests/ai-cache-integration.test.mjs) |
 | D54 | **技能覆盖确认归导出流程**：首次导出与重导共用 `exportPromptAsSkill`。HTTP 只校验输入和映射回执、错误；导出流程在 store 的归属事务内核验 D25 凭据并调用文件写入，拒绝或失败抛错以回滚归属。文件模块保留写前检查与临时文件替换。 | [`skill-export.ts`](../src/host/skill-export.ts)、[`host-skill-export.test.mjs`](../tests/host-skill-export.test.mjs)、[`skill-export-route.test.mjs`](../tests/skill-export-route.test.mjs) |
+| D55 | **目标，未实施：需求充分即出稿。** 保留用户原话与每稿生成依据，按有效片段整理需求。探索本身不换稿，后续回答可出稿；撤销改写同步撤销该次反馈及专属回答。每三轮仍需追问时由用户决定是否继续。直接生成只关闭追问。扩展 D18、D26、D27、D34 的单轮及改写规则。保留 D29 的原始假设检查；补入待补或核实步骤后必须再验最终正文，不能让新增文本绕过约束。 | [起草术语](../GLOSSARY.md)、本地 `draft-from-idea` 规格 S1–S4 |
+| D56 | **目标，未实施：起草内容与浮层分离。** 每个聊天在当前页面有独立临时起草会话，关闭可恢复，切换聊天隔离在途请求；最近一次改写可撤销。扩展 D39、D44 的起草生命周期，强化 D40 中起草及其试填的所有者、修订号与覆盖确认；写前复核最终待写文本与有效硬限制，可归因的写入成功才清稿。D1 的词库作用域、D38 存库语义不变。 | 本地 `draft-from-idea` 规格 S5、交互设计 U1–U6 |
+| D57 | **目标，未实施：先确定接收方再传递起草内容。** 起草及其检查、增强在 D30/D50 基础上限定路由所属实例的有效 LLM 绑定，从预览到分发核对实际接收方，只用已选目标，不复用通用结果缓存。聊天只发预览确认的可见片段；不能排除可撤回材料或派生内容时不自动重发。失效许可不随重试或撤销恢复。仍共用 D43 执行器，普通能力策略不变。 | 本地 `draft-from-idea` 规格 S6、技术方案 T3–T5 |
 
 ---
 
