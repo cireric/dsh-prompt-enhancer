@@ -2,6 +2,7 @@ import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 globalThis.__DEV__ = false;
+const { bindDraft } = await import("./helpers/draft-runtime.mjs");
 const ai = await import("../src/host/ai.ts");
 const { aiResultCache } = await import("../src/host/ai-cache.ts");
 const { parseDraftResult } = await import("../src/host/draft.ts");
@@ -42,7 +43,7 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
   const complete = { kind: "draft", body: request.revision.body + assumption + "列三个要点。", assumptions: [assumption] };
   const replies = [{ ...complete, body: request.revision.body + "列三个要点。" }, complete];
   const calls = [];
-  ai.registerLlm({
+  const { call } = bindDraft({
     listProviders: () => [{ id: "fake" }],
     listModels: async () => [{ id: "draft" }],
     resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: "off" }] } }),
@@ -51,8 +52,8 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
       yield { type: "text-delta", index: 0, text: JSON.stringify(replies[Math.min(calls.length - 1, 1)]) };
       yield { type: "finish", reason: { kind: "stop" } };
     },
-  });
-  assert.deepEqual(await ai.draftPromptCore(request, settings), { ok: true, value: complete });
+  }, { config: settings });
+  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), { ok: true, value: complete });
   assert.equal(calls.length, 2);
   for (const { system } of calls) {
     assert.match(system, /revision\.feedback.*revision\.body.*待修改文本/);
@@ -69,7 +70,7 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
 
 test("两轮仍未把假设写进正文时失败，不缓存不完整稿", async () => {
   let calls = 0;
-  ai.registerLlm({
+  const { call } = bindDraft({
     listProviders: () => [{ id: "fake" }],
     listModels: async () => [{ id: "draft" }],
     async *stream() {
@@ -77,10 +78,10 @@ test("两轮仍未把假设写进正文时失败，不缓存不完整稿", async
       yield { type: "text-delta", index: 0, text: JSON.stringify({ kind: "draft", body: "分析构建耗时。", assumptions: ["只读，不修改文件。"] }) };
       yield { type: "finish", reason: { kind: "stop" } };
     },
-  });
+  }, { config: settings });
   const request = { idea: "构建很慢", answers: [] };
   const rejected = { ok: false, code: "schema-mismatch", detail: "输出不符合系统消息的 JSON 结构或内容要求，请核对字段与内容后重新输出。" };
-  assert.deepEqual(await ai.draftPromptCore(request, settings), rejected);
-  assert.deepEqual(await ai.draftPromptCore(request, settings), rejected);
+  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), rejected);
+  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), rejected);
   assert.equal(calls, 4);
 });

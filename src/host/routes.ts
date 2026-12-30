@@ -29,7 +29,7 @@ import { searchDraftSources, type DraftSearchService } from "./draft-search.ts";
 import { exportPromptAsSkill, SkillExportError } from "./skill-export.ts";
 import * as store from "./store.ts";
 import { clearRouteCache } from "./ai.ts";
-import { getSettings, isSettingsAvailable, updateSettings, type SettingsHostLike } from "./settings.ts";
+import { getSettings, isSettingsAvailable, updateSettings } from "./settings.ts";
 import { safeErrorCode, startReviewTrace, type ReviewTrace } from "./review-trace.ts";
 import { readTemplateVariables } from "../template-variables.ts";
 import { IMPORT_REQUEST_OVERHEAD, MAX_REQUEST_BODY_BYTES } from "../backup-transfer.ts";
@@ -295,7 +295,7 @@ function stamp(): string {
 // ── 路由清单（单一真源）────────────────────────────────────────────────────
 
 /** 每次 apply 独有；路由保留绑定本身，以便读取随后注入或撤下的能力。 */
-export interface HostBinding extends SettingsHostLike {
+export interface HostBinding extends ai.DraftOwner {
   web?: DraftSearchService;
 }
 
@@ -547,7 +547,8 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
       if (body.draftContext !== undefined && (!draftContext || draftContext.revision)) {
         return fail(res, 400, "起草上下文格式不正确");
       }
-      const checked = await ai.checkPromptCore(text, getSettings(host), trace, signal, draftContext);
+      const checked = await ai.checkPromptCore(text, getSettings(host), trace, signal, draftContext,
+        draftContext ? host.draft?.authorize(body.target) : undefined);
       if (!checked.ok) return failAi(res, checked, trace);
       return ok(res, checked.value);
     },
@@ -569,9 +570,10 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     pattern: "POST /ai/draft",
     match: shape("ai", "draft"),
     handle: async ({ req, res, host, trace, signal }) => {
-      const request = readDraftRequest(await readBody(req, res, signal));
+      const body = await readBody(req, res, signal);
+      const request = readDraftRequest(body);
       if (!request) return fail(res, 400, "起草参数格式不正确");
-      const result = await ai.draftPromptCore(request, getSettings(host), trace, signal);
+      const result = await ai.draftPromptCore(request, getSettings(host), trace, signal, host.draft?.authorize(body.target));
       if (!result.ok) return failAi(res, result, trace);
       return ok(res, result.value);
     },

@@ -20,7 +20,7 @@ const HOME_BEFORE_API_TEST = process.env.DSH_HOME;
 
 // 假 IncomingMessage / ServerResponse（+ 「真跑一次分发」）**在 `tests/helpers/fake-http.mjs`**：
 // 本文件原先的那份与 meta-delete / skill-export-route 逐字相同（R1 必修 1 / 追加项），现已统一。
-// **本文件的其它用例都不需要它**——只有下面那条「真分发」用例会绕过打桩的 fetch，直接调宿主的 handler。
+// AI 拒发和回收站信封用例绕过打桩的 fetch，直接调宿主的 handler。
 
 /** 打桩 globalThis.fetch：记录每次调用，调用方必须 try/finally 复原。 */
 function stubFetch(handler) {
@@ -490,6 +490,26 @@ test("deleteTag 400（标签在用）：ApiError.status 400，文案里带用量
     assert.equal(s.calls[0].init.method, "DELETE");
   } finally {
     s.restore();
+  }
+});
+
+test("AI 账本：旧起草和带依据检查无归属目标时真分发拒发，客户端成功桩不代表可用", async (t) => {
+  globalThis.__DEV__ = false;
+  const home = mkdtempSync(join(tmpdir(), "dpe-target-"));
+  process.env.DSH_HOME = home;
+  t.after(() => {
+    if (HOME_BEFORE_API_TEST === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = HOME_BEFORE_API_TEST;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { makeRoutes } = await import("../src/host/routes.ts");
+  const { API_PREFIX } = await import("../src/types.ts");
+  const dispatch = makeDispatch({ makeRoutes, API_PREFIX });
+  const idea = "查构建慢的原因";
+  for (const [path, body] of [["/ai/draft", { idea, answers: [] }], ["/ai/check", { body: "草稿", draftContext: { idea } }]]) {
+    const result = await dispatch("POST", path, body);
+    assert.equal(result.status, 503);
+    assert.equal(result.envelope.error.code, "route");
   }
 });
 

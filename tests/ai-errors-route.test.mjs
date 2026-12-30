@@ -29,7 +29,151 @@ const { API_PREFIX } = await import("../src/types.ts");
 const ai = await import("../src/host/ai.ts");
 const { fakeReq, fakeRes, makeDispatch } = await import("./helpers/fake-http.mjs");
 
-const dispatch = makeDispatch({ makeRoutes, API_PREFIX });
+const { bindDraft } = await import("./helpers/draft-runtime.mjs");
+const host = {};
+const send = makeDispatch({ makeRoutes: () => makeRoutes(host), API_PREFIX });
+function dispatch(method, path, body) {
+  if (path === "/ai/draft" || body?.draftContext) {
+    return send(method, path, { ...body, target: host.draft?.target() });
+  }
+  return send(method, path, body);
+}
+
+beforeEach(() => {
+  delete host.config;
+  delete host.draft;
+});
+
+test("旧起草和带依据检查拒绝缺失、伪造或不匹配的目标，不接受客户端重试许可", async () => {
+  const calls = [];
+  bindDraft({ ...fakeRuntime([]), stream({ provider }) {
+    calls.push(provider);
+    return fakeStream(["invalid", { type: "finish", reason: { kind: "stop" } }])();
+  } }, host);
+  const valid = host.draft.target();
+  for (const [path, body] of [["draft", { idea: "idea" }], ["check", { body: "body", draftContext: { idea: "idea" } }]]) {
+    const before = calls.length;
+    for (const target of [undefined, { ...valid, provider: "other" }, { ...valid, model: "other" }, { ...valid, bindingVersion: "old" }]) {
+      const result = await send("POST", "/ai/" + path, { ...body, target });
+      assert.equal(result.envelope.error.code, "route");
+    }
+    assert.equal(calls.length, before);
+    const result = await send("POST", "/ai/" + path, { ...body, target: valid, allowDiagnosis: true });
+    assert.equal(result.envelope.error.code, "schema-mismatch");
+    assert.equal(calls.length, before + 1);
+  }
+});
+
+test("可撤回材料即使断连迟到也只发 A 一次；A 不可用不发现 B", async () => {
+  const received = [], catalogs = [];
+  const targetHost = { config: { aiProvider: "A", aiModel: "chat" } };
+  let unavailable = false;
+  bindDraft({
+    listProviders() { catalogs.push("lookup"); return [{ id: "B" }]; },
+    listModels: async () => [{ id: "chat" }],
+    async resolveModelInfo() { if (unavailable) throw new Error("PRIVATE"); return {}; },
+    stream({ provider }) {
+      received.push(provider);
+      ai.clearRouteCache();
+      return fakeStream(["invalid", { type: "finish", reason: { kind: "stop" } }])();
+    },
+  }, targetHost);
+  const input = { idea: "idea", references: "material", target: targetHost.draft.target() };
+  for (const code of ["schema-mismatch", "route"]) {
+    const res = Object.assign(new EventEmitter(), fakeRes());
+    const request = makeRoutes(targetHost)[0].handler(fakeReq("POST", API_PREFIX + "/ai/draft", input), res);
+    await new Promise(resolve => setImmediate(resolve));
+    res.emit("close");
+    await request;
+    assert.equal(JSON.parse(res.body).error.code, code);
+    unavailable = true;
+  }
+  assert.deepEqual(received, ["A"]);
+  assert.deepEqual(catalogs, []);
+});
+
+test("起草按实例分发，同名 A→B→A 不恢复旧快照；准备、诊断和接收结果时换绑均停止", async (t) => {
+  const received = [];
+  const a = { config: { aiProvider: "demo", aiModel: "chat" } }, b = { config: { ...a.config } };
+  let change, revision = 1;
+  const bind = (owner, name) => {
+    const binding = bindDraft({
+      listProviders: () => [{ id: "fallback" }], listModels: async () => [{ id: "chat" }],
+      async resolveModelInfo() { change?.("prepare"); return {}; },
+      async *stream({ provider }) {
+        received.push([name, provider]);
+        change?.("receive");
+        yield { type: "text-delta", index: 0, text: change ? "invalid" : '{"kind":"draft","body":"ok","assumptions":[]}' };
+        yield { type: "finish", reason: { kind: "stop" } };
+      },
+    }, owner, () => revision);
+    t.after(binding.release);
+    return binding;
+  };
+  const run = (call, trace) => ai.draftPromptCore({ idea: "same" }, a.config, trace, undefined, call);
+  const first = bind(a, "A"), second = bind(b, "B");
+  const old = first.call();
+  for (const call of [old, second.call(), old]) assert.equal((await run(call)).ok, true);
+  first.release();
+  bind(a, "B").release();
+  const next = bind(a, "A");
+  assert.equal((await run(old)).code, "route");
+  assert.deepEqual(received, [["A", "demo"], ["B", "demo"], ["A", "demo"]]);
+  for (const stage of ["prepare", "receive", "candidate-rejected"]) {
+    received.length = 0;
+    change = event => {
+      if (event !== stage) return;
+      if (stage === "prepare") revision++;
+      else bind(a, "B");
+      change = undefined;
+    };
+    const events = [];
+    const result = await run(next.call(), event => { events.push(event); change?.(event); });
+    assert.equal(result.code, "route");
+    assert.ok(!events.includes("candidate-accepted"));
+    if (stage === "receive") assert.ok(!events.includes("validation-end"));
+    assert.deepEqual(received, stage === "prepare" ? [] : [["A", "demo"]]);
+    bind(a, "A");
+  }
+});
+
+test("起草排队后更改设置、替换 Adapter、解绑或取消都不再准备或发送", { timeout: 2000 }, async () => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const received = [];
+  const runtime = {
+    async resolveModelInfo() { received.push("prepare"); return {}; },
+    async *stream() {
+      received.push("stream");
+      started.resolve();
+      await finish.promise;
+      yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"ok","assumptions":[]}' };
+      yield { type: "finish", reason: { kind: "stop" } };
+    },
+  };
+  const run = (binding, trace, signal) => ai.draftPromptCore({ idea: "same" }, binding.host.config, trace, signal, binding.call());
+  const running = run(bindDraft(runtime));
+  await started.promise;
+  const pending = [];
+  for (const stage of ["settings", "adapter", "release", "cancel"]) {
+    let revision = 1;
+    const binding = bindDraft(runtime, {}, () => revision);
+    const controller = new AbortController();
+    const queued = Promise.withResolvers();
+    const result = run(binding, event => { if (event === "queue-enter") queued.resolve(); }, controller.signal);
+    await queued.promise;
+    if (stage === "settings") binding.host.config.aiModel = "changed";
+    if (stage === "adapter") revision++;
+    if (stage === "release") binding.release();
+    if (stage === "cancel") {
+      controller.abort();
+      await assert.rejects(result, { name: "AbortError" });
+    } else pending.push(result);
+  }
+  finish.resolve();
+  assert.equal((await running).ok, true);
+  for (const result of await Promise.all(pending)) assert.equal(result.code, "route");
+  assert.deepEqual(received, ["prepare", "stream"]);
+});
 
 test("关闭 AI 请求会取消正在运行的模型，跳过回退与重试，并允许下一次检查", { timeout: 2000 }, async () => {
   const started = Promise.withResolvers();
@@ -126,13 +270,13 @@ test("检查提示词：只回审查报告，接受原文引用，也允许没�
 
 test("检查提示词：要求模型过滤低价值问题，并给出可直接用的改法或待确认问题", async () => {
   const systems = [];
-  ai.registerLlm({
+  bindDraft({
     ...fakeRuntime([]),
     stream({ system }) {
       systems.push(system);
       return fakeStream(['{"findings":[]}', { type: "finish", reason: { kind: "stop" } }])();
     },
-  });
+  }, host);
   const body = "只审查，不改文件。发现问题直接修复。";
   for (const input of [{ body }, { body, draftContext: { idea: "只审查，不改文件" } }]) {
     const report = await dispatch("POST", "/ai/check", input);
@@ -253,7 +397,7 @@ test("起草后的检查和增强：首选模型在第 45 秒完成时仍可返�
   }
 });
 
-test("检查、增强和起草对所有候选使用 180 秒上限，并扣除已用预算", async (t) => {
+test("普通检查和增强对所有候选使用 180 秒上限，并扣除已用预算", async (t) => {
   const body = "检查并起草一份有明确验收标准的提示词。";
   const time = t.mock.method(Date, "now", () => 100_000);
   const timeouts = [];
@@ -265,8 +409,6 @@ test("检查、增强和起草对所有候选使用 180 秒上限，并扣除已
   const scenarios = [
     [() => ai.checkPromptCore(body, settings), { findings: [] }, 180_000, 35_000],
     [() => ai.refinePromptCore(body, settings), { title: "起草", tags: [], summary: "", body }, 0, 180_000],
-    [() => ai.draftPromptCore({ idea: body, answers: [] }, settings),
-      { kind: "draft", body, assumptions: [] }, 180_000, 35_000],
   ];
   for (const [run, expected, elapsed, fallbackTimeout] of scenarios) {
     timeouts.length = 0;
@@ -289,6 +431,25 @@ test("检查、增强和起草对所有候选使用 180 秒上限，并扣除已
     assert.deepEqual(providers, ["preferred", "fallback"]);
     assert.deepEqual(timeouts, [180_000, fallbackTimeout]);
   }
+});
+
+test("起草只在同一目标诊断，180 秒首试扣除后余 35 秒", async (t) => {
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  const limits = [], calls = [];
+  t.mock.method(AbortSignal, "timeout", ms => { limits.push(ms); return new AbortController().signal; });
+  const { call } = bindDraft({
+    listProviders: () => [{ id: "fallback" }], listModels: async () => [{ id: "chat" }],
+    stream({ provider, maxTokens }) {
+      calls.push([provider, maxTokens]);
+      now += 180_000;
+      return fakeStream([{ type: "finish", reason: { kind: "aborted" } }])();
+    },
+  }, host);
+  const result = await ai.draftPromptCore({ idea: "test" }, host.config, undefined, undefined, call());
+  assert.equal(result.code, "timeout");
+  assert.deepEqual(calls, [["fake", 8192], ["fake", 8192]]);
+  assert.deepEqual(limits, [180_000, 35_000]);
 });
 
 test("检查与增强：首选模型仅输出推理时，下一候选关闭推理并返回结果", async () => {
@@ -378,12 +539,12 @@ test("正式构建的润色、起草、搜索和技能描述符均记录请求�
   rmSync(logDir, { recursive: true, force: true });
   const body = "PRIVATE_INPUT_CANARY";
   const stop = { type: "finish", reason: { kind: "stop" } };
-  ai.registerLlm(fakeRuntime([
+  bindDraft(fakeRuntime([
     ["PRIVATE_POLISH_CANARY", stop],
     [JSON.stringify({ kind: "draft", body: "PRIVATE_DRAFT_RESPONSE_CANARY", assumptions: [] }), stop],
     ["无效的描述符", stop],
     [JSON.stringify({ name: "example", description: "Example" }), stop],
-  ]));
+  ]), host);
   for (const [path, input] of [
     ["polish", { body }], ["polish", { body }], ["draft", { idea: body }],
     ["draft/search", { query: body }], ["skill-descriptor", { body }],
@@ -420,13 +581,13 @@ test("从想法起草：可直接出稿，也可在一轮澄清后带回答或�
   const runtime = fakeRuntime([direct, clarify, direct, skipped].map((value) => [
     JSON.stringify(value), { type: "finish", reason: { kind: "stop" } },
   ]));
-  ai.registerLlm({
+  bindDraft({
     ...runtime,
     stream: (options) => {
       called.push(JSON.parse(options.messages[0].content[0].text));
       return runtime.stream();
     },
-  });
+  }, host);
   const requests = [
     { idea: "只分析构建耗时，列出瓶颈和证据" },
     { idea: "构建很慢" },
@@ -458,13 +619,13 @@ test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实�
   const outputs = [draft, clarify, draft, draft, draft];
   const seen = [];
   const runtime = fakeRuntime(outputs.map((value) => [JSON.stringify(value), { type: "finish", reason: { kind: "stop" } }]));
-  ai.registerLlm({
+  bindDraft({
     ...runtime,
     stream({ system, messages }) {
       seen.push({ system, input: JSON.parse(messages[0].content[0].text) });
       return runtime.stream();
     },
-  });
+  }, host);
   for (const [i, request] of requests.entries()) {
     const report = await dispatch("POST", "/ai/draft", request);
     assert.deepEqual(report.envelope, { ok: true, data: outputs[i] });
@@ -498,7 +659,7 @@ test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答",
   const draft = { kind: "draft", body: "按中国大陆官方人民币价格比较两款耳机，并核实降噪规格。", assumptions: [] };
   const stop = { type: "finish", reason: { kind: "stop" } };
   const requests = [];
-  ai.registerLlm({
+  const { call } = bindDraft({
     ...fakeRuntime([]),
     async resolveModelInfo() {
       return { reasoning: { efforts: [{ id: "off" }], defaultEffort: "high" } };
@@ -512,11 +673,11 @@ test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答",
       }
       return fakeStream([JSON.stringify(draft), stop])();
     },
-  });
+  }, host);
   const first = await dispatch("POST", "/ai/draft", { idea });
   assert.deepEqual(first.envelope, { ok: true, data: clarify });
-  const second = await dispatch("POST", "/ai/draft", { idea, answers });
-  assert.deepEqual(second.envelope, { ok: true, data: draft });
+  const second = await ai.draftPromptCore({ idea, answers }, host.config, undefined, undefined, call());
+  assert.deepEqual(second, { ok: true, value: draft });
   assert.equal(requests.length, 3);
   assert.deepEqual(requests[2].input.answers, answers);
   assert.match(requests[2].input.retryDiagnosis, /schema-mismatch/);
@@ -524,7 +685,7 @@ test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答",
 
 test("从想法起草：已回答或跳过后拒绝再次追问", async () => {
   const response = { kind: "clarify", questions: [{ question: "是否允许改文件？", options: [] }] };
-  ai.registerLlm(fakeRuntime([[JSON.stringify(response), { type: "finish", reason: { kind: "stop" } }]]));
+  bindDraft(fakeRuntime([[JSON.stringify(response), { type: "finish", reason: { kind: "stop" } }]]), host);
   const report = await dispatch("POST", "/ai/draft", { idea: "查构建耗时", answers: [] });
   assert.equal(report.status, 503);
   assert.equal(report.envelope.error.code, "schema-mismatch");
@@ -540,21 +701,21 @@ test("起草与改写：向模型传入执行环境，反馈基于当前编辑�
   const stop = { type: "finish", reason: { kind: "stop" } };
   const seen = [];
   const runtime = fakeRuntime([draft, clarification, revised].map((output) => [JSON.stringify(output), stop]));
-  ai.registerLlm({
+  const { call } = bindDraft({
     ...runtime,
     stream(options) {
       seen.push({ input: JSON.parse(options.messages[0].content[0].text), system: options.system });
       return runtime.stream();
     },
-  });
+  }, host);
 
   const first = await dispatch("POST", "/ai/draft", { idea, executor: ` ${executor} ` });
   assert.deepEqual(first.envelope, { ok: true, data: draft });
   assert.deepEqual(seen[0].input, { idea, executor });
   assert.match(seen[0].system, /执行者实际可见的信息、可用的工具与权限/);
 
-  const second = await dispatch("POST", "/ai/draft", { idea, executor, revision });
-  assert.deepEqual(second.envelope, { ok: true, data: revised });
+  const second = await ai.draftPromptCore({ idea, executor, revision }, host.config, undefined, undefined, call());
+  assert.deepEqual(second, { ok: true, value: revised });
   assert.deepEqual(seen[1].input, { idea, executor, revision });
   assert.match(seen[1].system, /按 revision\.feedback 修改 revision\.body/);
   assert.match(seen[2].input.retryDiagnosis, /schema-mismatch/);
@@ -579,13 +740,13 @@ test("起草的待补材料保留在正文，检查按原需求和已采用反�
     ['{"findings":[]}', stop],
     ['{"findings":[]}', stop],
   ]);
-  ai.registerLlm({
+  bindDraft({
     ...runtime,
     stream(options) {
       seen.push(JSON.parse(options.messages[0].content[0].text));
       return runtime.stream();
     },
-  });
+  }, host);
   const draftContext = { idea, executor, feedbackHistory };
   const result = await dispatch("POST", "/ai/draft", {
     ...draftContext,
@@ -629,9 +790,7 @@ test("起草拒绝无效的执行环境或改写参数", async (t) => {
 });
 
 test("起草核实：只搜索用户关键词，来源可用于起草，搜索不可用时仍可生成", async () => {
-  const host = {};
-  const routes = makeRoutes(host);
-  const dispatch = makeDispatch({ makeRoutes: () => routes, API_PREFIX });
+  // 搜索和起草属于同一个宿主实例。
   const source = { url: "https://www.apple.com/airpods/compare/", title: "AirPods 官方对比" };
   const query = "AirPods 4 AirPods 5 Apple";
   const verification = "先根据 Apple 官方页面核实 AirPods 5 型号和版本，再比较。";
@@ -639,7 +798,7 @@ test("起草核实：只搜索用户关键词，来源可用于起草，搜索�
   const references = "价格以中国大陆为准。";
   const seen = [];
   const runtime = fakeRuntime([[JSON.stringify({ kind: "draft", body: idea, assumptions: [], toVerify: [verification] }), { type: "finish", reason: { kind: "stop" } }]]);
-  ai.registerLlm({
+  bindDraft({
     ...runtime,
     stream(options) {
       assert.match(options.system, /原样保留用户指定/);
@@ -647,7 +806,7 @@ test("起草核实：只搜索用户关键词，来源可用于起草，搜索�
       seen.push(JSON.parse(options.messages[0].content[0].text));
       return runtime.stream();
     },
-  });
+  }, host);
   host.web = {
     async search(request, signal) {
       assert.deepEqual(request, { query, maxResults: 4 });

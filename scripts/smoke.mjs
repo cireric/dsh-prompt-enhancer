@@ -271,6 +271,7 @@ if (hostMod !== null && typeof hostMod.apply === "function") {
       const scope = {
         llm: undefined,
         web: undefined,
+        on: fakeCtx.on,
         effect(fn, name) {
           calls.push(["effect", name]);
           const dispose = fn();
@@ -308,6 +309,7 @@ if (hostMod !== null && typeof hostMod.apply === "function") {
   // 那条 effect 里注册路由——账本把「谁在谁里面」也一并钉住。
   const wantOrder = [
     "inject:llm",
+    "on:llm/adapters-updated fn",
     "inject:web",
     "inject:webServer",
     "effect:prompt-enhancer: routes",
@@ -316,7 +318,7 @@ if (hostMod !== null && typeof hostMod.apply === "function") {
     "effect:prompt-enhancer: lifecycle",
   ];
   if (!same(kinds, wantOrder)) {
-    fail("host 装配账本不符（应为 inject llm → inject web → inject webServer → on volatile-update → effect lifecycle）\n"
+    fail("host 装配账本不符（应为 inject llm → on adapters-updated → inject web → inject webServer → on volatile-update → effect lifecycle）\n"
       + "      期望 " + JSON.stringify(wantOrder) + "\n      实为 " + JSON.stringify(kinds));
   } else ok("host 装配账本逐条相符 " + JSON.stringify(kinds));
 

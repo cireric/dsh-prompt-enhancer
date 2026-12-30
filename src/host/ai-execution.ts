@@ -75,7 +75,14 @@ export interface AiCallRequest {
 /** 调用形态：数值由预设给，语义由策略开关给。 */
 export type CallPreset = "text" | "structured";
 
+interface RestrictedRoute {
+  route: AiRoute;
+  current(): boolean;
+  allowDiagnosis: boolean;
+}
+
 export interface CallPolicy {
+  restricted?: RestrictedRoute;
   preset: CallPreset;
   /** 输出上限；缺省取预设（text 2048 / structured 4096）。D21：检查报告用 2048。 */
   maxTokens?: number;
@@ -149,6 +156,7 @@ interface CandidateSuccess<T> {
 }
 
 interface AttemptOptions {
+  restricted?: RestrictedRoute;
   maxTokens: number;
   attemptLimitMs: number;
   preferReasoningOff: boolean;
@@ -279,6 +287,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     trace: ReviewTrace | undefined,
     preferReasoningOff: boolean,
     requestSignal: AbortSignal | undefined,
+    restricted?: RestrictedRoute,
   ): Promise<AiAttempt> {
     const deadline = AbortSignal.timeout(timeoutMs);
     const signal = requestSignal ? AbortSignal.any([deadline, requestSignal]) : deadline;
@@ -287,7 +296,20 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     let reasoningEffort: GenerateOptions["reasoningEffort"];
     let supportsReasoningOff: boolean | undefined;
     let defaultReasoningEffort: string | undefined;
-    if (preferReasoningOff) {
+    let prepared;
+    if (restricted) {
+      try {
+        prepared = await waitForSignal(runtime.prepareCall({ provider: route.provider, model: route.model, temperature: 0.4 }, signal,
+          (controls, info) => {
+            const off = info.reasoning?.efforts.find(({ id }) => id === "off")?.id;
+            return off ? { ...controls, reasoningEffort: off, maxTokens }
+              : { ...controls, maxTokens: STRUCTURED_MAX_TOKENS_WITH_REASONING };
+          }), signal);
+      } catch {
+        requestSignal?.throwIfAborted();
+        return { ok: false, failure: attemptFailure(signal.aborted ? "timeout" : "route", "prepare failed") };
+      }
+    } else if (preferReasoningOff) {
       try {
         const lookup = runtime.resolveModelInfo?.(route.provider, route.model, signal);
         const modelInfo = lookup && await waitForSignal(lookup, signal);
@@ -319,6 +341,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
       maxTokens,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       temperature: 0.4,
+      ...prepared?.config,
       signal,
     };
 
@@ -328,14 +351,18 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     let chunks = 0;
     let finishSeen = false;
     const onTimeout = () => trace?.("attempt-deadline", { callMs: elapsed(), chunks, firstTextMs, firstReasoningMs });
+    if (restricted && (!prepared || !restricted.current() || signal.aborted
+      || options.provider !== route.provider || options.model !== route.model)) {
+      return { ok: false, failure: attemptFailure("route", "target unavailable") };
+    }
     trace?.("stream-start", {
-      timeoutMs, maxTokens, temperature: options.temperature, reasoningEffort, defaultReasoningEffort,
+      timeoutMs, maxTokens: options.maxTokens, temperature: options.temperature, reasoningEffort: options.reasoningEffort, defaultReasoningEffort,
       supportsReasoningOff, modelInfoMs: elapsed(), systemChars: system.length, inputChars: content.length,
       messageCount: options.messages.length,
     });
     if (trace) deadline.addEventListener("abort", onTimeout, { once: true });
     try {
-      for await (const chunk of runtime.stream(options)) {
+      for await (const chunk of prepared ? prepared.stream(options) : runtime.stream(options)) {
         if (trace) {
           chunks++;
           if (chunk.type === "finish") finishSeen = true;
@@ -378,13 +405,13 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     if (deadline.aborted || (finish.kind !== "stop" && finish.kind !== "max-tokens")) {
       const timedOut = deadline.aborted || finish.kind === "aborted" || failureCode?.toUpperCase() === "TIMEOUT";
       const code: AiErrorCode = timedOut ? "timeout" : "unknown";
-      const detail = `collect abort ${finish.kind}${failureCode ? ` (${failureCode})` : ""} ${route.provider}/${route.model}`;
+      const detail = restricted ? code : `collect abort ${finish.kind}${failureCode ? ` (${failureCode})` : ""} ${route.provider}/${route.model}`;
       log(detail);
       return { ok: false, failure: attemptFailure(code, detail) };
     }
 
     if (!text) {
-      const detail = `collect empty ${route.provider}/${route.model}`;
+      const detail = restricted ? "empty-output" : `collect empty ${route.provider}/${route.model}`;
       log(detail);
       return { ok: false, failure: attemptFailure("empty-output", detail) };
     }
@@ -402,7 +429,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     candidates: AsyncIterable<AiRoute>,
     budget: AiBudget,
     accept: Accept<T>,
-    { maxTokens, attemptLimitMs, preferReasoningOff, trace, signal }: AttemptOptions,
+    { maxTokens, attemptLimitMs, preferReasoningOff, trace, signal, restricted }: AttemptOptions,
   ): Promise<CandidateSuccess<T> | Extract<AiAttempt, { ok: false }>> {
     let index = 0;
     let lastFailure = attemptFailure("route", "fallback: no candidates");
@@ -413,7 +440,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
         trace(event, { candidate, provider: route.provider, model: route.model, ...fields }));
       if (attemptTimeoutMs(budget, Date.now(), attemptLimitMs) === 0) break;
 
-      log(`fallback try ${route.provider}/${route.model}`);
+      if (!restricted) log(`fallback try ${route.provider}/${route.model}`);
       const queued = performance.now();
       traceAttempt?.("queue-enter", { remainingMs: remainingMs(budget) });
       const attempt = await withLlmLock(async (): Promise<AiAttempt> => {
@@ -425,13 +452,15 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
           traceAttempt?.("budget-exhausted", { stage: "after-queue" });
           return { ok: false, failure: attemptFailure("timeout", "ai budget exhausted") };
         }
-        return collectText(route, system, content, timeoutAfterQueue, maxTokens, traceAttempt, preferReasoningOff, signal);
+        if (restricted && !restricted.current()) return { ok: false, failure: attemptFailure("route", "target unavailable") };
+        return collectText(route, system, content, timeoutAfterQueue, maxTokens, traceAttempt, preferReasoningOff, signal, restricted);
       });
       signal.throwIfAborted();
+      if (restricted && !restricted.current()) return { ok: false, failure: attemptFailure("route", "target unavailable") };
       if (attempt.ok) {
         const decoded = accept(attempt.text, traceAttempt ?? (() => {}));
         if ("value" in decoded) {
-          log(`fallback use ${route.provider}/${route.model}`);
+          if (!restricted) log(`fallback use ${route.provider}/${route.model}`);
           traceAttempt?.("candidate-accepted");
           return { ok: true, text: attempt.text, route, value: decoded.value };
         }
@@ -454,16 +483,22 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
     ): Promise<AiOutcome<T>> {
       const preset = PRESETS[policy.preset];
       const budget = options.budget ?? startAiBudget(preset.totalMs);
-      const trace = options.trace;
+      const { restricted } = policy;
+      const trace: ReviewTrace | undefined = restricted && options.trace ? (event, fields) => {
+        const safe = Object.entries(fields ?? {}).filter(([key, value]) => typeof value === "number" || key === "code" || key === "result");
+        options.trace?.(event, Object.fromEntries(safe));
+      } : options.trace;
       const signal = options.signal;
       const maxTokens = policy.maxTokens ?? preset.maxTokens;
-      const rounds = Math.max(1, policy.rounds ?? 1);
-      const useCache = policy.cache !== false;
-      const useDiagnosis = policy.diagnosis !== false;
+      const rounds = restricted ? 1 : Math.max(1, policy.rounds ?? 1);
+      const useCache = !restricted && policy.cache !== false;
+      const useDiagnosis = (!restricted || restricted.allowDiagnosis) && policy.diagnosis !== false;
 
       return withAiBudget<AiOutcome<T>>(budget, signal, trace, { ok: false, code: "timeout" }, async (requestSignal) => {
         const epoch = catalogEpoch;
-        const candidates = candidateRounds(request.settings, budget, requestSignal, trace);
+        if (restricted && !restricted.current()) return { ok: false, code: "route" };
+        const candidates = restricted ? async function* () { yield restricted.route; }
+          : candidateRounds(request.settings, budget, requestSignal, trace);
         const primary = (await candidates().next()).value;
         requestSignal.throwIfAborted();
         if (!primary) return { ok: false, code: "route" };
@@ -501,6 +536,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
               : JSON.stringify({ ...(request.input as Record<string, unknown>), retryDiagnosis: diagnosis });
             return attemptAllCandidates<T>(request.system, content, candidates(), budget, accept, {
               maxTokens,
+              restricted,
               attemptLimitMs: preset.attemptMs,
               preferReasoningOff: preset.preferReasoningOff,
               trace: roundTrace,
@@ -511,6 +547,7 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
             ? await withDiagnosticRetry(sweep, expectation)
             : await sweep();
           requestSignal.throwIfAborted();
+          if (restricted && !restricted.current()) return { ok: false, code: "route" };
           if (result.ok) {
             if (useCache && routeIdentity(result.route) === primaryKey
               && catalogEpoch === epoch && remainingMs(budget) > 0 && (deps.isActive?.() ?? true)) {

@@ -36,6 +36,119 @@ async function installHost(services = {}, config = {}, entryId) {
   return { fiber, routes: currentRoutes, dispatch: makeDispatch({ makeRoutes: currentRoutes, API_PREFIX }) };
 }
 
+test("起草目标只属于本次注入，连接、设置或注册代次失效不能复活", async (t) => {
+  const { registerLlm } = await import("../src/host/ai.ts");
+  const runtime = catalogRuntime("demo");
+  const config = { aiProvider: "demo", aiModel: "chat" };
+  const a = { config }, b = { config };
+  let revision = 1;
+  const bind = owner => {
+    const release = registerLlm(runtime, owner, () => revision);
+    t.after(release);
+    return release;
+  };
+  const unproven = { config };
+  t.after(registerLlm(runtime, unproven));
+  assert.equal(unproven.draft.target(), undefined);
+  const releaseA = bind(a);
+  bind(b);
+  for (const field of ["aiProvider", "aiModel"]) {
+    const original = config[field];
+    for (const value of ["", "  ", { get() { throw new Error("PRIVATE"); } }]) {
+      config[field] = value;
+      assert.equal(a.draft.target(), undefined);
+    }
+    config[field] = original;
+  }
+  const first = a.draft.target();
+  assert.equal(first.provider, "demo");
+  assert.equal(b.draft.authorize(first), undefined);
+  const other = b.draft.target();
+  releaseA();
+  assert.deepEqual(b.draft.target(), other);
+  bind(a);
+  assert.equal(a.draft.authorize(first), undefined);
+  for (const change of [() => revision++, () => a.draft.invalidate(), () => {
+    delete a.config;
+    assert.equal(a.draft.target(), undefined);
+    a.config = config;
+  }, () => {
+    config.aiModel = "";
+    assert.equal(a.draft.target(), undefined);
+    config.aiModel = "chat";
+  }]) {
+    const target = a.draft.target();
+    const call = a.draft.authorize(target);
+    assert.equal(call.current(), true);
+    change();
+    assert.equal(call.current(), false);
+    assert.equal(a.draft.authorize(target), undefined);
+  }
+});
+
+test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳定，起草和带依据检查拒发", async (t) => {
+  const calls = [];
+  const host = await installHost({ llm: {
+    ...catalogRuntime("demo"),
+    prepareCall() { calls.push("prepare"); },
+    async *stream() { calls.push("stream"); },
+  } }, { aiProvider: "demo", aiModel: "chat" });
+  t.after(() => host.fiber.dispose());
+  const target = { provider: "demo", model: "chat", bindingVersion: "client" };
+  for (const [path, body] of [["draft", { idea: "idea" }], ["check", { body: "body", draftContext: { idea: "idea" } }]]) {
+    const result = await host.dispatch("POST", "/ai/" + path, { ...body, target });
+    assert.equal(result.envelope.error.code, "route");
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不分发，新预览只到 B", async (t) => {
+  const { default: Runtime, LlmAdapter } = await import("@deepseek-ai/dsh-llm");
+  const { registerLlm, draftPromptCore } = await import("../src/host/ai.ts");
+  const ctx = new Context();
+  const fiber = ctx.plugin(Runtime);
+  await fiber;
+  t.after(() => fiber.dispose());
+  const config = { aiProvider: "demo", aiModel: "chat" };
+  const owner = { config };
+  const preparing = Promise.withResolvers(), resume = Promise.withResolvers();
+  const received = [], events = [];
+  class Adapter extends LlmAdapter {
+    constructor(name) { super(); this.name = name; }
+    async resolveModel() {
+      if (this.name === "A") { preparing.resolve(); await resume.promise; }
+      return { provider: "demo", id: "chat", name: "Chat" };
+    }
+    async *stream() {
+      received.push(this.name);
+      yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"ok","assumptions":[]}' };
+      yield { type: "finish", reason: { kind: "stop" } };
+    }
+  }
+  // 仅这两个连接不可变的假 Adapter 可由测试完整计次。
+  let revision = 1;
+  const releaseA = ctx.llm.registerAdapter(["demo"], new Adapter("A"));
+  t.after(registerLlm(ctx.llm, owner, () => revision));
+  const queued = Promise.withResolvers();
+  const run = () => draftPromptCore({ idea: "same" }, config, (event, fields) => {
+    events.push([event, fields]);
+    if (event === "queue-enter" && events.filter(([e]) => e === event).length === 2) queued.resolve();
+  }, undefined, owner.draft.authorize(owner.draft.target()));
+  const first = run();
+  await preparing.promise;
+  const second = run();
+  await queued.promise;
+  releaseA();
+  t.after(ctx.llm.registerAdapter(["demo"], new Adapter("B")));
+  revision++;
+  resume.resolve();
+  for (const result of await Promise.all([first, second])) assert.equal(result.code, "route");
+  assert.deepEqual(received, []);
+  assert.equal((await run()).ok, true);
+  assert.deepEqual(received, ["B"]);
+  assert.deepEqual(events.filter(([event]) => event === "stream-start").map(([, f]) => f.maxTokens), [8192]);
+});
+
 for (const firstOut of [0, 1]) {
   test(`设置与起草搜索按实例归属，先卸载实例 ${firstOut} 不影响另一实例`, async (t) => {
     const writes = [];

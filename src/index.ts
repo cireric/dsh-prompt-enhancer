@@ -58,7 +58,10 @@ export function apply(ctx: Context, config: PluginRuntimeConfig): void {
   onSettingsChanged();
 
   ctx.inject(["llm"], (llmCtx) => {
-    return registerLlm(llmCtx.llm);
+    // rc.5 没有覆盖连接变化的官方代次：只绑定实例，不签发起草目标。
+    const release = registerLlm(llmCtx.llm, host);
+    llmCtx.on("llm/adapters-updated", () => host.draft?.invalidate());
+    return release;
   });
 
   ctx.inject(["web"], (webCtx) => {
@@ -80,7 +83,10 @@ export function apply(ctx: Context, config: PluginRuntimeConfig): void {
   // 0.2.0 的权威边沿：任何写入者（设置页 / 客户端 configForms / 外部改 profile patch）最终
   // 都经 loader 提交，volatile-only 变更由此事件到达运行中的 fiber。loader 只在值真的变了
   // 时发出（_commitVolatile 先 deepEqual），故这里直接清缓存即可。
-  ctx.on("loader/volatile-update", onSettingsChanged);
+  ctx.on("loader/volatile-update", () => {
+    host.draft?.invalidate();
+    onSettingsChanged();
+  });
 
   ctx.effect(() => {
     if (__DEV__) console.log("[prompt-enhancer] host loaded v" + __PLUGIN_VERSION__);

@@ -45,6 +45,37 @@ function fakeStream(script) {
 
 const settings = { aiProvider: "", aiModel: "" };
 
+test("起草、重生、带依据检查绕过旧缓存且不回填，追踪不泄露输入与接收地址", async (t) => {
+  const host = { config: { aiProvider: "https://PRIVATE", aiModel: "chat" } };
+  const reads = t.mock.method(aiResultCache, "get", () => "旧结果");
+  const writes = t.mock.method(aiResultCache, "set");
+  const events = [], received = [];
+  const trace = (...args) => events.push(args);
+  t.after(ai.registerLlm({
+    async prepareCall(route, signal, configure) {
+      const config = configure({}, {});
+      return { config, async *stream(options) {
+        received.push(options);
+        if (received.length === 4) throw new Error("PRIVATE_ERROR");
+        yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"PRIVATE_OUTPUT","assumptions":[],"findings":[]}' };
+        yield { type: "finish", reason: { kind: "stop" } };
+      } };
+    },
+  }, host, () => 1));
+  const call = host.draft.authorize(host.draft.target());
+  const input = { idea: "PRIVATE_INPUT" };
+  const run = () => ai.draftPromptCore(input, host.config, trace, undefined, call);
+  assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
+  assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
+  assert.deepEqual((await ai.checkPromptCore("PRIVATE_BODY", host.config, trace, undefined, input, call)).value, { findings: [] });
+  assert.equal((await run()).ok, false);
+  assert.equal(received.length, 4);
+  assert.equal(reads.mock.callCount(), 0);
+  assert.equal(writes.mock.callCount(), 0);
+  assert.ok(events.some(([event]) => event === "candidate-rejected"));
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE/);
+});
+
 /** 记调用次数的假 runtime；剧本耗尽后重复最后一份。 */
 function countingRuntime(scripts) {
   const queue = [...scripts];
