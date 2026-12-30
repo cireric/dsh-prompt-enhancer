@@ -8,7 +8,10 @@ import {
   initialPanelState, reducePanel, selectPanelView, panelWanted,
 } from "../src/client/utils/ai-panel-session.ts";
 import { startCheck, beginCheckRevision } from "../src/client/utils/check-revision.ts";
-import { createDraftSession } from "../src/client/utils/draft-session.ts";
+import {
+  createDraftSession, createDraftWorkspace, editDraftWorkspace,
+  prepareDraftTurn, commitDraftTurn, cancelDraftTurn,
+} from "../src/client/utils/draft-session.ts";
 import { createTemplateRefinement } from "../src/client/utils/template-refine-session.ts";
 
 const report = { findings: [] };
@@ -280,4 +283,114 @@ test("copyExpired 只清自己那次反馈", () => {
   assert.equal(state.panel.copy, pending);
   state = reducePanel(state, { type: "copyExpired", pending });
   assert.equal(state.panel.copy, null);
+});
+
+test("多轮起草工作区投影：单一状态所有者、视图互斥、关闭可恢复第 3 轮检查点、切聊天隔离", () => {
+  const target = { provider: "demo", model: "chat", bindingVersion: "v1" };
+  const brief = { goal: "读懂项目", stage: "explore", deliverable: "提示词", items: [] };
+  const clarify = (q) => ({ kind: "clarify", brief, questions: [{ type: "single", question: q, impact: "范围", options: ["A", "B"] }] });
+  const draftRes = (body) => ({ kind: "draft", brief, body, assumptions: [] });
+
+  let wsA = createDraftWorkspace({ instanceId: "i1", chatId: "chat-a", entryGeneration: 1 }, "", { target });
+  wsA = editDraftWorkspace(wsA, { type: "idea", value: "聊天A需求" });
+
+  function assertUniqueView(view, expectedKind, expectedScreen) {
+    assert.equal(view.kind, expectedKind);
+    const activeFlags = [
+      view.showMenu && expectedKind !== "error",
+      view.showDraft,
+      view.showCheckReport,
+      view.showCheckRevision,
+      view.showTemplateResult,
+      view.kind === "done",
+    ].filter(Boolean);
+    assert.ok(activeFlags.length <= 1, `expected at most one active view surface, got ${JSON.stringify(view)}`);
+    if (expectedScreen) {
+      assert.equal(view.draftView?.screen, expectedScreen);
+    } else {
+      assert.equal(view.draftView, undefined);
+    }
+  }
+
+  let state = run({ type: "draftWorkspaceOpen", workspace: wsA });
+  assertUniqueView(selectPanelView(state), "draft", "idea");
+  assert.strictEqual(state.draftWorkspace, wsA);
+
+  // 推进到第 3 轮检查点
+  const p0 = prepareDraftTurn(wsA, { action: "start", mode: "smart" });
+  wsA = commitDraftTurn(p0.session, p0.guard, clarify("Q1")).session;
+  for (let i = 1; i <= 3; i++) {
+    wsA = editDraftWorkspace(wsA, { type: "toggleOption", questionId: wsA.questions[0].id, option: "A" });
+    const pi = prepareDraftTurn(wsA, { action: "answer", mode: "smart" });
+    wsA = commitDraftTurn(pi.session, pi.guard, clarify(`Q${i + 1}`)).session;
+  }
+  state = reducePanel(state, { type: "draftWorkspaceSync", workspace: wsA });
+  assertUniqueView(selectPanelView(state), "draft", "checkpoint");
+  assert.equal(selectPanelView(state).draftView.roundCount, 3);
+
+  // 关闭面板只隐藏（draftWorkspaceHide），不销毁第 3 轮检查点；重开恢复原检查点
+  state = reducePanel(state, { type: "draftWorkspaceHide" });
+  assertUniqueView(selectPanelView(state), "closed");
+  assert.strictEqual(state.draftWorkspace, wsA);
+  state = reducePanel(state, { type: "draftWorkspaceReopen" });
+  assertUniqueView(selectPanelView(state), "draft", "checkpoint");
+  assert.equal(selectPanelView(state).draftView.roundCount, 3);
+
+  // 在途与取消回到发起视图
+  state = reducePanel(state, { type: "draftGenerating" });
+  const busyView = selectPanelView(state);
+  assert.equal(busyView.waiting, true);
+  assert.equal(busyView.busyKey, "ai.draft.generating");
+  state = reducePanel(state, { type: "draftSettled" });
+  assertUniqueView(selectPanelView(state), "draft", "checkpoint");
+
+  // 切换聊天隔离临时态（check/replacement/error/template/save）
+  let wsB = createDraftWorkspace({ instanceId: "i1", chatId: "chat-b", entryGeneration: 2 }, "", { target });
+  wsB = editDraftWorkspace(wsB, { type: "idea", value: "聊天B需求" });
+  const pb = prepareDraftTurn(wsB, { action: "start", mode: "direct" });
+  wsB = commitDraftTurn(pb.session, pb.guard, draftRes("聊天B正文")).session;
+  state = reducePanel(state, { type: "error", errorKey: "ai.timeout" });
+  state = reducePanel(state, { type: "draftWorkspaceSwitch", workspace: wsB });
+  assert.equal(selectPanelView(state).errorKey, null);
+  assert.equal(state.check, null);
+  assert.equal(state.template, null);
+  assert.equal(state.save, undefined);
+  assertUniqueView(selectPanelView(state), "draft", "result");
+  assert.equal(selectPanelView(state).draftView.body, "聊天B正文");
+
+  // 切换到无草稿的聊天进入菜单；清空后不留旧 draftWorkspace
+  state = reducePanel(state, { type: "draftWorkspaceSwitch", workspace: null });
+  assertUniqueView(selectPanelView(state), "menu");
+  assert.equal(state.draftWorkspace, null);
+
+  // 取消在途草稿请求回到原屏幕
+  let inflight = editDraftWorkspace(wsA, { type: "continueCheckpoint" });
+  inflight = editDraftWorkspace(inflight, { type: "toggleOption", questionId: inflight.questions[0].id, option: "A" });
+  const p4 = prepareDraftTurn(inflight, { action: "answer", mode: "smart" });
+  state = reducePanel(state, { type: "draftWorkspaceOpen", workspace: p4.session });
+  assert.equal(selectPanelView(state).draftView.screen, "questions");
+  const cancelled = cancelDraftTurn(p4.session, p4.guard.requestId);
+  state = reducePanel(state, { type: "draftWorkspaceSync", workspace: cancelled });
+  assertUniqueView(selectPanelView(state), "draft", "questions");
+
+  // stopped 屏幕投影
+  const pStop = prepareDraftTurn(cancelled, { action: "answer", mode: "smart" });
+  const stoppedWs = commitDraftTurn(pStop.session, pStop.guard, { kind: "reviewed", brief, reason: "无新进展" }).session;
+  state = reducePanel(state, { type: "draftWorkspaceSync", workspace: stoppedWs });
+  assertUniqueView(selectPanelView(state), "draft", "stopped");
+  assert.equal(selectPanelView(state).draftView.reason, "无新进展");
+
+  // 进入旧 draftStarted 会清除 draftWorkspace（避免双草稿并存），draftReport 与 template 视图下 draftView 为 undefined
+  state = reducePanel(state, { type: "draftStarted", session: createDraftSession("草稿") });
+  assert.equal(state.draftWorkspace, null);
+  assert.equal(selectPanelView(state).draftView, undefined);
+  state = reducePanel(state, { type: "draftChecked", edit: { type: "checked", snapshot: { body: "草稿", generatedFrom: {} }, report } });
+  assertUniqueView(selectPanelView(state), "report");
+  state = reducePanel(state, { type: "templateCreated", session: template });
+  assertUniqueView(selectPanelView(state), "template");
+
+  // 显式清理工作区
+  state = reducePanel(state, { type: "draftWorkspaceClear" });
+  assertUniqueView(selectPanelView(state), "menu");
+  assert.equal(state.draftWorkspace, null);
 });

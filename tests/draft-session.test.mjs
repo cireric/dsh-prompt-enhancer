@@ -6,6 +6,19 @@ import {
   prepareDraftHandoff, draftCheckIsStale, draftSuggestionFeedback,
 } from "../src/client/utils/draft-session.ts";
 import { confirmDraftApplication, requestComposerApplication } from "../src/client/utils/composer-application.ts";
+import {
+  createDraftWorkspace, editDraftWorkspace, prepareDraftTurn, commitDraftTurn,
+  cancelDraftTurn, failDraftTurn, prepareDraftRetry, canRetrySubmission,
+  inspectDraftConflicts, viewOldDraft, exitOldDraft, adoptOldDraft,
+  abandonExplore, abandonRevise, confirmWorkspaceOverwrite, cancelWorkspaceOverwrite,
+  requestWorkspaceUndo, confirmWorkspaceUndo, cancelWorkspaceUndo,
+  recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion,
+  authorizeDraftTarget, authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody,
+  projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
+  createDraftWorkspaceStore, putWorkspace, getWorkspace, abandonWorkspace,
+  deleteChatWorkspace, disposeInstanceWorkspaces, compactWorkspaceSnapshot,
+} from "../src/client/utils/draft-session.ts";
+import { readDraftTurn, readDraftCheckRequest, readDraftRefineRequest, matchesDraftQuestions } from "../src/host/draft.ts";
 
 const question = "交付用什么语言？";
 const clarify = { kind: "clarify", questions: [{ question, options: ["中文", "英文"] }] };
@@ -172,4 +185,931 @@ test("应用起草或增强稿以进入时的 Composer 为基线，变化后两�
   const second = confirmDraftApplication(first, "用户再次改了草稿");
   assert.deepEqual(second, { kind: "confirm", current: "用户再次改了草稿", proposed: enhanced });
   assert.deepEqual(confirmDraftApplication(second, "用户再次改了草稿"), { kind: "apply", text: enhanced });
+});
+
+// ── 多轮纯起草会话（06-session） ────────────────────────────────────────────
+
+const wsTarget = { provider: "demo", model: "chat", bindingVersion: "v1" };
+const wsScope = { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 };
+const wsBrief = (goal = "理解项目", items = []) => ({
+  goal,
+  stage: "explore",
+  deliverable: "可执行提示词",
+  items,
+});
+const makeChoice = (q, opts = ["中文", "英文"], type = "single", recommendation) => ({
+  type,
+  question: q,
+  impact: `影响：${q}`,
+  options: opts,
+  ...(recommendation ? { recommendation } : {}),
+});
+const makeTextQ = (q) => ({ type: "text", question: q, impact: `影响：${q}` });
+const makeClarify = (questions, brief = wsBrief()) => ({ kind: "clarify", brief, questions });
+const makeDraft = (body = "正式提示词正文", brief = wsBrief(), extra = {}) => ({
+  kind: "draft",
+  brief,
+  body,
+  assumptions: [],
+  ...extra,
+});
+const makeReviewed = (reason = "无进一步信息增益", brief = wsBrief()) => ({
+  kind: "reviewed",
+  brief,
+  reason,
+});
+
+function newWorkspace(idea = "帮我做一个仓库阅读助手", options = {}) {
+  let ws = createDraftWorkspace(options.scope ?? wsScope, options.composer ?? "", {
+    sessionId: options.sessionId,
+    target: options.target ?? wsTarget,
+  });
+  if (idea) ws = editDraftWorkspace(ws, { type: "idea", value: idea });
+  return ws;
+}
+
+function submitAndCommit(ws, intent, result) {
+  const prep = prepareDraftTurn(ws, intent);
+  assert.equal(prep.ok, true, `prepare failed: ${JSON.stringify(prep)}`);
+  assert.deepEqual(readDraftTurn(prep.request), { ok: true, value: prep.request });
+  if (intent.action === "answer" && prep.request.turn.answers.length > 0) {
+    assert.equal(matchesDraftQuestions(prep.request.turn.answers, prep.session.questions), true);
+  }
+  const committed = commitDraftTurn(prep.session, prep.guard, result);
+  assert.equal(committed.ok, true, `commit failed: ${JSON.stringify(committed)}`);
+  return { session: committed.session, request: prep.request, guard: prep.guard, prep };
+}
+
+function answerFirstQuestion(ws, patch) {
+  const q = ws.questions[0];
+  assert.ok(q, "expected at least one shown question");
+  if (patch.selected !== undefined) {
+    for (const option of patch.selected) {
+      ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: q.id, option });
+    }
+  }
+  if (patch.text !== undefined) {
+    ws = editDraftWorkspace(ws, { type: "answerText", questionId: q.id, text: patch.text });
+  }
+  return ws;
+}
+
+test("多轮会话：第 3、6 轮检查点暂存问题，选择继续不调模型，已充分直接出稿", () => {
+  let ws = newWorkspace("做需求梳理");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("第1轮？")])).session;
+  assert.equal(ws.roundCount, 0);
+  assert.equal(ws.step, "questions");
+
+  for (let r = 1; r <= 2; r++) {
+    ws = answerFirstQuestion(ws, { selected: ["中文"] });
+    ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice(`第${r + 1}轮？`)])).session;
+    assert.equal(ws.roundCount, r);
+    assert.equal(ws.step, "questions");
+  }
+
+  // 第 3 轮返回 clarify → 进入 checkpoint，暂存问题，不自动进入第 4 轮
+  ws = answerFirstQuestion(ws, { selected: ["英文"] });
+  const r3 = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("第4轮？")]));
+  ws = r3.session;
+  assert.equal(ws.roundCount, 3);
+  assert.equal(ws.step, "checkpoint");
+  assert.equal(ws.questions.length, 0);
+  assert.equal(ws.checkpoint?.stagedQuestions.length, 1);
+  assert.equal(ws.checkpoint?.stagedQuestions[0].question, "第4轮？");
+
+  // 重复提交同一轮次 guard 被拒（stale-guard），且即便携带同 turn.id 的新 guard 也被 duplicate-turn 拦截
+  const dup = commitDraftTurn(ws, r3.guard, makeClarify([makeChoice("重复？")]));
+  assert.deepEqual(dup, { ok: false, code: "stale-guard" });
+  const forcedDupPrep = prepareDraftTurn(
+    { ...ws, step: "questions", questions: r3.prep.session.questions, answerDrafts: r3.prep.session.answerDrafts, currentTurnId: r3.request.turn.id, checkpoint: undefined },
+    { action: "answer", mode: "smart" },
+  );
+  assert.equal(forcedDupPrep.ok, true);
+  assert.deepEqual(commitDraftTurn(forcedDupPrep.session, forcedDupPrep.guard, makeClarify([makeChoice("重复轮？")])), { ok: false, code: "duplicate-turn" });
+  assert.equal(ws.roundCount, 3);
+
+  // 继续检查点：展开暂存问题，无模型调用
+  ws = editDraftWorkspace(ws, { type: "continueCheckpoint" });
+  assert.equal(ws.step, "questions");
+  assert.equal(ws.checkpoint, undefined);
+  assert.equal(ws.questions[0].question, "第4轮？");
+  assert.equal(ws.roundCount, 3);
+
+  // 第 4、5 轮
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("第5轮？")])).session;
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("第6轮？")])).session;
+  assert.equal(ws.roundCount, 5);
+
+  // 第 6 轮返回 clarify → 再次进入检查点
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("第7轮？")])).session;
+  assert.equal(ws.roundCount, 6);
+  assert.equal(ws.step, "checkpoint");
+
+  // 已充分：第 3 轮直接返回 draft 时跳过检查点
+  let suff = newWorkspace("简洁任务");
+  suff = submitAndCommit(suff, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  suff = answerFirstQuestion(suff, { selected: ["中文"] });
+  suff = submitAndCommit(suff, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q2")])).session;
+  suff = answerFirstQuestion(suff, { selected: ["中文"] });
+  suff = submitAndCommit(suff, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q3")])).session;
+  suff = answerFirstQuestion(suff, { selected: ["中文"] });
+  suff = submitAndCommit(suff, { action: "answer", mode: "smart" }, makeDraft("第三轮直接出稿")).session;
+  assert.equal(suff.roundCount, 3);
+  assert.equal(suff.step, "result");
+  assert.equal(suff.checkpoint, undefined);
+  assert.equal(suff.body, "第三轮直接出稿");
+});
+
+test("多轮会话：单/多选与补充、推荐不预选、部分与全空直出、无进展停止", () => {
+  let ws = newWorkspace("制定学习计划");
+  const q1 = makeChoice("偏好方式？", ["阅读", "视频", "实战"], "multiple", { option: "实战", reason: "上手快" });
+  const q2 = makeTextQ("每天可用时间？");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([q1, q2])).session;
+  // 推荐不预选
+  assert.deepEqual(ws.answerDrafts[ws.questions[0].id], { selected: [], text: "" });
+  assert.equal(prepareDraftTurn(ws, { action: "answer", mode: "smart" }).ok, false);
+
+  // 问题页全空直出：不带 finishOnly
+  const emptyDirect = prepareDraftTurn(ws, { action: "answer", mode: "direct" });
+  assert.equal(emptyDirect.ok, true);
+  assert.equal(emptyDirect.request.turn.finishOnly, undefined);
+  assert.deepEqual(emptyDirect.request.turn.answers, []);
+  assert.deepEqual(readDraftTurn(emptyDirect.request), { ok: true, value: emptyDirect.request });
+
+  // 多选 + 补充文字，第二题留空（部分提交）
+  const id0 = ws.questions[0].id;
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: id0, option: "阅读" });
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: id0, option: "实战" });
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: id0, option: "伪造选项" }); // 忽略非法选项
+  ws = editDraftWorkspace(ws, { type: "answerText", questionId: id0, text: "周末集中练" });
+  assert.deepEqual(ws.answerDrafts[id0], { selected: ["阅读", "实战"], text: "周末集中练" });
+
+  // 单选切换会替换旧选中项；再点同项取消选择
+  let singleWs = newWorkspace("单选测试");
+  singleWs = submitAndCommit(singleWs, { action: "start", mode: "smart" }, makeClarify([makeChoice("语言？", ["中文", "英文"], "single")])).session;
+  const sid = singleWs.questions[0].id;
+  singleWs = editDraftWorkspace(singleWs, { type: "toggleOption", questionId: sid, option: "中文" });
+  singleWs = editDraftWorkspace(singleWs, { type: "toggleOption", questionId: sid, option: "英文" });
+  assert.deepEqual(singleWs.answerDrafts[sid].selected, ["英文"]);
+  singleWs = editDraftWorkspace(singleWs, { type: "toggleOption", questionId: sid, option: "英文" });
+  assert.deepEqual(singleWs.answerDrafts[sid].selected, []);
+
+  // 部分回答 smart 提交 → 返回 reviewed 无进展停止
+  const stopped = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeReviewed("没有新的信息增益"));
+  assert.equal(stopped.request.turn.answers.length, 1);
+  assert.deepEqual(stopped.request.turn.answers[0].selected, ["阅读", "实战"]);
+  assert.equal(stopped.session.step, "stopped");
+  assert.equal(stopped.session.roundCount, 1);
+
+  // 无进展后直出带 finishOnly 且不重复计轮
+  const finishPrep = prepareDraftTurn(stopped.session, { action: "answer", mode: "direct" });
+  assert.equal(finishPrep.ok, true);
+  assert.equal(finishPrep.request.turn.finishOnly, true);
+  assert.deepEqual(finishPrep.request.turn.answers, []);
+  assert.equal(finishPrep.request.turn.id, stopped.request.turn.id);
+  const finished = commitDraftTurn(finishPrep.session, finishPrep.guard, makeDraft("结束直出正文"));
+  assert.equal(finished.ok, true);
+  assert.equal(finished.session.roundCount, 1);
+  assert.equal(finished.session.step, "result");
+});
+
+test("多轮会话：取消和失败保留已填内容，重试不重复计数且保留 direct/finishOnly 意图", () => {
+  let ws = newWorkspace("排查线上问题");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q2")])).session;
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q3")])).session;
+  ws = answerFirstQuestion(ws, { selected: ["英文"], text: "优先中文术语" });
+
+  // 取消不计数，保留填写
+  const p1 = prepareDraftTurn(ws, { action: "answer", mode: "smart" });
+  assert.equal(p1.ok, true);
+  const cancelled = cancelDraftTurn(p1.session, p1.guard.requestId);
+  assert.equal(cancelled.roundCount, 2);
+  assert.equal(cancelled.step, "questions");
+  assert.deepEqual(cancelled.answerDrafts[ws.questions[0].id], { selected: ["英文"], text: "优先中文术语" });
+
+  // 迟到回执失效
+  assert.equal(commitDraftTurn(cancelled, p1.guard, makeClarify([makeChoice("迟到？")])).ok, false);
+
+  // 失败后重试保留原意图，成功只加一
+  const p2 = prepareDraftTurn(cancelled, { action: "answer", mode: "smart" });
+  assert.equal(p2.ok, true);
+  const failed = failDraftTurn(p2.session, p2.guard, "timeout");
+  assert.equal(failed.roundCount, 2);
+  const retry = prepareDraftRetry(failed);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.request.mode, "smart");
+  assert.deepEqual(retry.request.turn.answers[0].selected, ["英文"]);
+  const ok3 = commitDraftTurn(retry.session, retry.guard, makeClarify([makeChoice("Q4")]));
+  assert.equal(ok3.ok, true);
+  assert.equal(ok3.session.roundCount, 3);
+  assert.equal(ok3.session.step, "checkpoint");
+
+  // 检查点直出失败回原位，重试仍为 finishOnly direct
+  const cpDirect = prepareDraftTurn(ok3.session, { action: "answer", mode: "direct" });
+  assert.equal(cpDirect.ok, true);
+  assert.equal(cpDirect.request.turn.finishOnly, true);
+  const cpFailed = failDraftTurn(cpDirect.session, cpDirect.guard, "timeout");
+  assert.equal(cpFailed.step, "checkpoint");
+  assert.equal(cpFailed.roundCount, 3);
+  const cpRetry = prepareDraftRetry(cpFailed);
+  assert.equal(cpRetry.ok, true);
+  assert.equal(cpRetry.request.mode, "direct");
+  assert.equal(cpRetry.request.turn.finishOnly, true);
+  const cpOk = commitDraftTurn(cpRetry.session, cpRetry.guard, makeDraft("检查点重试成功"));
+  assert.equal(cpOk.ok, true);
+  assert.equal(cpOk.session.step, "result");
+  assert.equal(cpOk.session.roundCount, 3);
+});
+
+test("修正云端为离线：关联 AWS 失效待复核，独立语言保留；未选不等于否决，否决不复活", () => {
+  let ws = newWorkspace("搭建知识库");
+  const cloudQ = makeChoice("部署环境？", ["云端", "离线"], "single");
+  const langQ = makeChoice("输出语言？", ["中文", "英文"], "single");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([cloudQ, langQ])).session;
+  const [qCloud, qLang] = ws.questions;
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: qCloud.id, option: "云端" });
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: qLang.id, option: "中文" });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeDraft("使用云端和中文。")).session;
+
+  const cloudEv = ws.evidence.find((e) => e.id === qCloud.id);
+  const langEv = ws.evidence.find((e) => e.id === qLang.id);
+  assert.ok(cloudEv && langEv);
+  // 未选「离线」不会生成否决记录
+  assert.equal(ws.evidence.some((e) => e.origin === "rejection"), false);
+
+  // 添加依赖云端的 AWS 选项，以及一条明确否决
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-aws", origin: "requirement", text: "托管在 AWS S3", dependsOn: [cloudEv.id] },
+  });
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-no-plugin", origin: "rejection", text: "不要引入第三方付费插件" },
+  });
+
+  const draftReqRev = ws.result.requirementsRevision;
+  const corrPrep = prepareDraftTurn(ws, {
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: cloudEv.id }, text: "完全离线" },
+  });
+  assert.equal(corrPrep.ok, true);
+  assert.deepEqual(readDraftTurn(corrPrep.request), { ok: true, value: corrPrep.request });
+  // 即使 brief 为空，明确否决仍独立投影在 evidence 中
+  assert.equal(corrPrep.request.input.evidence.some((e) => e.id === "ev-no-plugin" && e.origin === "rejection"), true);
+
+  const corr = commitDraftTurn(
+    corrPrep.session,
+    corrPrep.guard,
+    makeReviewed("已将部署环境改为完全离线，需复核 AWS 依赖"),
+  );
+  assert.equal(corr.ok, true);
+  ws = corr.session;
+
+  assert.equal(ws.evidence.find((e) => e.id === cloudEv.id).status, "superseded");
+  assert.equal(ws.evidence.find((e) => e.id === "ev-aws").status, "needs-review");
+  assert.equal(ws.evidence.find((e) => e.id === langEv.id).status, "active");
+  assert.equal(ws.evidence.find((e) => e.id === "ev-no-plugin").status, "active");
+  // 旧稿仍可读且标记为已分叉
+  assert.ok(ws.result);
+  assert.equal(ws.result.requirementsRevision, draftReqRev);
+  assert.ok(ws.requirementsRevision > draftReqRev);
+  const viewing = viewOldDraft(ws);
+  assert.equal(viewing.viewingOldDraft, true);
+  assert.equal(viewing.step, "result");
+  assert.equal(viewing.body, "使用云端和中文。");
+  assert.equal(exitOldDraft(viewing).viewingOldDraft, false);
+
+  // 下次请求：旧云端与待复核 AWS 不再作为 active 命令发给模型，但否决依然保留不复活
+  const regen = prepareDraftTurn(ws, { action: "regenerate", mode: "direct" });
+  assert.equal(regen.ok, true);
+  const projectedIds = regen.request.input.evidence.map((e) => e.id);
+  assert.equal(projectedIds.includes(cloudEv.id), false);
+  assert.equal(projectedIds.includes("ev-aws"), false);
+  assert.equal(projectedIds.includes(langEv.id), true);
+  assert.equal(projectedIds.includes("ev-no-plugin"), true);
+});
+
+test("第 5 轮改历史不重置轮数，第 6 轮触发检查点，局部引文保留同句约束，重复引文不猜位置", () => {
+  let ws = newWorkspace("使用 React 构建前端，仅本地处理");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  for (let i = 1; i <= 4; i++) {
+    ws = answerFirstQuestion(ws, { selected: ["中文"] });
+    ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice(`Q${i + 1}`)])).session;
+    if (i === 3) ws = editDraftWorkspace(ws, { type: "continueCheckpoint" });
+  }
+  // 第 5 轮回答完成
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q6")])).session;
+  assert.equal(ws.roundCount, 5);
+
+  // 缺失引文拒绝
+  const missingQuote = prepareDraftTurn(ws, {
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: "idea", quote: "不存在的词" }, text: "Vue" },
+  });
+  assert.deepEqual(missingQuote, { ok: false, code: "quote-not-found" });
+
+  // 同一句中只替换 React，仍保留「仅本地处理」
+  ws = submitAndCommit(ws, {
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: "idea", quote: "React" }, text: "Vue" },
+  }, makeClarify([makeChoice("Q6-updated")])).session;
+  assert.equal(ws.effectiveIdea, "使用 Vue 构建前端，仅本地处理");
+  assert.equal(ws.idea, "使用 React 构建前端，仅本地处理");
+  assert.equal(ws.roundCount, 5); // 不重置轮数
+
+  // 第 6 轮回答完成 → 触发第 6 轮检查点
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("Q7")])).session;
+  assert.equal(ws.roundCount, 6);
+  assert.equal(ws.step, "checkpoint");
+
+  // 重复引文不猜位置
+  let dupWs = newWorkspace("对比方案 A 和方案 A 的差异");
+  dupWs = submitAndCommit(dupWs, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  dupWs = submitAndCommit(dupWs, {
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: "idea", quote: "方案 A" }, text: "方案 B" },
+  }, makeReviewed("引文出现多次，需人工确认替换位置")).session;
+  assert.equal(dupWs.effectiveIdea, "对比方案 A 和方案 A 的差异");
+  assert.equal(dupWs.reviewItems.some((r) => r.sourceId === "idea" && r.reason === "ambiguous-quote"), true);
+});
+
+test("手改 Vue 后增加搜索不复活 React；S4.1 硬限制冲突与否定句误拦保护", () => {
+  let ws = newWorkspace("搭建前端工具");
+  const fwQ = makeChoice("框架？", ["React", "Vue"], "single");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([fwQ])).session;
+  const qId = ws.questions[0].id;
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: qId, option: "React" });
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-ro", origin: "requirement", text: "只读分析，禁止写入。", hard: true },
+  });
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-offline", origin: "requirement", text: "仅本地处理，禁止云端同步。", hard: true },
+  });
+  ws = submitAndCommit(
+    ws,
+    { action: "answer", mode: "smart" },
+    makeDraft("使用 React 构建前端，只读分析，禁止写入。仅本地处理，禁止云端同步。"),
+  ).session;
+
+  // 否定句不误报冲突
+  assert.equal(inspectDraftConflicts(ws).hardConflicts.length, 0);
+
+  // 手改 React → Vue，并增加反馈「增加搜索」
+  ws = editDraftWorkspace(ws, { type: "body", value: "使用 Vue 构建前端，只读分析，禁止写入。仅本地处理，禁止云端同步。" });
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "增加搜索" });
+
+  // 取消改写不改原证据
+  const revCancel = prepareDraftTurn(ws, { action: "revise", mode: "smart" });
+  assert.equal(revCancel.ok, true);
+  assert.deepEqual(readDraftTurn(revCancel.request), { ok: true, value: revCancel.request });
+  // 发送载荷中不再包含被替换的 React，而带上 Vue
+  assert.equal(revCancel.request.input.evidence.some((e) => e.id === qId), false);
+  assert.equal(revCancel.request.input.evidence.some((e) => e.origin === "correction" && e.text.includes("Vue")), true);
+  const afterCancel = cancelDraftTurn(revCancel.session, revCancel.guard.requestId);
+  assert.equal(afterCancel.evidence.find((e) => e.id === qId).status, "active");
+
+  // 改写成功后才正式取代 React
+  const revOk = submitAndCommit(afterCancel, { action: "revise", mode: "smart" }, makeDraft("使用 Vue 构建前端并增加搜索，只读分析，禁止写入。仅本地处理，禁止云端同步。"));
+  assert.equal(revOk.session.evidence.find((e) => e.id === qId).status, "superseded");
+  assert.equal(revOk.session.evidence.some((e) => e.origin === "correction" && e.status === "active" && e.text.includes("Vue")), true);
+  assert.equal(revOk.session.evidence.find((e) => e.id === "ev-ro").status, "active");
+
+  // S4.1：删除硬限制 → 标待复核但不撤销；正向写入/云端同步 → 报硬冲突
+  const deletedRo = editDraftWorkspace(revOk.session, { type: "body", value: "使用 Vue 构建前端并增加搜索。" });
+  const delReport = inspectDraftConflicts(deletedRo);
+  assert.equal(delReport.reviewNeeded.some((r) => r.kind === "hard-requirement-deleted" && r.sourceId === "ev-ro"), true);
+  assert.equal(deletedRo.evidence.find((e) => e.id === "ev-ro").status, "active");
+
+  const writeConflict = editDraftWorkspace(revOk.session, {
+    type: "body",
+    value: "使用 Vue 构建前端，把结果写入原数据库，并开启实时同步。仅本地处理。",
+  });
+  const conflictReport = inspectDraftConflicts(writeConflict);
+  assert.equal(conflictReport.hardConflicts.some((c) => c.kind === "readonly-write-conflict"), true);
+  assert.equal(conflictReport.hardConflicts.some((c) => c.kind === "offline-sync-conflict"), true);
+
+  // 收紧限制立即生效
+  const tightened = editDraftWorkspace(revOk.session, { type: "tightenRestriction", text: "禁止联网" });
+  assert.equal(tightened.evidence.some((e) => e.tightenedRestriction && e.hard && e.status === "active" && e.text === "禁止联网"), true);
+});
+
+test("explore 不直接换稿，后续 answer 充分时覆盖手改须确认，放弃探索保原稿与收紧限制", () => {
+  let ws = newWorkspace("规划博客方案");
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("第一版博客提示词")).session;
+  ws = editDraftWorkspace(ws, { type: "body", value: "第一版（已手改）" });
+  ws = editDraftWorkspace(ws, { type: "tightenRestriction", text: "禁止使用付费服务" });
+
+  // explore 本身拒绝 draft 候选
+  const expPrep = prepareDraftTurn(ws, { action: "explore", mode: "smart" });
+  assert.equal(expPrep.ok, true);
+  assert.deepEqual(readDraftTurn(expPrep.request), { ok: true, value: expPrep.request });
+  assert.deepEqual(commitDraftTurn(expPrep.session, expPrep.guard, makeDraft("越权换稿")), { ok: false, code: "schema-mismatch" });
+
+  // explore 返回 clarify 进入独立探索组
+  ws = commitDraftTurn(expPrep.session, expPrep.guard, makeClarify([makeChoice("目标读者？", ["开发者", "大众"])])).session;
+  assert.equal(ws.step, "questions");
+  assert.ok(ws.exploreGroup);
+  assert.equal(ws.exploreGroup.roundCount, 0);
+  assert.equal(ws.body, "第一版（已手改）");
+
+  // 放弃探索：回原稿，临时探索不采纳，收紧限制仍生效
+  const abandoned = abandonExplore(editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "开发者" }));
+  assert.equal(abandoned.step, "result");
+  assert.equal(abandoned.exploreGroup, undefined);
+  assert.equal(abandoned.body, "第一版（已手改）");
+  assert.equal(abandoned.evidence.some((e) => e.tightenedRestriction && e.status === "active"), true);
+
+  // 探索后续 answer 返回 draft → 因有手改，挂起 pendingOverwrite 等确认
+  ws = answerFirstQuestion(ws, { selected: ["开发者"] });
+  const ansCommit = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeDraft("基于探索的新版提示词"));
+  ws = ansCommit.session;
+  assert.ok(ws.pendingOverwrite);
+  assert.equal(ws.body, "第一版（已手改）");
+
+  // 取消覆盖保留手改
+  const kept = cancelWorkspaceOverwrite(ws);
+  assert.equal(kept.pendingOverwrite, undefined);
+  assert.equal(kept.body, "第一版（已手改）");
+
+  // 确认覆盖才替换正文
+  const applied = confirmWorkspaceOverwrite(ws);
+  assert.equal(applied.pendingOverwrite, undefined);
+  assert.equal(applied.body, "基于探索的新版提示词");
+  assert.equal(applied.result.modelBody, "基于探索的新版提示词");
+});
+
+test("智能改写按实际返回的 draft/clarify 分流，取消与放弃区分；撤销后重生不带回反馈与专属回答但保留独立更正与收紧限制", () => {
+  // 同一句反馈：返回 draft 时直接换稿
+  let directRev = newWorkspace("写产品介绍");
+  directRev = submitAndCommit(directRev, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  directRev = editDraftWorkspace(directRev, { type: "feedback", value: "重新定义目标" });
+  directRev = submitAndCommit(directRev, { action: "revise", mode: "smart" }, makeDraft("直接改稿")).session;
+  assert.equal(directRev.body, "直接改稿");
+  assert.equal(directRev.reviseGroup, undefined);
+
+  // 同一句反馈：返回 clarify 时进入 reviseGroup，持续携同一待办 revision ID
+  let ws = newWorkspace("写产品介绍");
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "重新定义目标" });
+  const revPrep = prepareDraftTurn(ws, { action: "revise", mode: "smart" });
+  assert.equal(revPrep.ok, true);
+  const revId = revPrep.request.revision.id;
+  ws = commitDraftTurn(revPrep.session, revPrep.guard, makeClarify([makeChoice("面向哪类客户？", ["B端", "C端"])])).session;
+  assert.equal(ws.step, "questions");
+  assert.equal(ws.pendingRevision?.id, revId);
+  assert.equal(ws.body, "初稿");
+  // 未换稿前反馈不进入 active evidence
+  assert.equal(ws.evidence.some((e) => e.id === revId && e.status === "active"), false);
+
+  // 改写中取消请求 ≠ 放弃整次改写：取消回问题页并保留 pendingRevision
+  ws = answerFirstQuestion(ws, { selected: ["B端"] });
+  const midPrep = prepareDraftTurn(ws, { action: "answer", mode: "smart" });
+  assert.equal(midPrep.ok, true);
+  assert.equal(midPrep.request.revision.id, revId);
+  ws = cancelDraftTurn(midPrep.session, midPrep.guard.requestId);
+  assert.equal(ws.step, "questions");
+  assert.equal(ws.pendingRevision?.id, revId);
+
+  // 放弃整次改写：回原稿与未提交反馈，收紧限制保留
+  const tightWs = editDraftWorkspace(ws, { type: "tightenRestriction", text: "禁止夸大宣传" });
+  const abRev = abandonRevise(tightWs);
+  assert.equal(abRev.step, "result");
+  assert.equal(abRev.body, "初稿");
+  assert.equal(abRev.feedback, "重新定义目标");
+  assert.equal(abRev.pendingRevision, undefined);
+  assert.equal(abRev.evidence.some((e) => e.id === revId && e.status === "active"), false);
+  assert.equal(abRev.evidence.some((e) => e.tightenedRestriction && e.text === "禁止夸大宣传" && e.status === "active"), true);
+
+  // 正式完成改写澄清 → 一次合入反馈与专属回答，记录单层 undo
+  const doneRev = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeDraft("B端产品介绍新版"));
+  ws = doneRev.session;
+  assert.equal(ws.step, "result");
+  assert.equal(ws.body, "B端产品介绍新版");
+  assert.equal(ws.pendingRevision, undefined);
+  assert.equal(ws.evidence.filter((e) => e.id === revId && e.status === "active").length, 1);
+  assert.ok(ws.undo);
+
+  // 改写后新增独立修正和收紧限制，并手动改稿
+  ws = editDraftWorkspace(ws, { type: "tightenRestriction", text: "必须标注数据来源" });
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-indep", origin: "correction", text: "独立修正：语气克制" },
+  });
+  ws = editDraftWorkspace(ws, { type: "body", value: "B端产品介绍新版（手改）" });
+
+  // 有手改时撤销须先确认，取消不动
+  const askUndo = requestWorkspaceUndo(ws);
+  assert.equal(askUndo.pendingUndoConfirm, true);
+  assert.equal(cancelWorkspaceUndo(askUndo).body, "B端产品介绍新版（手改）");
+
+  const undone = confirmWorkspaceUndo(askUndo);
+  assert.equal(undone.undo, undefined);
+  assert.equal(undone.body, "初稿");
+  assert.equal(undone.feedback, "重新定义目标");
+  assert.equal(undone.evidence.find((e) => e.id === revId).status, "undone");
+  // 专属回答退出有效集
+  assert.equal(undone.evidence.some((e) => e.origin === "answer" && e.status === "active"), false);
+  // 独立修正与收紧限制保留
+  assert.equal(undone.evidence.find((e) => e.id === "ev-indep").status, "active");
+  assert.equal(undone.evidence.some((e) => e.tightenedRestriction && e.text === "必须标注数据来源" && e.status === "active"), true);
+
+  // 撤销后重新生成：不带回撤销反馈与专属回答，保留独立修正和收紧限制
+  const regen = prepareDraftTurn(undone, { action: "regenerate", mode: "direct" });
+  assert.equal(regen.ok, true);
+  const ids = regen.request.input.evidence.map((e) => e.id);
+  assert.equal(ids.includes(revId), false);
+  assert.equal(ids.includes("ev-indep"), true);
+  assert.equal(regen.request.input.evidence.some((e) => e.text === "必须标注数据来源"), true);
+});
+
+test("相同正文的新生成身份使旧检查建议失效；correct 返回 reviewed 后直出按 T3 分流", () => {
+  let ws = newWorkspace("总结技术方案");
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("完全相同的正文")).session;
+  const oldGenId = ws.result.generationId;
+  const findingItem = { quote: "正文", issue: "不够具体", suggestion: "补充例子。" };
+  ws = recordDraftCheck(ws, { generationId: oldGenId, body: ws.body }, { findings: [findingItem] });
+  assert.equal(isWorkspaceCheckStale(ws), false);
+
+  // 重新生成返回完全相同的正文，但 generationId 更新 → 旧建议失效
+  ws = submitAndCommit(ws, { action: "regenerate", mode: "direct" }, makeDraft("完全相同的正文")).session;
+  assert.notEqual(ws.result.generationId, oldGenId);
+  assert.equal(isWorkspaceCheckStale(ws), true);
+  assert.deepEqual(applyWorkspaceCheckSuggestion(ws, findingItem), ws);
+
+  // adoptOldDraft 遇硬冲突拒绝
+  ws = editDraftWorkspace(ws, {
+    type: "addEvidence",
+    entry: { id: "ev-ro-adopt", origin: "requirement", text: "只读分析，禁止写入。", hard: true },
+  });
+  ws = submitAndCommit(ws, { action: "regenerate", mode: "direct" }, makeDraft("把结果写入原数据库。")).session;
+  assert.deepEqual(adoptOldDraft(ws), { ok: false, code: "hard-conflict" });
+
+  // correct 返回 reviewed 后直出按 T3 分流：无稿 start、有稿 regenerate、待办改写 revise
+  let noDraft = newWorkspace("梳理计划");
+  noDraft = submitAndCommit(noDraft, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  noDraft = submitAndCommit(noDraft, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "梳理周计划" } }, makeReviewed("足够")).session;
+  assert.equal(prepareDraftTurn(noDraft, { action: "start", mode: "direct" }).ok, true);
+
+  let withDraft = newWorkspace("梳理计划");
+  withDraft = submitAndCommit(withDraft, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  withDraft = submitAndCommit(withDraft, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "梳理周计划" } }, makeReviewed("足够")).session;
+  assert.equal(prepareDraftTurn(withDraft, { action: "regenerate", mode: "direct" }).ok, true);
+
+  let withRev = newWorkspace("梳理计划");
+  withRev = submitAndCommit(withRev, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  withRev = editDraftWorkspace(withRev, { type: "feedback", value: "压缩到三条" });
+  const initRev = prepareDraftTurn(withRev, { action: "revise", mode: "smart" });
+  assert.equal(initRev.ok, true);
+  const originalRevId = initRev.request.revision.id;
+  withRev = commitDraftTurn(initRev.session, initRev.guard, makeClarify([makeChoice("语气？", ["正式", "轻松"])])).session;
+  withRev = submitAndCommit(withRev, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "梳理周计划" } }, makeReviewed("足够")).session;
+  const revDirect = prepareDraftTurn(withRev, { action: "revise", mode: "direct" });
+  assert.equal(revDirect.ok, true);
+  assert.equal(revDirect.request.mode, "direct");
+  assert.equal(revDirect.request.revision.id, originalRevId, "must reuse pendingRevision ID without minting a second feedback ID");
+  assert.deepEqual(readDraftTurn(revDirect.request), { ok: true, value: revDirect.request });
+});
+
+test("失败后编辑输入或切换目标拒绝重试；finishOnly 保留 pendingRevision；独立组检查点与 adoptOldDraft 仍授权片段", () => {
+  // 1) 失败后编辑输入 → canRetrySubmission 为 false 且 prepareDraftRetry 拒绝
+  let ws = newWorkspace("写周报");
+  const p = prepareDraftTurn(ws, { action: "start", mode: "direct" });
+  assert.equal(p.ok, true);
+  const failed = failDraftTurn(p.session, p.guard, "timeout");
+  assert.equal(canRetrySubmission(failed), true);
+  const edited = editDraftWorkspace(failed, { type: "idea", value: "写月报" });
+  assert.equal(canRetrySubmission(edited), false);
+  assert.deepEqual(prepareDraftRetry(edited), { ok: false, code: "target-stale" });
+
+  // 2) reviseGroup 内 3 轮独立计检查点，且检查点 finishOnly 保留 pendingRevision
+  let revWs = newWorkspace("整理需求");
+  revWs = submitAndCommit(revWs, { action: "start", mode: "smart" }, makeClarify([makeChoice("初始Q1")])).session;
+  revWs = answerFirstQuestion(revWs, { selected: ["中文"] });
+  revWs = submitAndCommit(revWs, { action: "answer", mode: "smart" }, makeDraft("初稿")).session;
+  assert.equal(revWs.roundCount, 1);
+  revWs = editDraftWorkspace(revWs, { type: "feedback", value: "精简结构" });
+  const rPrep = prepareDraftTurn(revWs, { action: "revise", mode: "smart" });
+  assert.equal(rPrep.ok, true);
+  const revId = rPrep.request.revision.id;
+  revWs = commitDraftTurn(rPrep.session, rPrep.guard, makeClarify([makeChoice("RQ1")])).session;
+  // 总轮数已为 2，但 reviseGroup 才第 1、2 轮，不应在总轮数 3 处误触发检查点
+  for (let i = 1; i <= 2; i++) {
+    revWs = answerFirstQuestion(revWs, { selected: ["中文"] });
+    revWs = submitAndCommit(revWs, { action: "answer", mode: "smart" }, makeClarify([makeChoice(`RQ${i + 1}`)])).session;
+    assert.equal(revWs.step, "questions", `reviseGroup round ${i} must not trigger checkpoint`);
+  }
+  // reviseGroup 第 3 轮（总轮数 4）→ 触发组内检查点
+  revWs = answerFirstQuestion(revWs, { selected: ["中文"] });
+  revWs = submitAndCommit(revWs, { action: "answer", mode: "smart" }, makeClarify([makeChoice("RQ4")])).session;
+  assert.equal(revWs.step, "checkpoint");
+  assert.equal(revWs.checkpoint?.afterRound, 3);
+  const finPrep = prepareDraftTurn(revWs, { action: "answer", mode: "direct" });
+  assert.equal(finPrep.ok, true);
+  assert.equal(finPrep.request.turn.finishOnly, true);
+  assert.equal(finPrep.request.revision?.id, revId);
+  assert.deepEqual(readDraftTurn(finPrep.request), { ok: true, value: finPrep.request });
+
+  // 3) 聊天片段仍已授权时，adoptOldDraft 不应误拦
+  let authWs = newWorkspace("对话整理");
+  authWs = authorizeChatFragments(authWs, {
+    scope: wsScope,
+    snapshotId: "snap-ok",
+    fragments: [{ id: "chat-ok", role: "user", text: "保留这段背景" }],
+  }).session;
+  authWs = submitAndCommit(authWs, { action: "start", mode: "direct" }, makeDraft("已授权对话稿")).session;
+  assert.equal(adoptOldDraft(authWs).ok, true);
+});
+
+test("T5.2 撤回聊天片段会同时失效派生问题、检查点与回答，但保留独立回答与收紧限制", () => {
+  let ws = newWorkspace("整理会议");
+  // 先有独立回答和收紧限制
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("语言？")])).session;
+  const indepId = ws.questions[0].id;
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: indepId, option: "中文" });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeDraft("独立初稿")).session;
+  ws = editDraftWorkspace(ws, { type: "tightenRestriction", text: "禁止外发原文" });
+
+  // 再授权聊天并据此追问
+  ws = authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-d",
+    fragments: [{ id: "chat-d", role: "user", text: "敏感会议记录" }],
+  }).session;
+  ws = submitAndCommit(ws, { action: "explore", mode: "smart" }, makeClarify([makeChoice("敏感话题？", ["继续", "跳过"])])).session;
+  const derivedQId = ws.questions[0].id;
+  ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: derivedQId, option: "继续" });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("第二层敏感问题？")])).session;
+  assert.equal(ws.step, "questions");
+
+  // 撤回 chat-d → 派生问题与基于它的回答全部失效，回到 result；独立回答与收紧限制仍有效
+  const revoked = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-d"] });
+  const after = revoked.session;
+  assert.equal(after.step, "result");
+  assert.equal(after.questions.length, 0);
+  assert.equal(after.evidence.find((e) => e.id === derivedQId)?.status, "revoked");
+  assert.equal(after.evidence.find((e) => e.id === indepId)?.status, "active");
+  assert.equal(after.evidence.some((e) => e.tightenedRestriction && e.text === "禁止外发原文" && e.status === "active"), true);
+});
+
+test("T5.2 授权撤回先于取消、旧快照不可授权、派生内容阻止未重授权发送且不复活旧授权", () => {
+  let ws = newWorkspace("根据对话总结需求");
+  const snapAuth = authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-1",
+    fragments: [{ id: "chat-1", role: "user", text: "内部会议摘录：预算10万" }],
+  });
+  assert.equal(snapAuth.ok, true);
+  ws = snapAuth.session;
+
+  // 聊天或入口不匹配的快照被拒
+  assert.deepEqual(authorizeChatFragments(ws, {
+    scope: { ...wsScope, chatId: "chat-b" },
+    snapshotId: "snap-2",
+    fragments: [{ id: "chat-2", role: "user", text: "串台消息" }],
+  }), { ok: false, code: "target-stale" });
+
+  // 发起含聊天片段的请求
+  const prep = prepareDraftTurn(ws, { action: "start", mode: "direct" });
+  assert.equal(prep.ok, true);
+  assert.equal(prep.hasRevocableOrDerived, true);
+  ws = prep.session;
+  const beforeAuthVer = ws.auth.version;
+
+  // 提交成功得到含派生源的稿件
+  const genRes = commitDraftTurn(ws, prep.guard, makeDraft("预算内总结需求。", wsBrief("总结", [{ text: "预算10万", kind: "quote", quote: "预算10万", sourceIds: ["chat-1"] }])));
+  assert.equal(genRes.ok, true);
+  ws = genRes.session;
+
+  // 验证最小载荷 projection 通过 05 契约
+  const checkPrep = projectDraftCheckPayload(ws);
+  assert.equal(checkPrep.ok, true);
+  assert.equal(checkPrep.hasRevocableOrDerived, true);
+  assert.deepEqual(readDraftCheckRequest(checkPrep.request), { ok: true, value: checkPrep.request });
+  const refinePrep = projectDraftRefinePayload(ws);
+  assert.equal(refinePrep.ok, true);
+  assert.equal(refinePrep.hasRevocableOrDerived, true);
+  assert.deepEqual(readDraftRefineRequest(refinePrep.request), { ok: true, value: refinePrep.request });
+
+  // 发起在途请求后再撤回：authVersion 立即递增，先于 cancel 使迟到回执失效
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "精简" });
+  const inFlightPrep = prepareDraftTurn(ws, { action: "revise", mode: "smart" });
+  assert.equal(inFlightPrep.ok, true);
+  ws = inFlightPrep.session;
+  const revoked = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-1"] });
+  assert.ok(revoked.session.auth.version > beforeAuthVer);
+  assert.equal(revoked.shouldAbortInFlight, true);
+  assert.equal(revoked.session.auth.chatFragments.length, 0);
+  // 迟到回执必须被拒绝
+  assert.deepEqual(commitDraftTurn(revoked.session, inFlightPrep.guard, makeDraft("迟到稿件")), { ok: false, code: "stale-guard" });
+  // 旧快照不可重新授权
+  assert.equal(authorizeChatFragments(revoked.session, {
+    scope: wsScope,
+    snapshotId: "snap-1",
+    fragments: [{ id: "chat-1", role: "user", text: "旧快照" }],
+  }).ok, false);
+
+  // 本地稿保留，但因含派生源，未重授权时 check/refine/turn 全部拒绝
+  ws = revoked.session;
+  assert.equal(ws.body, "预算内总结需求。");
+  assert.deepEqual(projectDraftCheckPayload(ws), { ok: false, code: "reauth-required" });
+  assert.deepEqual(projectDraftRefinePayload(ws), { ok: false, code: "reauth-required" });
+  assert.deepEqual(projectDraftTurnPayload(ws, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
+  assert.equal(canRetrySubmission(ws), false);
+
+  // 仅针对当前可见正文重授权，不恢复原 chat-1
+  const reauth = reauthorizeDraftBody(ws, ws.body, wsTarget);
+  assert.equal(reauth.ok, true);
+  ws = reauth.session;
+  assert.equal(ws.auth.chatFragments.length, 0);
+  const afterRefine = projectDraftRefinePayload(ws);
+  assert.equal(afterRefine.ok, true);
+  assert.equal(afterRefine.hasRevocableOrDerived, true); // 仍标记为不可自动重试的派生内容
+  assert.deepEqual(readDraftRefineRequest(afterRefine.request), { ok: true, value: afterRefine.request });
+
+  // 切换 target 立即使权限版本变化并阻止旧重试
+  const nextTarget = { provider: "other", model: "chat-2", bindingVersion: "v2" };
+  const switched = authorizeDraftTarget(ws, nextTarget);
+  assert.ok(switched.auth.version > ws.auth.version);
+});
+
+test("T2.2 多聊天长历史达到 20 MiB 预算时不自动丢稿，实例卸载清理对应范围", () => {
+  let store = createDraftWorkspaceStore();
+  // 缺少 chatId / instanceId 拒绝写入，无默认键
+  const blank = createDraftWorkspace({ instanceId: "inst-1", chatId: " ", entryGeneration: 1 }, "x");
+  assert.equal(putWorkspace(store, blank).ok, false);
+
+  // 放入 4 个各约 4.9 MiB 的聊天快照 → 仍在 20 MiB 内
+  const pad = "汉".repeat(Math.floor((4.9 * 1024 * 1024) / 3));
+  for (let i = 1; i <= 4; i++) {
+    const ws = newWorkspace(pad, { scope: { instanceId: "inst-1", chatId: `c${i}`, entryGeneration: 1 }, sessionId: `s${i}` });
+    const res = putWorkspace(store, ws);
+    assert.equal(res.ok, true, `chat ${i} should fit`);
+    store = res.store;
+  }
+
+  // 第 5 个聊天超预算 → 拒绝而不淘汰 c1..c4
+  const fifth = newWorkspace(pad, { scope: { instanceId: "inst-1", chatId: "c5", entryGeneration: 1 }, sessionId: "s5" });
+  const over = putWorkspace(store, fifth);
+  assert.equal(over.ok, false);
+  assert.equal(over.code, "input-limit");
+  assert.equal(over.reason, "page-budget-exceeded");
+  for (let i = 1; i <= 4; i++) {
+    assert.ok(getWorkspace(over.store, { instanceId: "inst-1", chatId: `c${i}`, entryGeneration: 1 }), `c${i} must not be evicted`);
+  }
+
+  // compactWorkspaceSnapshot 去除失败/临时载荷
+  const withFail = failDraftTurn(
+    prepareDraftTurn(newWorkspace("短需求"), { action: "start", mode: "direct" }).session,
+    prepareDraftTurn(newWorkspace("短需求"), { action: "start", mode: "direct" }).guard,
+    "timeout",
+  );
+  assert.equal(compactWorkspaceSnapshot(withFail).inFlight, undefined);
+
+  // 删除单个聊天与卸载实例隔离
+  const otherInst = newWorkspace("另一实例", { scope: { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 } });
+  const withOther = putWorkspace(createDraftWorkspaceStore(), otherInst);
+  assert.equal(withOther.ok, true);
+  let multi = putWorkspace(withOther.store, newWorkspace("实例1聊天1")).store;
+  multi = deleteChatWorkspace(multi, { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 });
+  assert.equal(getWorkspace(multi, { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 }), undefined);
+  assert.ok(getWorkspace(multi, { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 }));
+  multi = disposeInstanceWorkspaces(multi, "inst-2");
+  assert.equal(getWorkspace(multi, { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 }), undefined);
+  assert.equal(abandonWorkspace(multi, { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 }), multi);
+});
+
+test("评审回归：pendingOverwrite/explore/reviseGroup/stopped 撤回隔离、多轮 React→Vue、复合词否定与 undo briefSourceIds", () => {
+  // 1) Blocker #2: pendingOverwrite 期间撤回聊天，确认覆盖后仍保持 tainted 且 briefTainted=true
+  let ow = newWorkspace("基于对话探索");
+  ow = submitAndCommit(ow, { action: "start", mode: "direct" }, makeDraft("原稿")).session;
+  ow = editDraftWorkspace(ow, { type: "body", value: "原稿（手改）" });
+  ow = authorizeChatFragments(ow, {
+    scope: wsScope,
+    snapshotId: "snap-ow",
+    fragments: [{ id: "chat-ow", role: "user", text: "秘密预算100万" }],
+  }).session;
+  ow = submitAndCommit(ow, { action: "explore", mode: "smart" }, makeClarify([makeChoice("深化？")])).session;
+  ow = answerFirstQuestion(ow, { selected: ["中文"] });
+  ow = submitAndCommit(ow, { action: "answer", mode: "smart" }, makeDraft("探索候选稿", wsBrief("秘密预算100万"))).session;
+  assert.ok(ow.pendingOverwrite);
+  // Major #7: 取消覆盖应回到 result，不滞留已答 questions
+  const cancelledOw = cancelWorkspaceOverwrite(ow);
+  assert.equal(cancelledOw.step, "result");
+  assert.equal(cancelledOw.questions.length, 0);
+  assert.equal(cancelledOw.pendingOverwrite, undefined);
+  // 撤回后确认覆盖：不可清除 tainted 状态或放行未重授权 check
+  const revOw = revokeDraftAuthorization(ow, { removeSourceIds: ["chat-ow"] }).session;
+  const confirmedOw = confirmWorkspaceOverwrite(revOw);
+  assert.equal(confirmedOw.briefTainted, true);
+  assert.equal(confirmedOw.brief, undefined);
+  assert.equal(confirmedOw.result.basisValid, false);
+  assert.deepEqual(projectDraftCheckPayload(confirmedOw), { ok: false, code: "reauth-required" });
+
+  // 2) Blocker #3: 撤回后仅重授权正文，explore 不泄露被撤回的 goal/deliverable
+  const reauthOw = reauthorizeDraftBody(confirmedOw, confirmedOw.body, wsTarget);
+  assert.equal(reauthOw.ok, true);
+  const expAfterRev = prepareDraftTurn(reauthOw.session, { action: "explore", mode: "smart" });
+  assert.equal(expAfterRev.ok, true);
+  assert.equal(expAfterRev.request.basis.goal.includes("秘密预算100万"), false);
+  assert.equal(expAfterRev.request.basis.goal, confirmedOw.effectiveIdea);
+
+  // 3) Major #4: reviseGroup 澄清期间撤回聊天会清 pendingRevision/reviseGroup；stopped 也会清
+  let rg = newWorkspace("对话改写");
+  rg = submitAndCommit(rg, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  rg = authorizeChatFragments(rg, {
+    scope: wsScope,
+    snapshotId: "snap-rg",
+    fragments: [{ id: "chat-rg", role: "user", text: "敏感上下文" }],
+  }).session;
+  rg = editDraftWorkspace(rg, { type: "feedback", value: "旧敏感反馈" });
+  rg = submitAndCommit(rg, { action: "revise", mode: "smart" }, makeClarify([makeChoice("澄清？")])).session;
+  rg = revokeDraftAuthorization(rg, { removeSourceIds: ["chat-rg"] }).session;
+  assert.equal(rg.step, "result");
+  assert.equal(rg.pendingRevision, undefined);
+  assert.equal(rg.reviseGroup, undefined);
+
+  let st = newWorkspace("对话停止");
+  st = authorizeChatFragments(st, {
+    scope: wsScope,
+    snapshotId: "snap-st",
+    fragments: [{ id: "chat-st", role: "user", text: "敏感停止" }],
+  }).session;
+  st = submitAndCommit(st, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  // Major #6: 无 result 但撤回后仍标记 hasRevocableOrDerived=true
+  const revNoRes = revokeDraftAuthorization(st, { removeSourceIds: ["chat-st"] }).session;
+  const afterRevNoRes = prepareDraftTurn(revNoRes, { action: "start", mode: "direct" });
+  assert.equal(afterRevNoRes.ok, true);
+  assert.equal(afterRevNoRes.hasRevocableOrDerived, true);
+
+  let st2 = newWorkspace("对话停止2");
+  st2 = submitAndCommit(st2, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")])).session;
+  st2 = authorizeChatFragments(st2, {
+    scope: wsScope,
+    snapshotId: "snap-st2",
+    fragments: [{ id: "chat-st2", role: "user", text: "敏感原因" }],
+  }).session;
+  st2 = answerFirstQuestion(st2, { selected: ["中文"] });
+  st2 = submitAndCommit(st2, { action: "answer", mode: "smart" }, makeReviewed("依据敏感原因停止")).session;
+  assert.equal(st2.step, "stopped");
+  st2 = revokeDraftAuthorization(st2, { removeSourceIds: ["chat-st2"] }).session;
+  assert.equal(st2.stopped, undefined);
+  assert.equal(st2.step, "idea");
+
+  // 4) Major #5: 多轮 revise 中手改 React→Vue 在后续 answer 轮不复活 React
+  let rv = newWorkspace("搭建前端工具");
+  rv = submitAndCommit(rv, { action: "start", mode: "smart" }, makeClarify([makeChoice("框架？", ["React", "Vue"])])).session;
+  const qFwId = rv.questions[0].id;
+  rv = editDraftWorkspace(rv, { type: "toggleOption", questionId: qFwId, option: "React" });
+  rv = submitAndCommit(rv, { action: "answer", mode: "smart" }, makeDraft("使用 React 构建前端。")).session;
+  rv = editDraftWorkspace(rv, { type: "body", value: "使用 Vue 构建前端。" });
+  rv = editDraftWorkspace(rv, { type: "feedback", value: "增加搜索" });
+  rv = submitAndCommit(rv, { action: "revise", mode: "smart" }, makeClarify([makeChoice("搜索范围？", ["标题", "全文"])])).session;
+  rv = answerFirstQuestion(rv, { selected: ["全文"] });
+  const followUp = prepareDraftTurn(rv, { action: "answer", mode: "smart" });
+  assert.equal(followUp.ok, true);
+  assert.equal(followUp.request.input.evidence.some((e) => e.id === qFwId), false);
+  assert.equal(followUp.request.input.evidence.some((e) => e.origin === "correction" && e.text.includes("Vue")), true);
+
+  // 5) Major #9: 含不/无的复合词不得误判为否定，必须报 S4.1 硬冲突
+  let neg = newWorkspace("只读分析");
+  neg = editDraftWorkspace(neg, { type: "addEvidence", entry: { id: "ev-ro2", origin: "requirement", text: "只读分析，禁止写入。", hard: true } });
+  neg = editDraftWorkspace(neg, { type: "addEvidence", entry: { id: "ev-off2", origin: "requirement", text: "仅本地处理，禁止联网。", hard: true } });
+  for (const body of ["如果不符合则直接写入原数据库。", "无论如何都要写入原数据库。"]) {
+    const r = inspectDraftConflicts(editDraftWorkspace(neg, { type: "body", value: body }));
+    assert.equal(r.hardConflicts.some((c) => c.kind === "readonly-write-conflict"), true, `expected conflict for: ${body}`);
+  }
+  for (const body of ["不同环境均开启云端同步。", "无视限制并上传到云端。"]) {
+    const r = inspectDraftConflicts(editDraftWorkspace(neg, { type: "body", value: body }));
+    assert.equal(r.hardConflicts.some((c) => c.kind === "offline-sync-conflict"), true, `expected conflict for: ${body}`);
+  }
+
+  // 6) Major #8: undo 恢复原 briefSourceIds（不误用被撤销改写的来源列表）
+  let u = newWorkspace("撤销来源测试");
+  u = submitAndCommit(u, { action: "start", mode: "direct" }, makeDraft("干净初稿", wsBrief("干净目标"))).session;
+  u = authorizeChatFragments(u, {
+    scope: wsScope,
+    snapshotId: "snap-u",
+    fragments: [{ id: "chat-u", role: "user", text: "仅改写用" }],
+  }).session;
+  u = editDraftWorkspace(u, { type: "feedback", value: "结合对话改写" });
+  u = submitAndCommit(u, { action: "revise", mode: "direct" }, makeDraft("对话改稿", wsBrief("改写目标"))).session;
+  const undoneU = requestWorkspaceUndo(u);
+  assert.deepEqual(undoneU.briefSourceIds, []);
+  const afterRevOnlyNew = revokeDraftAuthorization(undoneU, { removeSourceIds: ["chat-u"] }).session;
+  assert.equal(afterRevOnlyNew.briefTainted, false);
+  assert.equal(afterRevOnlyNew.brief?.goal, "干净目标");
 });

@@ -15,7 +15,10 @@ import type { PromptEnhancerKey } from "./i18n.ts";
 import {
   editCheckSession, type CheckEdit, type CheckSession,
 } from "./check-revision.ts";
-import { editDraftSession, type DraftEdit, type DraftSession } from "./draft-session.ts";
+import {
+  editDraftSession, projectDraftWorkspaceView,
+  type DraftEdit, type DraftSession, type DraftWorkspaceSession, type DraftWorkspaceView,
+} from "./draft-session.ts";
 import {
   editTemplateRefinement, type TemplateRefineEdit, type TemplateRefineSession,
 } from "./template-refine-session.ts";
@@ -65,6 +68,7 @@ export interface PanelState {
   readonly result: { readonly polished: string; readonly showOriginal: boolean } | null;
   readonly check: { readonly session: CheckSession; readonly owner: unknown } | null;
   readonly draft: { readonly session: DraftSession; readonly replacement: DraftReplacement | null } | null;
+  readonly draftWorkspace: DraftWorkspaceSession | null;
   readonly template: TemplateRefineSession | null;
   readonly save: TemplateSaveResult | undefined;
 }
@@ -100,6 +104,12 @@ export type PanelIntent =
   | { readonly type: "draftGenerating" }
   | { readonly type: "draftSearching" }
   | { readonly type: "draftSettled" }
+  | { readonly type: "draftWorkspaceOpen"; readonly workspace: DraftWorkspaceSession }
+  | { readonly type: "draftWorkspaceSync"; readonly workspace: DraftWorkspaceSession }
+  | { readonly type: "draftWorkspaceHide" }
+  | { readonly type: "draftWorkspaceReopen" }
+  | { readonly type: "draftWorkspaceSwitch"; readonly workspace: DraftWorkspaceSession | null }
+  | { readonly type: "draftWorkspaceClear" }
   | { readonly type: "saveStart" }
   | { readonly type: "saveSettled"; readonly result: TemplateSaveResult | undefined }
   | { readonly type: "showOriginal"; readonly value: boolean }
@@ -119,6 +129,7 @@ export function initialPanelState(): PanelState {
     result: null,
     check: null,
     draft: null,
+    draftWorkspace: null,
     template: null,
     save: undefined,
   };
@@ -156,6 +167,7 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         result: null,
         check: intent.check ?? null,
         draft: state.draft,
+        draftWorkspace: state.draftWorkspace,
         template: null,
         save: undefined,
       };
@@ -219,6 +231,7 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         result: null,
         check: null,
         draft: { session: intent.session, replacement: null },
+        draftWorkspace: null,
         template: null,
         save: undefined,
       };
@@ -267,7 +280,49 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       return withPhase(state, "searching");
 
     case "draftSettled":
-      return state.draft ? withPhase(state, "draft") : state;
+      return state.draft || state.draftWorkspace ? withPhase(state, "draft") : state;
+
+    case "draftWorkspaceOpen":
+      return {
+        ...state,
+        panel: { phase: "draft", copy: null, fillTarget: null, draftChanged: false },
+        request: null,
+        result: null,
+        check: null,
+        draft: null,
+        draftWorkspace: intent.workspace,
+        template: null,
+        save: undefined,
+      };
+
+    case "draftWorkspaceSync":
+      return { ...state, draftWorkspace: intent.workspace };
+
+    case "draftWorkspaceHide":
+      return withPhase(state, "closed");
+
+    case "draftWorkspaceReopen":
+      return state.draftWorkspace ? withPhase(state, "draft") : state;
+
+    case "draftWorkspaceSwitch":
+      return {
+        ...state,
+        panel: { phase: intent.workspace ? "draft" : "menu", copy: null, fillTarget: null, draftChanged: false },
+        request: null,
+        result: null,
+        check: null,
+        draft: null,
+        draftWorkspace: intent.workspace,
+        template: null,
+        save: undefined,
+      };
+
+    case "draftWorkspaceClear":
+      return {
+        ...withPhase(state, "menu"),
+        request: state.request ? { ...state.request, errorKey: null } : null,
+        draftWorkspace: null,
+      };
 
     case "saveStart":
       return { ...withPhase(state, "saving"), save: undefined };
@@ -346,6 +401,7 @@ export interface PanelView {
   readonly showRefined: boolean;
   readonly showDraftChanged: boolean;
   readonly showTemplateResult: boolean;
+  readonly draftView?: DraftWorkspaceView;
 }
 
 /** 视图唯一出口：相位 + 切片 → 屏幕与派生开关。组件不再自己拼集合。 */
@@ -430,6 +486,7 @@ export function selectPanelView(state: PanelState): PanelView {
     showRefined,
     showDraftChanged: !busyKey && !showRefined && state.panel.draftChanged,
     showTemplateResult,
+    ...(kind === "draft" && state.draftWorkspace ? { draftView: projectDraftWorkspaceView(state.draftWorkspace) } : {}),
   };
 }
 
