@@ -94,6 +94,40 @@ const COMMAND = /\b(?:(?:npm|pnpm|yarn|bun)\s+run[ \t]+[\w:.\-]+|(?:git|npm|pnpm
 const PATH = /(?:[A-Za-z]:[\\/]|(?:https?:\/|\.{1,2}|~)?\/|\b[\w.\-]+[\\/])(?:[\w.\-]+[\\/])*[\w.\-]+/g;
 const PERMISSION = /(?:未经|不许|不得|禁止|严禁|不允许|不要|只允许|仅限|必须|等待[^。；！？\r\n]{0,24}?确认|等[^。；！？\r\n]{0,24}?确认后|\b(?:do not|must not|never|only|must|without (?:prior )?(?:approval|confirmation)|wait for (?:my |user )?(?:approval|confirmation))\b)(?:[^.。；！？\r\n;!?]|\.(?!\s|$))*/giu;
 
+export interface ProtectedLiterals {
+  readonly placeholders: readonly string[];
+  readonly code: readonly string[];
+  readonly commands: readonly string[];
+  readonly paths: readonly string[];
+}
+
+const NUMERIC_RATIO_OR_DATE = /^\d+(?:[\\/]\d+)+$/;
+const NUMERIC_OR_PERCENT = /^\d+(?:[.,]\d+)*%?$/;
+const REAL_PATH_HINT = /^(?:[A-Za-z]:[\\/]|https?:\/|\.{1,2}[\\/]|~?[\\/])|\.[A-Za-z0-9]{1,8}$/;
+
+/** 抽取结构化的受保护字面项（过滤纯数字比例/日期、短斜杠词对与纯数字/百分比示例）。 */
+export function extractProtectedLiterals(body: string): ProtectedLiterals {
+  const placeholders = placeholderLiterals(body);
+  const inlineCode = [...body.matchAll(CODE)]
+    .map((match) => match[0].replace(/^`+|`+$/g, "").trim())
+    .filter((item) => item && !NUMERIC_OR_PERCENT.test(item));
+  const fencedCode = [...body.matchAll(FENCED_CODE)].map((match) => match[0]);
+  const commands = [...body.matchAll(COMMAND)].map((match) => match[0]);
+  const paths = [...body.matchAll(PATH)]
+    .map((match) => match[0].replace(/\.+$/, ""))
+    .filter((item) =>
+      item
+      && !NUMERIC_RATIO_OR_DATE.test(item)
+      && (REAL_PATH_HINT.test(item) || item.split(/[\\/]/).length >= 3),
+    );
+  return {
+    placeholders,
+    code: [...inlineCode, ...fencedCode],
+    commands,
+    paths,
+  };
+}
+
 export function executionLiterals(body: string): string[] {
   return [
     ...[...body.matchAll(CODE)].map((match) => match[0].replace(/^`+|`+$/g, "")),
