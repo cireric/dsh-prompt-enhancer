@@ -32,18 +32,24 @@ test("假设须在模型正文中落实，不能靠待补材料自动追加而�
 });
 
 test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和执行环境保持不变", async () => {
+  const target = { provider: "fake", model: "draft", bindingVersion: "v1" };
+  const brief = { goal: "只读分析日志", stage: "execute", deliverable: "要点报告", items: [] };
   const request = {
-    idea: "只读分析 /repo 的 npm test 日志，中文输出，不修改文件。",
-    executor: "只读编程代理，无提交权限。",
-    answers: [],
-    feedbackHistory: ["只报告最重要的问题。"],
-    revision: { body: "只读分析 /repo 的 npm test 日志，中文输出，不修改文件。", feedback: "列三个要点。" },
+    action: "revise",
+    mode: "direct",
+    target,
+    input: {
+      idea: "只读分析 /repo 的 npm test 日志，中文输出，不修改文件。",
+      executor: "只读编程代理，无提交权限。",
+    },
+    revision: { id: "f1", body: "只读分析 /repo 的 npm test 日志，中文输出，不修改文件。", feedback: "列三个要点。" },
   };
+  const { target: _ignoredTarget, ...modelInput } = request;
   const assumption = "仅阅读现有日志，不运行命令。";
-  const complete = { kind: "draft", body: request.revision.body + assumption + "列三个要点。", assumptions: [assumption] };
+  const complete = { kind: "draft", brief, body: request.revision.body + assumption + "列三个要点。", assumptions: [assumption] };
   const replies = [{ ...complete, body: request.revision.body + "列三个要点。" }, complete];
   const calls = [];
-  const { call } = bindDraft({
+  const binding = bindDraft({
     listProviders: () => [{ id: "fake" }],
     listModels: async () => [{ id: "draft" }],
     resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: "off" }] } }),
@@ -53,36 +59,43 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
       yield { type: "finish", reason: { kind: "stop" } };
     },
   }, { config: settings });
-  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), { ok: true, value: complete });
+  const actualTarget = binding.host.draft.target();
+  const actualReq = { ...request, target: actualTarget };
+  assert.deepEqual(
+    await ai.draftTurnCore(actualReq, settings, undefined, undefined, binding.host.draft.authorize(actualTarget, "non-revocable")),
+    { ok: true, value: complete },
+  );
   assert.equal(calls.length, 2);
   for (const { system } of calls) {
     assert.match(system, /revision\.feedback.*revision\.body.*待修改文本/);
-    assert.match(system, /扩大权限.*待确认.*不再追问/);
+    assert.match(system, /扩大权限.*待确认.*不得追问/);
     assert.doesNotMatch(system, /"kind":"clarify"/);
   }
   assert.ok(calls[0].system.includes("assumptions 引用正文中说明关键假设的原句，不另写同义说明"));
-  assert.ok(calls[0].system.includes("assumptions、missingInputs 和 toVerify 的每条必须逐字包含在 body"));
-  assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), request);
+  assert.ok(calls[0].system.includes("missingInputs 和 toVerify 写成执行者能采取的具体行动且不得放宽或违反有效硬限制"));
+  assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), modelInput);
   const { retryDiagnosis, ...retried } = JSON.parse(calls[1].messages[0].content[0].text);
   assert.match(retryDiagnosis, /schema-mismatch/);
-  assert.deepEqual(retried, request);
+  assert.deepEqual(retried, modelInput);
 });
 
 test("两轮仍未把假设写进正文时失败，不缓存不完整稿", async () => {
   let calls = 0;
-  const { call } = bindDraft({
+  const brief = { goal: "分析构建", stage: "execute", deliverable: "报告", items: [] };
+  const binding = bindDraft({
     listProviders: () => [{ id: "fake" }],
     listModels: async () => [{ id: "draft" }],
     async *stream() {
       calls++;
-      yield { type: "text-delta", index: 0, text: JSON.stringify({ kind: "draft", body: "分析构建耗时。", assumptions: ["只读，不修改文件。"] }) };
+      yield { type: "text-delta", index: 0, text: JSON.stringify({ kind: "draft", brief, body: "分析构建耗时。", assumptions: ["只读，不修改文件。"] }) };
       yield { type: "finish", reason: { kind: "stop" } };
     },
   }, { config: settings });
-  const request = { idea: "构建很慢", answers: [] };
-  const rejected = { ok: false, code: "schema-mismatch", detail: "输出不符合系统消息的 JSON 结构或内容要求，请核对字段与内容后重新输出。" };
-  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), rejected);
-  assert.deepEqual(await ai.draftPromptCore(request, settings, undefined, undefined, call()), rejected);
+  const target = binding.host.draft.target();
+  const request = { action: "start", mode: "direct", target, input: { idea: "构建很慢" } };
+  const rejected = { ok: false, code: "schema-mismatch", detail: "pre-merge:assumption-missing-in-body" };
+  assert.deepEqual(await ai.draftTurnCore(request, settings, undefined, undefined, binding.call()), rejected);
+  assert.deepEqual(await ai.draftTurnCore(request, settings, undefined, undefined, binding.call()), rejected);
   assert.equal(calls, 4);
 });
 

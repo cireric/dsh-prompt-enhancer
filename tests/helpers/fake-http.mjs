@@ -82,6 +82,6 @@ export function makeDispatch({ makeRoutes, API_PREFIX }) {
   return async function dispatch(method, path, body, headers = {}) {
     const res = fakeRes();
     await makeRoutes()[0].handler(fakeReq(method, API_PREFIX + path, body, headers), res);
-    return { status: res.statusCode, envelope: JSON.parse(res.body) };
+    return { status: res.statusCode, headers: res.headers, envelope: JSON.parse(res.body) };
   };
 }

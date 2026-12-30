@@ -36,6 +36,86 @@ async function installHost(services = {}, config = {}, entryId) {
   return { fiber, routes: currentRoutes, dispatch: makeDispatch({ makeRoutes: currentRoutes, API_PREFIX }) };
 }
 
+test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route) / ready，禁缓存且零探测调用", async (t) => {
+  const { registerLlm } = await import("../src/host/ai.ts");
+  const modelCalls = [];
+  const runtime = {
+    listProviders() { modelCalls.push("listProviders"); return [{ id: "demo" }]; },
+    async listModels() { modelCalls.push("listModels"); return [{ id: "chat" }]; },
+    async prepareCall() { modelCalls.push("prepareCall"); throw new Error("should not run"); },
+    async *stream() { modelCalls.push("stream"); },
+  };
+  const owner = {};
+  const dispatch = makeDispatch({ makeRoutes: () => makeRoutes(owner), API_PREFIX });
+
+  // ① 未注入 LLM → unavailable / no-llm
+  const noLlm = await dispatch("GET", "/ai/draft/target");
+  assert.equal(noLlm.status, 200);
+  assert.equal(noLlm.headers["Cache-Control"], "no-store");
+  assert.deepEqual(noLlm.envelope, { ok: true, data: { status: "unavailable", reason: "no-llm" } });
+
+  // ② 注入无 connectionRevision 的 rc.5 绑定 + 明确配置 → unavailable / route
+  owner.config = { aiProvider: "demo", aiModel: "chat" };
+  let release = registerLlm(runtime, owner);
+  const unproven = await dispatch("GET", "/ai/draft/target");
+  assert.equal(unproven.status, 200);
+  assert.equal(unproven.headers["Cache-Control"], "no-store");
+  assert.deepEqual(unproven.envelope, { ok: true, data: { status: "unavailable", reason: "route" } });
+  assert.deepEqual(owner.draft.authorizeDetailed({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "route" });
+  release();
+
+  // ③ 自动发现（空/空）与不完整配置（仅 provider / 仅 model）→ not-configured
+  let revision = 1;
+  release = registerLlm(runtime, owner, () => revision);
+  t.after(release);
+  for (const cfg of [
+    { aiProvider: "", aiModel: "" },
+    { aiProvider: "demo", aiModel: "" },
+    { aiProvider: "", aiModel: "chat" },
+    { aiProvider: "  ", aiModel: "chat" },
+    { aiProvider: " demo ", aiModel: "chat" },
+    { aiProvider: "demo", aiModel: "chat " },
+  ]) {
+    owner.config = cfg;
+    const res = await dispatch("GET", "/ai/draft/target");
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["Cache-Control"], "no-store");
+    assert.deepEqual(res.envelope, { ok: true, data: { status: "not-configured" } });
+    assert.deepEqual(owner.draft.authorizeDetailed({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "not-configured" });
+  }
+
+  // ③b 非有限代次（如 NaN）→ unavailable / route，不得签发 ready
+  owner.config = { aiProvider: "demo", aiModel: "chat" };
+  revision = Number.NaN;
+  const nanRev = await dispatch("GET", "/ai/draft/target");
+  assert.equal(nanRev.status, 200);
+  assert.equal(nanRev.headers["Cache-Control"], "no-store");
+  assert.deepEqual(nanRev.envelope, { ok: true, data: { status: "unavailable", reason: "route" } });
+  revision = 1;
+
+  // ④ 明确配置 + 稳定代次 → ready；旧快照 authorizeDetailed 返回 target-stale
+  owner.config = { aiProvider: "demo", aiModel: "chat" };
+  const ready = await dispatch("GET", "/ai/draft/target");
+  assert.equal(ready.status, 200);
+  assert.equal(ready.headers["Cache-Control"], "no-store");
+  assert.equal(ready.envelope.data.status, "ready");
+  assert.equal(ready.envelope.data.target.provider, "demo");
+  assert.equal(ready.envelope.data.target.model, "chat");
+  assert.ok(ready.envelope.data.target.bindingVersion);
+  const target = ready.envelope.data.target;
+  assert.equal(owner.draft.authorizeDetailed(target).ok, true);
+  assert.deepEqual(owner.draft.authorizeDetailed({ ...target, bindingVersion: "stale" }), { ok: false, code: "target-stale" });
+  assert.deepEqual(owner.draft.authorizeDetailed({ ...target, provider: "other" }), { ok: false, code: "target-stale" });
+  assert.deepEqual(owner.draft.authorizeDetailed(undefined), { ok: false, code: "target-stale" });
+
+  // ⑤ 卸载后 → unavailable / no-llm
+  release();
+  const afterRelease = await dispatch("GET", "/ai/draft/target");
+  assert.equal(afterRelease.headers["Cache-Control"], "no-store");
+  assert.deepEqual(afterRelease.envelope, { ok: true, data: { status: "unavailable", reason: "no-llm" } });
+  assert.deepEqual(modelCalls, [], "目标探测不得调用任何模型或目录接口");
+});
+
 test("起草目标只属于本次注入，连接、设置或注册代次失效不能复活", async (t) => {
   const { registerLlm } = await import("../src/host/ai.ts");
   const runtime = catalogRuntime("demo");
@@ -86,7 +166,7 @@ test("起草目标只属于本次注入，连接、设置或注册代次失效�
   }
 });
 
-test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳定，起草和带依据检查拒发", async (t) => {
+test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳定，起草与带依据检查拒发", async (t) => {
   const calls = [];
   const host = await installHost({ llm: {
     ...catalogRuntime("demo"),
@@ -95,16 +175,31 @@ test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳
   } }, { aiProvider: "demo", aiModel: "chat" });
   t.after(() => host.fiber.dispose());
   const target = { provider: "demo", model: "chat", bindingVersion: "client" };
-  for (const [path, body] of [["draft", { idea: "idea" }], ["check", { body: "body", draftContext: { idea: "idea" } }]]) {
-    const result = await host.dispatch("POST", "/ai/" + path, { ...body, target });
+  for (const [path, body] of [
+    ["draft/turn", { action: "start", mode: "direct", target, input: { idea: "idea" } }],
+    ["draft/check", { target, body: "body", basis: { idea: "idea" } }],
+    ["draft/refine", { target, body: "body" }],
+  ]) {
+    const result = await host.dispatch("POST", "/ai/" + path, body);
+    assert.equal(result.status, 503);
+    assert.equal(result.headers["Cache-Control"], "no-store");
     assert.equal(result.envelope.error.code, "route");
+  }
+  for (const [path, body] of [
+    ["draft", { idea: "idea", target }],
+    ["check", { body: "body", draftContext: { idea: "idea" }, target }],
+  ]) {
+    const result = await host.dispatch("POST", "/ai/" + path, body);
+    assert.equal(result.status, 409);
+    assert.equal(result.headers["Cache-Control"], "no-store");
+    assert.equal(result.envelope.error.code, "version-incompatible");
   }
   assert.deepEqual(calls, []);
 });
 
 test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不分发，新预览只到 B", async (t) => {
   const { default: Runtime, LlmAdapter } = await import("@deepseek-ai/dsh-llm");
-  const { registerLlm, draftPromptCore } = await import("../src/host/ai.ts");
+  const { registerLlm, draftTurnCore } = await import("../src/host/ai.ts");
   const ctx = new Context();
   const fiber = ctx.plugin(Runtime);
   await fiber;
@@ -121,7 +216,7 @@ test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不
     }
     async *stream() {
       received.push(this.name);
-      yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"ok","assumptions":[]}' };
+      yield { type: "text-delta", index: 0, text: '{"kind":"draft","brief":{"goal":"g","stage":"execute","deliverable":"d","items":[]},"body":"ok","assumptions":[]}' };
       yield { type: "finish", reason: { kind: "stop" } };
     }
   }
@@ -130,10 +225,13 @@ test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不
   const releaseA = ctx.llm.registerAdapter(["demo"], new Adapter("A"));
   t.after(registerLlm(ctx.llm, owner, () => revision));
   const queued = Promise.withResolvers();
-  const run = () => draftPromptCore({ idea: "same" }, config, (event, fields) => {
-    events.push([event, fields]);
-    if (event === "queue-enter" && events.filter(([e]) => e === event).length === 2) queued.resolve();
-  }, undefined, owner.draft.authorize(owner.draft.target()));
+  const run = () => {
+    const target = owner.draft.target();
+    return draftTurnCore({ action: "start", mode: "direct", target, input: { idea: "same" } }, config, (event, fields) => {
+      events.push([event, fields]);
+      if (event === "queue-enter" && events.filter(([e]) => e === event).length === 2) queued.resolve();
+    }, undefined, owner.draft.authorize(target));
+  };
   const first = run();
   await preparing.promise;
   const second = run();

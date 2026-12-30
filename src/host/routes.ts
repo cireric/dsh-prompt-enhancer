@@ -23,7 +23,8 @@ import { closeSync, existsSync, openSync, statSync, unlinkSync, writeFileSync } 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import * as ai from "./ai.ts";
-import { readDraftRequest } from "./draft.ts";
+import { readDraftCheckRequest, readDraftRefineRequest, readDraftTurn } from "./draft.ts";
+import { DRAFT_FAILURES, type DraftFailureCode } from "../draft-limits.ts";
 import { readCheckRevisionRequest } from "./check.ts";
 import { searchDraftSources, type DraftSearchService } from "./draft-search.ts";
 import { exportPromptAsSkill, SkillExportError } from "./skill-export.ts";
@@ -33,7 +34,7 @@ import { getSettings, isSettingsAvailable, updateSettings } from "./settings.ts"
 import { safeErrorCode, startReviewTrace, type ReviewTrace } from "./review-trace.ts";
 import { readTemplateVariables } from "../template-variables.ts";
 import { IMPORT_REQUEST_OVERHEAD, MAX_REQUEST_BODY_BYTES } from "../backup-transfer.ts";
-import { API_PREFIX, type Prompt, type PromptSort, type PromptWritablePatch } from "../types.ts";
+import { API_PREFIX, type DraftTurnRequest, type Prompt, type PromptSort, type PromptWritablePatch } from "../types.ts";
 
 /** 路由注册对象（与 `@deepseek-ai/dsh-host-webserver` 的 `WebRoute` 对齐）。 */
 export interface PromptEnhancerRoute {
@@ -42,8 +43,14 @@ export interface PromptEnhancerRoute {
   handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
 }
 
-/** 请求体不是合法 JSON / 参数缺失时抛出，由分发层映射成 400。 */
-class BadRequest extends Error {}
+/** 请求体不是合法 JSON / 参数缺失或超限时抛出，由分发层映射成 400。 */
+class BadRequest extends Error {
+  readonly code?: "invalid-input" | "input-limit";
+  constructor(message: string, code?: "invalid-input" | "input-limit") {
+    super(message);
+    this.code = code;
+  }
+}
 
 function requestVersion(value: unknown): string | undefined {
   if (value === undefined) return undefined;
@@ -107,6 +114,48 @@ function devMessage(detail: string): string | undefined {
   return __DEV__ ? detail : undefined;
 }
 
+/** 起草端点统一失败出口：状态码取 DRAFT_FAILURES 真源，不泄露正文或细节。 */
+function failDraft(res: ServerResponse, code: DraftFailureCode, detail?: string, trace?: ReviewTrace): void {
+  const status = DRAFT_FAILURES[code].status ?? 503;
+  return failWithCode(res, status, { code, message: devMessage(detail ?? code) }, trace);
+}
+
+/** 仅宿主明确确认无任何可撤回材料或派生状态时允许同目标诊断一次（T5.1）。 */
+function isNonRevocableTurn(request: DraftTurnRequest): boolean {
+  const { input } = request;
+  if (input.chat?.length || input.references?.length || input.sources?.length) return false;
+  if (input.brief !== undefined || input.evidence?.length) return false;
+  if (request.action === "explore" || request.action === "revise") return false;
+  if ("revision" in request && request.revision !== undefined) return false;
+  return request.action === "start" || request.action === "regenerate";
+}
+
+function isDraftProtocolPath(seg: string[]): boolean {
+  return seg.length === 3 && seg[0] === "ai" && seg[1] === "draft"
+    && (seg[2] === "turn" || seg[2] === "check" || seg[2] === "refine");
+}
+
+function isDraftNoStoreRoute(method: string, seg: string[]): boolean {
+  if (seg[0] !== "ai" || seg[1] !== "draft") return false;
+  if (method === "GET") return seg.length === 3 && seg[2] === "target";
+  return method === "POST" && (seg.length === 2 || isDraftProtocolPath(seg));
+}
+
+function draftAuthFromHost(host: HostBinding, target: unknown, material?: "non-revocable"): ai.DraftAuthResult {
+  if (!host.draft) return { ok: false, code: "no-llm" };
+  return host.draft.authorizeDetailed(target, material);
+}
+
+function resolveDraftFailureCode(host: HostBinding, code: string, call?: ai.DraftCall): DraftFailureCode {
+  if (code === "route" && call && !call.current()) {
+    const status = host.draft?.status() ?? { status: "unavailable" as const, reason: "no-llm" as const };
+    if (status.status === "not-configured") return "not-configured";
+    if (status.status === "unavailable") return status.reason;
+    return "target-stale";
+  }
+  return Object.hasOwn(DRAFT_FAILURES, code) ? (code as DraftFailureCode) : "unknown";
+}
+
 /**
  * 六项 AI 能力共用的失败出口：code 是跨层契约，detail 只作开发诊断（生产构建不下发）。
  * 能力层已把 detail 带到这里，不再由路由按 code 复读。
@@ -131,10 +180,10 @@ function parseJsonBody(raw: string): Record<string, unknown> {
   try {
     parsed = JSON.parse(raw);
   } catch (e) {
-    throw new BadRequest("请求体不是合法 JSON：" + String(e));
+    throw new BadRequest("请求体不是合法 JSON：" + String(e), "invalid-input");
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new BadRequest("请求体必须是 JSON 对象");
+    throw new BadRequest("请求体必须是 JSON 对象", "invalid-input");
   }
   return parsed as Record<string, unknown>;
 }
@@ -172,7 +221,7 @@ function readBody(req: IncomingMessage, res: ServerResponse, signal?: AbortSigna
         cleanup();
         req.pause();
         res.setHeader("Connection", "close");
-        reject(new BadRequest("请求体超过上限（" + MAX_REQUEST_BODY_BYTES + " 字节）"));
+        reject(new BadRequest("请求体超过上限（" + MAX_REQUEST_BODY_BYTES + " 字节）", "input-limit"));
         return;
       }
       chunks.push(buf);
@@ -541,14 +590,13 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     match: shape("ai", "check"),
     handle: async ({ req, res, host, trace, signal }) => {
       const body = await readBody(req, res, signal);
+      if (body.draftContext !== undefined) {
+        res.setHeader("Cache-Control", "no-store");
+        return failDraft(res, "version-incompatible", undefined, trace);
+      }
       const text = asString(body.body);
       if (!text?.trim()) return fail(res, 400, "缺少 body");
-      const draftContext = readDraftRequest(body.draftContext);
-      if (body.draftContext !== undefined && (!draftContext || draftContext.revision)) {
-        return fail(res, 400, "起草上下文格式不正确");
-      }
-      const checked = await ai.checkPromptCore(text, getSettings(host), trace, signal, draftContext,
-        draftContext ? host.draft?.authorize(body.target) : undefined);
+      const checked = await ai.checkPromptCore(text, getSettings(host), trace, signal);
       if (!checked.ok) return failAi(res, checked, trace);
       return ok(res, checked.value);
     },
@@ -566,16 +614,71 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     },
   },
   {
+    method: "GET",
+    pattern: "GET /ai/draft/target",
+    match: shape("ai", "draft", "target"),
+    handle: ({ res, host, trace }) => {
+      res.setHeader("Cache-Control", "no-store");
+      const status = host.draft?.status() ?? { status: "unavailable" as const, reason: "no-llm" as const };
+      trace?.("target-probe", {
+        result: status.status,
+        ...(status.status === "unavailable" ? { code: status.reason } : {}),
+      });
+      return ok(res, status);
+    },
+  },
+  {
     method: "POST",
     pattern: "POST /ai/draft",
     match: shape("ai", "draft"),
+    handle: ({ res, trace }) => {
+      res.setHeader("Cache-Control", "no-store");
+      return failDraft(res, "version-incompatible", undefined, trace);
+    },
+  },
+  {
+    method: "POST",
+    pattern: "POST /ai/draft/turn",
+    match: shape("ai", "draft", "turn"),
     handle: async ({ req, res, host, trace, signal }) => {
-      const body = await readBody(req, res, signal);
-      const request = readDraftRequest(body);
-      if (!request) return fail(res, 400, "起草参数格式不正确");
-      const result = await ai.draftPromptCore(request, getSettings(host), trace, signal, host.draft?.authorize(body.target));
-      if (!result.ok) return failAi(res, result, trace);
+      res.setHeader("Cache-Control", "no-store");
+      const parsed = readDraftTurn(await readBody(req, res, signal));
+      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
+      const auth = draftAuthFromHost(host, parsed.value.target, isNonRevocableTurn(parsed.value) ? "non-revocable" : undefined);
+      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
+      const result = await ai.draftTurnCore(parsed.value, getSettings(host), trace, signal, auth.call);
+      if (!result.ok) return failDraft(res, resolveDraftFailureCode(host, result.code, auth.call), result.detail, trace);
       return ok(res, result.value);
+    },
+  },
+  {
+    method: "POST",
+    pattern: "POST /ai/draft/check",
+    match: shape("ai", "draft", "check"),
+    handle: async ({ req, res, host, trace, signal }) => {
+      res.setHeader("Cache-Control", "no-store");
+      const parsed = readDraftCheckRequest(await readBody(req, res, signal));
+      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
+      const auth = draftAuthFromHost(host, parsed.value.target);
+      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
+      const checked = await ai.draftCheckCore(parsed.value, getSettings(host), trace, signal, auth.call);
+      if (!checked.ok) return failDraft(res, resolveDraftFailureCode(host, checked.code, auth.call), checked.detail, trace);
+      return ok(res, checked.value);
+    },
+  },
+  {
+    method: "POST",
+    pattern: "POST /ai/draft/refine",
+    match: shape("ai", "draft", "refine"),
+    handle: async ({ req, res, host, trace, signal }) => {
+      res.setHeader("Cache-Control", "no-store");
+      const parsed = readDraftRefineRequest(await readBody(req, res, signal));
+      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
+      const auth = draftAuthFromHost(host, parsed.value.target);
+      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
+      const refined = await ai.draftRefineCore(parsed.value, getSettings(host), trace, signal, auth.call);
+      if (!refined.ok) return failDraft(res, resolveDraftFailureCode(host, refined.code, auth.call), refined.detail, trace);
+      return ok(res, refined.value);
     },
   },
   {
@@ -775,6 +878,7 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     for (const route of ROUTE_SPECS) {
       if (route.method !== method || !route.match(seg)) continue;
       if (seg[0] === "ai") {
+        if (isDraftNoStoreRoute(method, seg)) res.setHeader("Cache-Control", "no-store");
         trace = startReviewTrace(seg.slice(1).join("/"));
         trace("request-start");
         requestCancellation = new AbortController();
@@ -789,9 +893,18 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     return fail(res, 404, `no route ${method} ${url.pathname}`);
   } catch (e) {
     if (requestCancellation?.signal.aborted) return;
-    if (requestCancellation && lifetime?.aborted) return failWithCode(res, 503, { code: "no-llm" }, trace);
+    if (requestCancellation && lifetime?.aborted) {
+      if (isDraftNoStoreRoute(method, seg)) res.setHeader("Cache-Control", "no-store");
+      return failWithCode(res, 503, { code: "no-llm" }, trace);
+    }
     if (lifetime?.aborted && e === lifetime.reason) return fail(res, 503, "插件已卸载");
-    if (e instanceof BadRequest) return fail(res, 400, e.message);
+    if (e instanceof BadRequest) {
+      if (method === "POST" && isDraftProtocolPath(seg)) {
+        res.setHeader("Cache-Control", "no-store");
+        return failDraft(res, e.code ?? "invalid-input", undefined, trace);
+      }
+      return fail(res, 400, e.message);
+    }
     if (e instanceof SkillExportError) {
       if (e.kind === "invalid") return fail(res, 400, e.message);
       return json(res, 409, { ok: false, error: { message: e.message, conflict: e.conflict } });
@@ -799,6 +912,10 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     if (e instanceof store.StoreError) return failStore(res, e, trace);
     if (trace) trace("request-threw", { code: safeErrorCode(e) });
     else console.error("[prompt-enhancer] 未预期错误 " + method + " " + url.pathname, e);
+    if (method === "POST" && isDraftProtocolPath(seg)) {
+      res.setHeader("Cache-Control", "no-store");
+      return failDraft(res, "unknown", undefined, trace);
+    }
     return fail(res, 500, "internal error");
   } finally {
     if (requestCancellation) res.off?.("close", onClose);

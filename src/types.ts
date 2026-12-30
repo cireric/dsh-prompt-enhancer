@@ -5,6 +5,8 @@
  * 以便测试直接 import `.ts` 源码执行。
  */
 
+import type { ConstraintWarning } from "./draft-constraints.ts";
+
 /** 小标题允许的最大字符数（中文按字计，超长直接截断）。 */
 export const TITLE_MAX_LEN = 25;
 
@@ -80,6 +82,10 @@ export interface PromptDraftRequest extends PromptDraftContext {
 export const DRAFT_FEEDBACK_MAX_LENGTH = 2000;
 
 export interface DraftTarget { provider: string; model: string; bindingVersion: string }
+export type DraftTargetStatus =
+  | { status: "ready"; target: DraftTarget }
+  | { status: "not-configured" }
+  | { status: "unavailable"; reason: "no-llm" | "route" };
 export type DraftBrief = {
   goal: string;
   stage: "explore" | "decide" | "plan" | "execute";
@@ -126,7 +132,7 @@ export type DraftTurnQuestion = { question: string; impact: string } & (
   | { type: "text" }
   | { type: "single" | "multiple"; options: string[]; recommendation?: { option: string; reason: string } }
 );
-export type DraftTurnResult = { brief: DraftBrief } & (
+export type DraftTurnResult = { brief: DraftBrief; warnings?: readonly ConstraintWarning[] } & (
   | { kind: "clarify"; questions: DraftTurnQuestion[] }
   | { kind: "reviewed"; reason: string }
   | { kind: "draft"; body: string; assumptions: string[]; missingInputs?: string[]; toVerify?: string[] }

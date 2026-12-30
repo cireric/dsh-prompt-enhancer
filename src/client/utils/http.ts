@@ -108,7 +108,7 @@ export async function request<T>({
      * 其它路径（含清键的 CLEAR_TIMEOUT_MS）保持**原样上抛**：超时不经信封路径是既有契约，
      * 而调用方的 catch 同样会触发（`deletePrompts` 记 failed + `console.warn`）。
      */
-    if (probe && isTimeoutAbort(e)) throw new ApiError("探测可用的 AI 模型超时", 0, true);
+    if (probe && !callerSignal?.aborted && isTimeoutAbort(e)) throw new ApiError("探测可用的 AI 模型超时", 0, true);
     throw e;
   }
   let parsed: Envelope<T>;

@@ -336,6 +336,10 @@ const ROUTES = [
   { route: "POST /ai/check", client: "checkPrompt", call: (a) => a.checkPrompt("草稿"), method: "POST", url: "/api/prompt-enhancer/ai/check", body: { body: "草稿" }, data: { findings: [] } },
   { route: "POST /ai/check/revise", client: "reviseCheckedPrompt", call: (a) => a.reviseCheckedPrompt({ body: "草稿", findings: [{ quote: "草稿", issue: "缺范围", suggestion: "限定范围" }] }), method: "POST", url: "/api/prompt-enhancer/ai/check/revise", body: { body: "草稿", findings: [{ quote: "草稿", issue: "缺范围", suggestion: "限定范围" }] }, data: { body: "新稿", pending: [] } },
   { route: "POST /ai/draft", client: "draftPrompt", call: (a) => a.draftPrompt({ idea: "查构建慢的原因", answers: [] }), method: "POST", url: "/api/prompt-enhancer/ai/draft", body: { idea: "查构建慢的原因", answers: [] }, data: { kind: "draft", body: "定位构建瓶颈。", assumptions: [] } },
+  { route: "GET /ai/draft/target", client: "getDraftTarget", call: (a) => a.getDraftTarget(), method: "GET", url: "/api/prompt-enhancer/ai/draft/target", data: { status: "not-configured" } },
+  { route: "POST /ai/draft/turn", client: "draftTurn", call: (a) => a.draftTurn({ action: "start", mode: "direct", target: { provider: "A", model: "chat", bindingVersion: "v1" }, input: { idea: "查构建慢的原因" } }), method: "POST", url: "/api/prompt-enhancer/ai/draft/turn", body: { action: "start", mode: "direct", target: { provider: "A", model: "chat", bindingVersion: "v1" }, input: { idea: "查构建慢的原因" } }, data: { kind: "draft", brief: { goal: "g", stage: "execute", deliverable: "d", items: [] }, body: "定位构建瓶颈。", assumptions: [] } },
+  { route: "POST /ai/draft/check", client: "draftCheck", call: (a) => a.draftCheck({ target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文", basis: { idea: "查构建慢的原因" } }), method: "POST", url: "/api/prompt-enhancer/ai/draft/check", body: { target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文", basis: { idea: "查构建慢的原因" } }, data: { findings: [] } },
+  { route: "POST /ai/draft/refine", client: "draftRefine", call: (a) => a.draftRefine({ target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文" }), method: "POST", url: "/api/prompt-enhancer/ai/draft/refine", body: { target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文" }, data: { title: "t", tags: [], summary: "", body: "b" } },
   { route: "POST /ai/draft/search", client: "searchDraft", call: (a) => a.searchDraft("AirPods 5 Apple"), method: "POST", url: "/api/prompt-enhancer/ai/draft/search", body: { query: "AirPods 5 Apple" }, data: { status: "unavailable" } },
   { route: "POST /ai/refine", client: "refinePrompt", call: (a) => a.refinePrompt("草稿"), method: "POST", url: "/api/prompt-enhancer/ai/refine", body: { body: "草稿" }, data: { title: "t", tags: [], summary: "", body: "b" } },
   { route: "POST /ai/skill-descriptor", client: "aiSkillDescriptor", call: (a) => a.aiSkillDescriptor({ body: "草稿" }), method: "POST", url: "/api/prompt-enhancer/ai/skill-descriptor", body: { body: "草稿" }, data: { name: "weekly-report", description: "把要点整理成周报" } },
@@ -380,7 +384,7 @@ test("路由覆盖：覆盖账本与产物路由清单**双向对齐**（R19；�
     produced,
     "覆盖账本必须与 ROUTE_SPECS 逐条对齐（加路由必须加覆盖行或豁免行）",
   );
-  assert.equal(produced.length, 31, "宿主逻辑路由共 31 条");
+  assert.equal(produced.length, 35, "宿主逻辑路由共 35 条");
 
   // 覆盖行里的 method 也钉一遍：它是手抄表最容易写错的一格，而错了「逐方法」那条用例查不出来
   // （它比对的是真实请求的方法与覆盖行的方法，两边一起错就一起绿）。
@@ -451,7 +455,7 @@ test("api 表面：P6 的 12 个新方法都在，P4/P5 的 11 个不动", () =>
   ]) {
     assert.equal(typeof api[name], "function", name + " 应保留（P4/P5）");
   }
-  assert.equal(COVERED.length, 31, "31 条路由均有客户端方法");
+  assert.equal(COVERED.length, 35, "35 条路由均有客户端方法");
 });
 
 // P6-4 裁定：导入不自动淘汰，「确认」与否决定落库还是只预览——客户端只是信封封装，
@@ -493,7 +497,7 @@ test("deleteTag 400（标签在用）：ApiError.status 400，文案里带用量
   }
 });
 
-test("AI 账本：旧起草和带依据检查无归属目标时真分发拒发，客户端成功桩不代表可用", async (t) => {
+test("AI 账本：旧起草和带依据检查真分发返回 409 version-incompatible，新端点无归属目标拒发且客户端成功桩不代表可用", async (t) => {
   globalThis.__DEV__ = false;
   const home = mkdtempSync(join(tmpdir(), "dpe-target-"));
   process.env.DSH_HOME = home;
@@ -508,8 +512,20 @@ test("AI 账本：旧起草和带依据检查无归属目标时真分发拒发�
   const idea = "查构建慢的原因";
   for (const [path, body] of [["/ai/draft", { idea, answers: [] }], ["/ai/check", { body: "草稿", draftContext: { idea } }]]) {
     const result = await dispatch("POST", path, body);
+    assert.equal(result.status, 409);
+    assert.equal(result.headers["Cache-Control"], "no-store");
+    assert.equal(result.envelope.error.code, "version-incompatible");
+  }
+  const target = { provider: "A", model: "chat", bindingVersion: "v1" };
+  for (const [path, body] of [
+    ["/ai/draft/turn", { action: "start", mode: "direct", target, input: { idea } }],
+    ["/ai/draft/check", { target, body: "草稿", basis: { idea } }],
+    ["/ai/draft/refine", { target, body: "草稿" }],
+  ]) {
+    const result = await dispatch("POST", path, body);
     assert.equal(result.status, 503);
-    assert.equal(result.envelope.error.code, "route");
+    assert.equal(result.headers["Cache-Control"], "no-store");
+    assert.equal(result.envelope.error.code, "no-llm");
   }
 });
 

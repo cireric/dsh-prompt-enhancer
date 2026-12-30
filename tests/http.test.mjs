@@ -121,6 +121,24 @@ test("探测超时：TimeoutError 被换成带 probe 标记的 ApiError；非探
   }
 });
 
+test("探测路径主动取消：callerSignal.abort() 抛出 AbortError，不误报探测超时", async () => {
+  const controller = new AbortController();
+  const stub = stubFetch((_url, { signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  try {
+    const pending = request({ method: "GET", path: "/ai/draft/target", timeoutMs: 15_000, probe: true, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, (error) => {
+      assert.equal(error instanceof ApiError, false, "主动取消不得转换成探测超时 ApiError");
+      assert.equal(error.name, "AbortError");
+      return true;
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
 test("timeoutMs 与调用方 signal 合并成同一个 signal", async () => {
   const stub = stubFetch(() => jsonRes({ ok: true, data: null }));
   const controller = new AbortController();

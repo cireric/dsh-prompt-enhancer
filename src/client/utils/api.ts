@@ -2,6 +2,11 @@ import { makeImportRequest } from "../../backup-transfer.ts";
 import type { AiRefineResult } from "../../host/refine.ts";
 import {
   type AiSelectable,
+  type DraftCheckRequest,
+  type DraftRefineRequest,
+  type DraftTargetStatus,
+  type DraftTurnRequest,
+  type DraftTurnResult,
   type ImportResult,
   type PluginSettings,
   type PromptCheckResult,
@@ -109,6 +114,21 @@ export const api = {
     request<PromptCheckResult>({ method: "POST", path: "/ai/check", body: { body, draftContext }, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   reviseCheckedPrompt: (payload: PromptCheckRevisionRequest, signal?: AbortSignal) =>
     request<PromptCheckRevision>({ method: "POST", path: "/ai/check/revise", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
+  getDraftTarget: (signal?: AbortSignal) =>
+    request<DraftTargetStatus>({
+      method: "GET",
+      path: "/ai/draft/target",
+      timeoutMs: AI_PROBE_TIMEOUT_MS,
+      signal,
+      probe: true,
+      cache: "no-store",
+    }),
+  draftTurn: (payload: DraftTurnRequest, signal?: AbortSignal) =>
+    request<DraftTurnResult>({ method: "POST", path: "/ai/draft/turn", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
+  draftCheck: (payload: DraftCheckRequest, signal?: AbortSignal) =>
+    request<PromptCheckResult>({ method: "POST", path: "/ai/draft/check", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
+  draftRefine: (payload: DraftRefineRequest, signal?: AbortSignal) =>
+    request<AiRefineResult>({ method: "POST", path: "/ai/draft/refine", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   draftPrompt: (payload: PromptDraftRequest, signal?: AbortSignal) =>
     request<PromptDraftResult>({ method: "POST", path: "/ai/draft", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   searchDraft: (query: string, signal?: AbortSignal) =>

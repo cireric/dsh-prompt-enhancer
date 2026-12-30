@@ -57,18 +57,25 @@ test("起草、重生、带依据检查绕过旧缓存且不回填，追踪不�
       return { config, async *stream(options) {
         received.push(options);
         if (received.length === 4) throw new Error("PRIVATE_ERROR");
-        yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"PRIVATE_OUTPUT","assumptions":[],"findings":[]}' };
+        const text = options.system.includes("提示词审查员")
+          ? JSON.stringify({ findings: [] })
+          : JSON.stringify({ kind: "draft", brief, body: "PRIVATE_OUTPUT", assumptions: [] });
+        yield { type: "text-delta", index: 0, text };
         yield { type: "finish", reason: { kind: "stop" } };
       } };
     },
   }, host, () => 1));
   const call = host.draft.authorize(host.draft.target());
-  const input = { idea: "PRIVATE_INPUT" };
-  const run = () => ai.draftPromptCore(input, host.config, trace, undefined, call);
+  const target = host.draft.target();
+  const brief = { goal: "g", stage: "execute", deliverable: "d", items: [] };
+  const turn = { action: "start", mode: "direct", target, input: { idea: "PRIVATE_INPUT" } };
+  const checkReq = { target, body: "PRIVATE_BODY", basis: { idea: "PRIVATE_INPUT" } };
+  const refineReq = { target, body: "PRIVATE_BODY" };
+  const run = () => ai.draftTurnCore(turn, host.config, trace, undefined, call);
   assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
   assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
-  assert.deepEqual((await ai.checkPromptCore("PRIVATE_BODY", host.config, trace, undefined, input, call)).value, { findings: [] });
-  assert.equal((await run()).ok, false);
+  assert.deepEqual((await ai.draftCheckCore(checkReq, host.config, trace, undefined, call)).value, { findings: [] });
+  assert.equal((await ai.draftRefineCore(refineReq, host.config, trace, undefined, call)).ok, false);
   assert.equal(received.length, 4);
   assert.equal(reads.mock.callCount(), 0);
   assert.equal(writes.mock.callCount(), 0);

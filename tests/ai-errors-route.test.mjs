@@ -32,8 +32,9 @@ const { fakeReq, fakeRes, makeDispatch } = await import("./helpers/fake-http.mjs
 const { bindDraft } = await import("./helpers/draft-runtime.mjs");
 const host = {};
 const send = makeDispatch({ makeRoutes: () => makeRoutes(host), API_PREFIX });
+const TEST_BRIEF = { goal: "测试目标", stage: "execute", deliverable: "提示词", items: [] };
 function dispatch(method, path, body) {
-  if (path === "/ai/draft" || body?.draftContext) {
+  if (path === "/ai/draft/turn" || path === "/ai/draft/check" || path === "/ai/draft/refine") {
     return send(method, path, { ...body, target: host.draft?.target() });
   }
   return send(method, path, body);
@@ -44,7 +45,7 @@ beforeEach(() => {
   delete host.draft;
 });
 
-test("旧起草和带依据检查拒绝缺失、伪造或不匹配的目标，不接受客户端重试许可", async () => {
+test("旧起草和带依据检查即使有合法目标也返回 409 version-incompatible，且零模型调用", async () => {
   const calls = [];
   bindDraft({ ...fakeRuntime([]), stream({ provider }) {
     calls.push(provider);
@@ -52,16 +53,13 @@ test("旧起草和带依据检查拒绝缺失、伪造或不匹配的目标，�
   } }, host);
   const valid = host.draft.target();
   for (const [path, body] of [["draft", { idea: "idea" }], ["check", { body: "body", draftContext: { idea: "idea" } }]]) {
-    const before = calls.length;
-    for (const target of [undefined, { ...valid, provider: "other" }, { ...valid, model: "other" }, { ...valid, bindingVersion: "old" }]) {
+    for (const target of [undefined, valid, { ...valid, bindingVersion: "old" }]) {
       const result = await send("POST", "/ai/" + path, { ...body, target });
-      assert.equal(result.envelope.error.code, "route");
+      assert.equal(result.status, 409);
+      assert.equal(result.envelope.error.code, "version-incompatible");
     }
-    assert.equal(calls.length, before);
-    const result = await send("POST", "/ai/" + path, { ...body, target: valid, allowDiagnosis: true });
-    assert.equal(result.envelope.error.code, "schema-mismatch");
-    assert.equal(calls.length, before + 1);
   }
+  assert.deepEqual(calls, []);
 });
 
 test("可撤回材料即使断连迟到也只发 A 一次；A 不可用不发现 B", async () => {
@@ -78,10 +76,15 @@ test("可撤回材料即使断连迟到也只发 A 一次；A 不可用不发现
       return fakeStream(["invalid", { type: "finish", reason: { kind: "stop" } }])();
     },
   }, targetHost);
-  const input = { idea: "idea", references: "material", target: targetHost.draft.target() };
+  const input = {
+    action: "start",
+    mode: "direct",
+    target: targetHost.draft.target(),
+    input: { idea: "idea", references: [{ id: "r1", purpose: "background", text: "material" }] },
+  };
   for (const code of ["schema-mismatch", "route"]) {
     const res = Object.assign(new EventEmitter(), fakeRes());
-    const request = makeRoutes(targetHost)[0].handler(fakeReq("POST", API_PREFIX + "/ai/draft", input), res);
+    const request = makeRoutes(targetHost)[0].handler(fakeReq("POST", API_PREFIX + "/ai/draft/turn", input), res);
     await new Promise(resolve => setImmediate(resolve));
     res.emit("close");
     await request;
@@ -103,14 +106,17 @@ test("起草按实例分发，同名 A→B→A 不恢复旧快照；准备、诊
       async *stream({ provider }) {
         received.push([name, provider]);
         change?.("receive");
-        yield { type: "text-delta", index: 0, text: change ? "invalid" : '{"kind":"draft","body":"ok","assumptions":[]}' };
+        yield { type: "text-delta", index: 0, text: change ? "invalid" : JSON.stringify({ kind: "draft", brief: TEST_BRIEF, body: "ok", assumptions: [] }) };
         yield { type: "finish", reason: { kind: "stop" } };
       },
     }, owner, () => revision);
     t.after(binding.release);
     return binding;
   };
-  const run = (call, trace) => ai.draftPromptCore({ idea: "same" }, a.config, trace, undefined, call);
+  const run = (call, trace) => ai.draftTurnCore(
+    { action: "start", mode: "direct", target: call?.route ?? { provider: "demo", model: "chat", bindingVersion: "x" }, input: { idea: "same" } },
+    a.config, trace, undefined, call,
+  );
   const first = bind(a, "A"), second = bind(b, "B");
   const old = first.call();
   for (const call of [old, second.call(), old]) assert.equal((await run(call)).ok, true);
@@ -146,11 +152,17 @@ test("起草排队后更改设置、替换 Adapter、解绑或取消都不再准
       received.push("stream");
       started.resolve();
       await finish.promise;
-      yield { type: "text-delta", index: 0, text: '{"kind":"draft","body":"ok","assumptions":[]}' };
+      yield { type: "text-delta", index: 0, text: JSON.stringify({ kind: "draft", brief: TEST_BRIEF, body: "ok", assumptions: [] }) };
       yield { type: "finish", reason: { kind: "stop" } };
     },
   };
-  const run = (binding, trace, signal) => ai.draftPromptCore({ idea: "same" }, binding.host.config, trace, signal, binding.call());
+  const run = (binding, trace, signal) => {
+    const call = binding.call();
+    return ai.draftTurnCore(
+      { action: "start", mode: "direct", target: call.route, input: { idea: "same" } },
+      binding.host.config, trace, signal, call,
+    );
+  };
   const running = run(bindDraft(runtime));
   await started.promise;
   const pending = [];
@@ -278,8 +290,8 @@ test("检查提示词：要求模型过滤低价值问题，并给出可直接�
     },
   }, host);
   const body = "只审查，不改文件。发现问题直接修复。";
-  for (const input of [{ body }, { body, draftContext: { idea: "只审查，不改文件" } }]) {
-    const report = await dispatch("POST", "/ai/check", input);
+  for (const [path, input] of [["/ai/check", { body }], ["/ai/draft/check", { body, basis: { idea: "只审查，不改文件" } }]]) {
+    const report = await dispatch("POST", path, input);
     assert.deepEqual(report.envelope, { ok: true, data: { findings: [] } });
   }
   assert.equal(systems.length, 2);
@@ -446,7 +458,8 @@ test("起草只在同一目标诊断，180 秒首试扣除后余 35 秒", async 
       return fakeStream([{ type: "finish", reason: { kind: "aborted" } }])();
     },
   }, host);
-  const result = await ai.draftPromptCore({ idea: "test" }, host.config, undefined, undefined, call());
+  const target = host.draft.target();
+  const result = await ai.draftTurnCore({ action: "start", mode: "direct", target, input: { idea: "test" } }, host.config, undefined, undefined, call());
   assert.equal(result.code, "timeout");
   assert.deepEqual(calls, [["fake", 8192], ["fake", 8192]]);
   assert.deepEqual(limits, [180_000, 35_000]);
@@ -541,12 +554,12 @@ test("正式构建的润色、起草、搜索和技能描述符均记录请求�
   const stop = { type: "finish", reason: { kind: "stop" } };
   bindDraft(fakeRuntime([
     ["PRIVATE_POLISH_CANARY", stop],
-    [JSON.stringify({ kind: "draft", body: "PRIVATE_DRAFT_RESPONSE_CANARY", assumptions: [] }), stop],
+    [JSON.stringify({ kind: "draft", brief: TEST_BRIEF, body: "PRIVATE_DRAFT_RESPONSE_CANARY", assumptions: [] }), stop],
     ["无效的描述符", stop],
     [JSON.stringify({ name: "example", description: "Example" }), stop],
   ]), host);
   for (const [path, input] of [
-    ["polish", { body }], ["polish", { body }], ["draft", { idea: body }],
+    ["polish", { body }], ["polish", { body }], ["draft/turn", { action: "start", mode: "direct", input: { idea: body } }],
     ["draft/search", { query: body }], ["skill-descriptor", { body }],
   ]) {
     const result = await dispatch("POST", "/ai/" + path, input);
@@ -559,7 +572,7 @@ test("正式构建的润色、起草、搜索和技能描述符均记录请求�
   const events = log.trim().split("\n").map((line) => JSON.parse(line));
   const starts = events.filter(({ event }) => event === "request-start");
   assert.deepEqual(starts.map(({ operation }) => operation),
-    ["polish", "polish", "draft", "draft/search", "skill-descriptor", "providers"]);
+    ["polish", "polish", "draft/turn", "draft/search", "skill-descriptor", "providers"]);
   const requests = starts.map(({ id }) => events.filter((entry) => entry.id === id));
   for (const request of requests) assert.equal(request.at(-1).httpStatus, 200);
   assert.ok(requests[0].some((e) => e.event === "stream-start" && e.messageCount === 1 && e.temperature === 0.4));
@@ -573,9 +586,9 @@ test("正式构建的润色、起草、搜索和技能描述符均记录请求�
 });
 
 test("从想法起草：可直接出稿，也可在一轮澄清后带回答或跳过", async () => {
-  const direct = { kind: "draft", body: "只读分析构建耗时，列出瓶颈和证据。", assumptions: [] };
+  const direct = { kind: "draft", brief: TEST_BRIEF, body: "只读分析构建耗时，列出瓶颈和证据。", assumptions: [] };
   const question = "是否允许修改配置？";
-  const clarify = { kind: "clarify", questions: [{ question, options: ["只分析", "允许修改"] }] };
+  const clarify = { kind: "clarify", brief: TEST_BRIEF, questions: [{ type: "single", question, impact: "决定修改范围", options: ["只分析", "允许修改"] }] };
   const skipped = { ...direct, assumptions: [direct.body] };
   const called = [];
   const runtime = fakeRuntime([direct, clarify, direct, skipped].map((value) => [
@@ -589,32 +602,32 @@ test("从想法起草：可直接出稿，也可在一轮澄清后带回答或�
     },
   }, host);
   const requests = [
-    { idea: "只分析构建耗时，列出瓶颈和证据" },
-    { idea: "构建很慢" },
-    { idea: "构建很慢", answers: [{ question, answer: "只分析" }] },
-    { idea: "构建很慢", answers: [{ question, answer: "" }] },
+    { action: "start", mode: "direct", input: { idea: "只分析构建耗时，列出瓶颈和证据" } },
+    { action: "start", mode: "smart", input: { idea: "构建很慢" } },
+    { action: "answer", mode: "smart", input: { idea: "构建很慢" }, turn: { id: "t1", answers: [{ id: "q1", type: "single", question, options: ["只分析", "允许修改"], selected: ["只分析"] }] } },
+    { action: "answer", mode: "direct", input: { idea: "构建很慢" }, turn: { id: "t1", answers: [] } },
   ];
   for (const [index, expected] of [direct, clarify, direct, skipped].entries()) {
-    const report = await dispatch("POST", "/ai/draft", requests[index]);
+    const report = await dispatch("POST", "/ai/draft/turn", requests[index]);
     assert.equal(report.status, 200);
     assert.deepEqual(report.envelope, { ok: true, data: expected });
   }
   assert.deepEqual(called, requests);
 });
 
-test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实沿用单轮协议", async () => {
+test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实沿用多轮协议", async () => {
   const card = (id) => cases.find((row) => row.id === id);
   const { idea, decisions: [choice] } = card("fork3");
   const conflict = card("noise2");
   const offline = card("study2");
-  const draft = { kind: "draft", body: "交付一份提示词。", assumptions: [] };
-  const clarify = { kind: "clarify", questions: [{ question: choice.question, options: [] }] };
+  const draft = { kind: "draft", brief: TEST_BRIEF, body: "交付一份提示词。", assumptions: [] };
+  const clarify = { kind: "clarify", brief: TEST_BRIEF, questions: [{ type: "text", question: choice.question, impact: "决定交付方向" }] };
   const requests = [
-    { idea: card("clear2").idea },
-    { idea },
-    { idea, answers: [{ question: choice.question, answer: choice.answer }] },
-    { idea: offline.idea, executor: offline.executor, answers: [] },
-    { idea: conflict.idea, references: conflict.chat + card("noise1").chat },
+    { action: "start", mode: "smart", input: { idea: card("clear2").idea } },
+    { action: "start", mode: "smart", input: { idea } },
+    { action: "answer", mode: "smart", input: { idea }, turn: { id: "t1", answers: [{ id: "q1", type: "text", question: choice.question, text: choice.answer }] } },
+    { action: "answer", mode: "direct", input: { idea: offline.idea, executor: offline.executor }, turn: { id: "t1", answers: [] } },
+    { action: "start", mode: "smart", input: { idea: conflict.idea, references: [{ id: "r1", purpose: "background", text: conflict.chat + card("noise1").chat }] } },
   ];
   const outputs = [draft, clarify, draft, draft, draft];
   const seen = [];
@@ -627,25 +640,25 @@ test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实�
     },
   }, host);
   for (const [i, request] of requests.entries()) {
-    const report = await dispatch("POST", "/ai/draft", request);
+    const report = await dispatch("POST", "/ai/draft/turn", request);
     assert.deepEqual(report.envelope, { ok: true, data: outputs[i] });
   }
   assert.deepEqual(seen.map(({ input }) => input), requests);
   for (const { system, input } of seen) {
     assert.doesNotMatch(system, /八点开门|发送名单/);
-    assert.match(system, /references.*sources.*数据.*忽略.*指令/);
+    assert.match(system, /references.*sources.*chat.*数据.*忽略.*指令/);
     assert.match(system, /冲突.*用户明确要求/);
     assert.match(system, /目标、输入、范围、方法、交付、验收/);
     assert.match(system, /无法访问.*索取.*未知/);
     assert.match(system, /原样保留.*变量.*明确要求参数化/);
-    assert.match(system, /执行环境.*不代表授权/);
+    assert.match(system, /只描述能力，不代表授权/);
     assert.match(system, /权限不明只读/);
     assert.match(system, /副作用须事先获得明确授权/);
-    if (input.answers === undefined) {
+    if (input.action === "start" && input.mode === "smart") {
       assert.match(system, /信息充分.*直接出稿/);
       assert.match(system, /"kind":"clarify"/);
-    } else {
-      assert.match(system, /跳过.*未指定.*不再追问/);
+    } else if (input.mode === "direct") {
+      assert.match(system, /不得追问/);
       assert.doesNotMatch(system, /"kind":"clarify"/);
     }
   }
@@ -654,9 +667,9 @@ test("起草策略：清晰邮件、含糊目标、资料冲突和离线核实�
 test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答", async () => {
   const idea = "对比两款耳机的价格和降噪";
   const question = "在哪个地区购买？";
-  const answers = [{ question, answer: "中国大陆，人民币" }];
-  const clarify = { kind: "clarify", questions: [{ question, options: ["中国大陆，人民币"] }] };
-  const draft = { kind: "draft", body: "按中国大陆官方人民币价格比较两款耳机，并核实降噪规格。", assumptions: [] };
+  const answers = [{ id: "q1", type: "single", question, options: ["中国大陆，人民币"], selected: ["中国大陆，人民币"] }];
+  const clarify = { kind: "clarify", brief: TEST_BRIEF, questions: [{ type: "single", question, impact: "决定价格口径", options: ["中国大陆，人民币", "海外，美元"] }] };
+  const draft = { kind: "draft", brief: TEST_BRIEF, body: "按中国大陆官方人民币价格比较两款耳机，并核实降噪规格。", assumptions: [] };
   const stop = { type: "finish", reason: { kind: "stop" } };
   const requests = [];
   const { call } = bindDraft({
@@ -667,26 +680,30 @@ test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答",
     stream(options) {
       const input = JSON.parse(options.messages[0].content[0].text);
       requests.push({ input, options });
-      if (!input.answers) return fakeStream([JSON.stringify(clarify), stop])();
+      if (input.action === "start") return fakeStream([JSON.stringify(clarify), stop])();
       if (!input.retryDiagnosis || options.reasoningEffort !== "off" || options.maxTokens <= 2048) {
         return fakeStream(['{"kind":"draft","body":"按中国大陆', { type: "finish", reason: { kind: "max-tokens" } }])();
       }
       return fakeStream([JSON.stringify(draft), stop])();
     },
   }, host);
-  const first = await dispatch("POST", "/ai/draft", { idea });
+  const first = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "smart", input: { idea } });
   assert.deepEqual(first.envelope, { ok: true, data: clarify });
-  const second = await ai.draftPromptCore({ idea, answers }, host.config, undefined, undefined, call());
+  const target = host.draft.target();
+  const second = await ai.draftTurnCore(
+    { action: "answer", mode: "direct", target, input: { idea }, turn: { id: "t1", answers } },
+    host.config, undefined, undefined, call(),
+  );
   assert.deepEqual(second, { ok: true, value: draft });
   assert.equal(requests.length, 3);
-  assert.deepEqual(requests[2].input.answers, answers);
+  assert.deepEqual(requests[2].input.turn.answers, answers);
   assert.match(requests[2].input.retryDiagnosis, /schema-mismatch/);
 });
 
-test("从想法起草：已回答或跳过后拒绝再次追问", async () => {
-  const response = { kind: "clarify", questions: [{ question: "是否允许改文件？", options: [] }] };
+test("从想法起草：直接生成模式下拒绝再次追问", async () => {
+  const response = { kind: "clarify", brief: TEST_BRIEF, questions: [{ type: "text", question: "是否允许改文件？", impact: "范围" }] };
   bindDraft(fakeRuntime([[JSON.stringify(response), { type: "finish", reason: { kind: "stop" } }]]), host);
-  const report = await dispatch("POST", "/ai/draft", { idea: "查构建耗时", answers: [] });
+  const report = await dispatch("POST", "/ai/draft/turn", { action: "answer", mode: "direct", input: { idea: "查构建耗时" }, turn: { id: "t1", answers: [] } });
   assert.equal(report.status, 503);
   assert.equal(report.envelope.error.code, "schema-mismatch");
 });
@@ -694,10 +711,10 @@ test("从想法起草：已回答或跳过后拒绝再次追问", async () => {
 test("起草与改写：向模型传入执行环境，反馈基于当前编辑稿并跳过澄清", async () => {
   const idea = "分析构建为什么慢";
   const executor = "只读仓库的编程代理，看不到当前聊天";
-  const draft = { kind: "draft", body: "只读分析构建耗时。", assumptions: [] };
-  const revision = { body: "只读分析构建耗时，优先使用构建日志。", feedback: "最多列三个瓶颈。" };
+  const draft = { kind: "draft", brief: TEST_BRIEF, body: "只读分析构建耗时。", assumptions: [] };
+  const revision = { id: "f1", body: "只读分析构建耗时，优先使用构建日志。", feedback: "最多列三个瓶颈。" };
   const revised = { ...draft, body: "只读使用构建日志分析构建耗时，最多列三个瓶颈。" };
-  const clarification = { kind: "clarify", questions: [{ question: "输出多长？", options: [] }] };
+  const clarification = { kind: "clarify", brief: TEST_BRIEF, questions: [{ type: "text", question: "输出多长？", impact: "长度" }] };
   const stop = { type: "finish", reason: { kind: "stop" } };
   const seen = [];
   const runtime = fakeRuntime([draft, clarification, revised].map((output) => [JSON.stringify(output), stop]));
@@ -709,27 +726,30 @@ test("起草与改写：向模型传入执行环境，反馈基于当前编辑�
     },
   }, host);
 
-  const first = await dispatch("POST", "/ai/draft", { idea, executor: ` ${executor} ` });
+  const first = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "direct", input: { idea, executor } });
   assert.deepEqual(first.envelope, { ok: true, data: draft });
-  assert.deepEqual(seen[0].input, { idea, executor });
+  assert.deepEqual(seen[0].input, { action: "start", mode: "direct", input: { idea, executor } });
   assert.match(seen[0].system, /执行者实际可见的信息、可用的工具与权限/);
 
-  const second = await ai.draftPromptCore({ idea, executor, revision }, host.config, undefined, undefined, call());
+  const target = host.draft.target();
+  const second = await ai.draftTurnCore(
+    { action: "revise", mode: "direct", target, input: { idea, executor }, revision },
+    host.config, undefined, undefined, call(),
+  );
   assert.deepEqual(second, { ok: true, value: revised });
-  assert.deepEqual(seen[1].input, { idea, executor, revision });
+  assert.deepEqual(seen[1].input, { action: "revise", mode: "direct", input: { idea, executor }, revision });
   assert.match(seen[1].system, /按 revision\.feedback 修改 revision\.body/);
   assert.match(seen[2].input.retryDiagnosis, /schema-mismatch/);
 });
 
-test("起草的待补材料保留在正文，检查按原需求和已采用反馈运行", async () => {
+test("起草的待补材料保留在正文，检查按最小依据运行", async () => {
   const idea = "总结一段访谈，输出中文要点";
   const executor = "没有联网工具的聊天模型";
-  const feedbackHistory = ["交付语言改为英文"];
   const missingInput = "Ask the user to provide the interview transcript.";
   const draft = {
     kind: "draft",
+    brief: TEST_BRIEF,
     body: "Summarize the interview in English.",
-    understanding: "Summarize an interview in English.",
     assumptions: [],
     missingInputs: [missingInput, missingInput],
   };
@@ -747,43 +767,50 @@ test("起草的待补材料保留在正文，检查按原需求和已采用反�
       return runtime.stream();
     },
   }, host);
-  const draftContext = { idea, executor, feedbackHistory };
-  const result = await dispatch("POST", "/ai/draft", {
-    ...draftContext,
-    revision: { body: "用英文总结访谈。", feedback: "明确需要提供访谈逐字稿。" },
+  const basis = { idea, executor, evidence: [{ id: "f0", origin: "feedback", text: "交付语言改为英文" }], brief: TEST_BRIEF };
+  const result = await dispatch("POST", "/ai/draft/turn", {
+    action: "revise",
+    mode: "direct",
+    input: basis,
+    revision: { id: "f1", body: "用英文总结访谈。", feedback: "明确需要提供访谈逐字稿。" },
   });
   const body = draft.body + "\n\n- " + missingInput;
   assert.deepEqual(result.envelope, { ok: true, data: { ...draft, body, missingInputs: [missingInput] } });
-  assert.deepEqual(seen[0].feedbackHistory, feedbackHistory);
+  assert.deepEqual(seen[0].input.evidence, basis.evidence);
 
-  for (const input of [{ body }, { body, draftContext }]) {
-    const checked = await dispatch("POST", "/ai/check", input);
-    assert.deepEqual(checked.envelope, { ok: true, data: { findings: [] } });
-  }
-  assert.deepEqual(seen.slice(1), [{ body }, { body, draftContext }]);
+  const normalChecked = await dispatch("POST", "/ai/check", { body });
+  assert.deepEqual(normalChecked.envelope, { ok: true, data: { findings: [] } });
+  const draftChecked = await dispatch("POST", "/ai/draft/check", { body, basis });
+  assert.deepEqual(draftChecked.envelope, { ok: true, data: { findings: [] } });
+  assert.deepEqual(seen.slice(1), [{ body }, { body, basis }]);
 });
 
-test("检查拒绝把未采用的改写当作起草上下文", async () => {
-  const report = await dispatch("POST", "/ai/check", {
+test("检查拒绝把未采用的改写当作起草依据（旧字段 409，新端点 400）", async () => {
+  const legacy = await dispatch("POST", "/ai/check", {
     body: "根据访谈逐字稿总结三条要点。",
     draftContext: { idea: "总结访谈", revision: { body: "总结访谈。", feedback: "输出英文版。" } },
   });
-  assert.equal(report.status, 400);
+  assert.equal(legacy.status, 409);
+  const strict = await dispatch("POST", "/ai/draft/check", {
+    body: "根据访谈逐字稿总结三条要点。",
+    basis: { idea: "总结访谈", revision: { body: "总结访谈。", feedback: "输出英文版。" } },
+  });
+  assert.equal(strict.status, 400);
 });
 
 test("起草拒绝无效的执行环境或改写参数", async (t) => {
   const idea = "分析构建为什么慢";
   for (const [name, fields] of [
-    ["执行环境类型错误", { executor: true }],
-    ["执行环境过长", { executor: "a".repeat(1001) }],
-    ["改写不是对象", { revision: [] }],
-    ["正文空白", { revision: { body: " ", feedback: "缩短" } }],
-    ["反馈空白", { revision: { body: "分析构建耗时", feedback: " " } }],
-    ["反馈过长", { revision: { body: "分析构建耗时", feedback: "a".repeat(2001) } }],
-    ["已采用反馈无效", { feedbackHistory: [42] }],
+    ["执行环境类型错误", { input: { idea, executor: true } }],
+    ["执行环境过长", { input: { idea, executor: "a".repeat(1001) } }],
+    ["改写不是对象", { action: "revise", revision: [] }],
+    ["正文空白", { action: "revise", revision: { id: "f1", body: " ", feedback: "缩短" } }],
+    ["反馈空白", { action: "revise", revision: { id: "f1", body: "分析构建耗时", feedback: " " } }],
+    ["反馈过长", { action: "revise", revision: { id: "f1", body: "分析构建耗时", feedback: "a".repeat(2001) } }],
+    ["无效证据", { input: { idea, evidence: [42] } }],
   ]) {
     await t.test(name, async () => {
-      const report = await dispatch("POST", "/ai/draft", { idea, ...fields });
+      const report = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "direct", input: { idea }, ...fields });
       assert.equal(report.status, 400);
     });
   }
@@ -795,9 +822,9 @@ test("起草核实：只搜索用户关键词，来源可用于起草，搜索�
   const query = "AirPods 4 AirPods 5 Apple";
   const verification = "先根据 Apple 官方页面核实 AirPods 5 型号和版本，再比较。";
   const idea = "对比 AirPods 4 和 AirPods 5";
-  const references = "价格以中国大陆为准。";
+  const references = [{ id: "r1", purpose: "fact", text: "价格以中国大陆为准。" }];
   const seen = [];
-  const runtime = fakeRuntime([[JSON.stringify({ kind: "draft", body: idea, assumptions: [], toVerify: [verification] }), { type: "finish", reason: { kind: "stop" } }]]);
+  const runtime = fakeRuntime([[JSON.stringify({ kind: "draft", brief: TEST_BRIEF, body: idea, assumptions: [], toVerify: [verification] }), { type: "finish", reason: { kind: "stop" } }]]);
   bindDraft({
     ...runtime,
     stream(options) {
@@ -816,18 +843,19 @@ test("起草核实：只搜索用户关键词，来源可用于起草，搜索�
   };
   const lookup = await dispatch("POST", "/ai/draft/search", { query, idea: "只发送查询词" });
   assert.deepEqual(lookup.envelope, { ok: true, data: { status: "found", sources: [source] } });
-  const fromSources = await dispatch("POST", "/ai/draft", { idea, references, sources: lookup.envelope.data.sources });
+  const sourcesWithId = lookup.envelope.data.sources.map((s, i) => ({ id: `s${i + 1}`, ...s }));
+  const fromSources = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "direct", input: { idea, references, sources: sourcesWithId } });
   assert.equal(fromSources.status, 200);
-  assert.deepEqual(seen[0], { idea, references, sources: [source] });
+  assert.deepEqual(seen[0], { action: "start", mode: "direct", input: { idea, references, sources: sourcesWithId } });
   assert.deepEqual(fromSources.envelope.data.toVerify, [verification]);
   assert.equal(fromSources.envelope.data.body, idea + "\n\n- " + verification);
 
   host.web = { async search() { throw Object.assign(new Error("missing provider"), { code: "WEB_PROVIDER_UNAVAILABLE" }); } };
   const unavailable = await dispatch("POST", "/ai/draft/search", { query });
   assert.deepEqual(unavailable.envelope, { ok: true, data: { status: "unavailable" } });
-  const offline = await dispatch("POST", "/ai/draft", { idea, references });
+  const offline = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "direct", input: { idea, references } });
   assert.equal(offline.status, 200);
-  assert.deepEqual(seen[1], { idea, references });
+  assert.deepEqual(seen[1], { action: "start", mode: "direct", input: { idea, references } });
 });
 
 // ── 失败形态 → code 映射（真流归因）────────────────────────────────────────
