@@ -55,7 +55,7 @@ import { parseDraftResult } from "./draft.ts";
 import { buildDraftSystemPrompt } from "./draft-prompt.ts";
 import { executionLiterals, extractVariables, preservesLiterals, placeholderLiterals, stripAiFillerDetailed } from "./text.ts";
 import type {
-  AiSelectable, PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, PromptDraftContext,
+  AiSelectable, DraftTarget, PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, PromptDraftContext,
   PromptDraftRequest, PromptDraftResult, SkillDescriptor,
 } from "../types.ts";
 
@@ -97,7 +97,6 @@ function logAI(message: string): void {
 
 // ── 注入与缓存 ─────────────────────────────────────────────────────────────
 
-interface DraftTarget extends AiRoute { bindingVersion: string }
 interface DraftCall {
   readonly execution: CandidateExecution;
   readonly route: AiRoute;

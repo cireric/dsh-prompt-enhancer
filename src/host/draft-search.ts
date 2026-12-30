@@ -1,3 +1,4 @@
+import { DRAFT_LIMITS as limits } from "../draft-limits.ts";
 import type { PromptDraftSearchResult, PromptDraftSource } from "../types.ts";
 import { safeFailureCode, type ReviewTrace } from "./review-trace.ts";
 
@@ -10,13 +11,13 @@ export interface DraftSearchService {
 export function readDraftSources(value: unknown): PromptDraftSource[] {
   if (!Array.isArray(value)) return [];
   const sources = new Map<string, PromptDraftSource>();
-  for (const source of value.slice(0, 4)) {
-    if (!source || typeof source.url !== "string" || source.url.length > 2048) continue;
+  for (const source of value.slice(0, limits.sources)) {
+    if (!source || typeof source.url !== "string" || source.url.length > limits.url) continue;
     const url = URL.parse(source.url);
     if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) continue;
     if (sources.has(url.href)) continue;
-    const title = typeof source.title === "string" ? source.title.trim().slice(0, 180) : "";
-    const snippet = typeof source.snippet === "string" ? source.snippet.trim().slice(0, 700) : "";
+    const title = typeof source.title === "string" ? source.title.trim().slice(0, limits.title) : "";
+    const snippet = typeof source.snippet === "string" ? source.snippet.trim().slice(0, limits.snippet) : "";
     sources.set(url.href, { url: url.href, ...(title ? { title } : {}), ...(snippet ? { snippet } : {}) });
   }
   return [...sources.values()];

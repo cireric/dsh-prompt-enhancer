@@ -79,6 +79,62 @@ export interface PromptDraftRequest extends PromptDraftContext {
 
 export const DRAFT_FEEDBACK_MAX_LENGTH = 2000;
 
+export interface DraftTarget { provider: string; model: string; bindingVersion: string }
+export type DraftBrief = {
+  goal: string;
+  stage: "explore" | "decide" | "plan" | "execute";
+  deliverable: string;
+  items: Array<{
+    text: string;
+    kind: "quote" | "preference" | "inference" | "suggestion" | "assumption" | "pending" | "rejection-proposal";
+    sourceIds: string[];
+    quote?: string;
+  }>;
+};
+export type DraftCorrection = { id: string; text: string; replaces: { id: string; quote?: string } };
+export type DraftEvidence =
+  | ({ origin: "answer" } & DraftAnswer)
+  | { id: string; text: string; origin: "feedback" | "confirmation" | "requirement" | "rejection" }
+  | { id: string; text: string; origin: "correction"; replaces?: DraftCorrection["replaces"] };
+export interface DraftTurnInput {
+  idea: string;
+  executor?: string;
+  references?: Array<{ id: string; purpose: "background" | "fact" | "style" | "spec"; text: string }>;
+  sources?: Array<PromptDraftSource & { id: string }>;
+  chat?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  evidence?: DraftEvidence[];
+  brief?: DraftBrief;
+}
+export type DraftAnswer = { id: string; question: string; text?: string } & (
+  | { type: "text"; text: string }
+  | { type: "single" | "multiple"; options: string[]; selected: string[] }
+);
+type DraftRevision = NonNullable<PromptDraftRequest["revision"]> & { id: string };
+export type DraftTurnRequest = { target: DraftTarget; input: DraftTurnInput } & (
+  | { action: "start"; mode: "smart" | "direct" }
+  | { action: "regenerate"; mode: "direct" }
+  | { action: "explore"; mode: "smart"; body: string; basis: DraftBrief }
+  | { action: "correct"; mode: "smart"; correction: DraftCorrection; revision?: DraftRevision }
+  | { action: "revise"; mode: "smart" | "direct"; revision: DraftRevision }
+  | { action: "answer"; revision?: DraftRevision } & (
+    | { mode: "smart"; turn: { id: string; answers: DraftAnswer[] } }
+    | { mode: "direct"; turn: { id: string; answers: DraftAnswer[]; finishOnly?: true } }
+  )
+);
+
+export type DraftTurnQuestion = { question: string; impact: string } & (
+  | { type: "text" }
+  | { type: "single" | "multiple"; options: string[]; recommendation?: { option: string; reason: string } }
+);
+export type DraftTurnResult = { brief: DraftBrief } & (
+  | { kind: "clarify"; questions: DraftTurnQuestion[] }
+  | { kind: "reviewed"; reason: string }
+  | { kind: "draft"; body: string; assumptions: string[]; missingInputs?: string[]; toVerify?: string[] }
+);
+export type DraftCheckBasis = Pick<DraftTurnInput, "idea" | "executor" | "evidence" | "brief">;
+export interface DraftCheckRequest { target: DraftTarget; body: string; basis: DraftCheckBasis }
+export interface DraftRefineRequest { target: DraftTarget; body: string }
+
 export interface PromptDraftSource {
   url: string;
   title?: string;
