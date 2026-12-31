@@ -5,23 +5,27 @@ import { canRender } from "../../overlay-claim.ts";
 import type { PromptCheckFinding } from "../../types.ts";
 import { PromptCheckReport } from "./PromptCheckReport.tsx";
 import { PromptCheckRevisionPanel } from "./PromptCheckRevisionPanel.tsx";
-import { PromptDraftForm } from "./PromptDraftForm.tsx";
 import { PromptTemplateResult } from "./PromptTemplateResult.tsx";
 import {
-  ACTIONS, DISABLED_MODE, HEADER, MENU_BUTTON, MUTED, PANEL_BUTTON, pill, PILLS, PREVIEW, PRIMARY, RESULT_ACTIONS, RESULT_CONTENT, TEXTAREA,
+  ACTIONS, DISABLED_MODE, HEADER, MENU_BUTTON, MUTED, PANEL_BUTTON, pill, PILLS, PRIMARY, TEXTAREA,
 } from "./ai-panel-styles.ts";
 import {
-  createDraftSession, draftCheckIsStale, draftSuggestionFeedback,
-  generateDraft, prepareDraftGeneration, prepareDraftHandoff,
-  type DraftEdit, type DraftGeneration,
-} from "../utils/draft-session.ts";
+  allocateDraftEntryGeneration,
+  bindDraftEntry,
+  draftExcerpt,
+  hideDraftWorkspace,
+  resumeDraftWorkspace,
+  startNewDraftWorkspace,
+  unbindDraftEntry,
+  useChatDraftWorkspace,
+} from "../utils/draft-workspace-host.ts";
 import {
-  applyCheckRevision, canUseCheckRevision, confirmDraftApplication, requestComposerApplication,
+  applyCheckRevision, canUseCheckRevision, requestComposerApplication,
   type ComposerApplication, type ComposerApplicationSource,
 } from "../utils/composer-application.ts";
 import { aiErrorKey, keepVariablesFor, missingVariables } from "../utils/ai-flow.ts";
 import { createAIRequestLifecycle } from "../utils/ai-request-lifecycle.ts";
-import { recheckRoundTrip, roundTripOutcome, type RoundTripSource } from "../utils/ai-round-trip.ts";
+import { recheckRoundTrip, type RoundTripSource } from "../utils/ai-round-trip.ts";
 import { showsLabel } from "../utils/icon-only.ts";
 import { TemplateVariablesDialog } from "./TemplateVariablesDialog.tsx";
 import { api } from "../utils/api.ts";
@@ -70,7 +74,7 @@ function SparkleIcon(): React.ReactElement {
   );
 }
 
-export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProps): React.ReactElement | null {
+export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolishButtonProps): React.ReactElement | null {
   const input = useInput((s) => s);
   const { draft, draftRev } = input;
   /**
@@ -80,7 +84,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const settings = useSettings();
   const [state, dispatch] = React.useReducer(reducePanel, undefined, initialPanelState);
   const view = selectPanelView(state);
-  const trip = state.request?.trip ?? null;
   const original = state.request?.original ?? "";
   const keepVars = state.request?.keepVars ?? false;
   const { errorKey, headerAction, waiting } = view;
@@ -90,8 +93,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const reportedCheck = checkOwner === inputActions ? view.reportedCheck : undefined;
   const comparedCheck = checkOwner === inputActions ? view.comparedCheck : undefined;
   const checkApproval = view.checkApproval;
-  const draftSession = state.draft?.session ?? null;
-  const replacement = state.draft?.replacement ?? null;
   const templateSession = state.template;
   const saveResult = state.save;
   const fillTarget = state.panel.fillTarget;
@@ -104,9 +105,26 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     (copyFeedback?.target === target ? copyFeedback.label : undefined) ??
     (target === "result" ? "ai.copy" : "ai.checkCopySuggestion");
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const entryGenRef = React.useRef(0);
   const [requests] = React.useState(() => createAIRequestLifecycle());
   const [elapsedSeconds, setElapsedSeconds] = React.useState(0);
   const aliveRef = React.useRef(true);
+  const chatDraft = useChatDraftWorkspace(sessionId);
+  const hasChatIdentity = Boolean(sessionId?.trim());
+
+  React.useLayoutEffect(() => {
+    const gen = allocateDraftEntryGeneration();
+    entryGenRef.current = gen;
+    if (settings.showAIPolishButton === false) {
+      hideDraftWorkspace({ restoreFocus: false });
+      return;
+    }
+    bindDraftEntry(sessionId, gen);
+    return () => {
+      unbindDraftEntry(sessionId, gen);
+    };
+  }, [sessionId, inputActions, settings.showAIPolishButton]);
 
   React.useLayoutEffect(() => {
     aliveRef.current = true;
@@ -154,7 +172,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     }
   }, [checkOwner, inputActions, requests]);
 
-  useDismissOnOutside(rootRef, aiVisible && view.settled && draftSession === null, close);
+  useDismissOnOutside(rootRef, aiVisible && view.settled, close);
 
   // 已复制提示自动消失。
   React.useEffect(() => {
@@ -163,14 +181,11 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     return () => window.clearTimeout(id);
   }, [copyFeedback]);
 
-  const updateDraft = (edit: DraftEdit): void => dispatch({ type: "draftEdited", edit });
-
   const run = (mode: OptimizeMode, source: RoundTripSource): void => {
-    const handoff = source === "draft" && draftSession ? prepareDraftHandoff(draftSession) : undefined;
-    if (source === "draft" && !handoff) return;
-    const snapshot = source === "draft" ? handoff?.body : draft;
-    if (!snapshot?.trim()) return;
-    const check = mode === "check" && source === "composer" ? startCheck({ draft: snapshot, draftRev }) : undefined;
+    if (source !== "composer") return;
+    const snapshot = draft;
+    if (!snapshot.trim()) return;
+    const check = mode === "check" ? startCheck({ draft: snapshot, draftRev }) : undefined;
     // 授权算一次，调用和结果提示共用。
     const keepVariables = keepVariablesFor(snapshot);
     const callbacks = {
@@ -193,14 +208,8 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     } else if (mode === "check") {
       void startRequest({
         ...callbacks,
-        request: (signal) => api.checkPrompt(snapshot, signal, handoff?.generatedFrom),
-        onSuccess: (report) => {
-          if (source === "draft") {
-            dispatch({ type: "draftChecked", edit: { type: "checked", snapshot: handoff!, report } });
-          } else {
-            dispatch({ type: "checkEdited", edit: { type: "reported", report } });
-          }
-        },
+        request: (signal) => api.checkPrompt(snapshot, signal),
+        onSuccess: (report) => dispatch({ type: "checkEdited", edit: { type: "reported", report } }),
       });
     } else {
       void startRequest({
@@ -229,42 +238,31 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     });
   };
 
-  const startDraft = (): void => dispatch({ type: "draftStarted", session: createDraftSession(draft) });
+  const returnFocus = (): void => { triggerRef.current?.focus({ preventScroll: true }); };
 
-  const backToDraft = (): void => dispatch({ type: "backToDraft" });
-
-  const backToDraftStatus = (): void => dispatch({ type: "draftSettled" });
-
-  const runDraftGeneration = (action: DraftGeneration): void => {
-    if (!draftSession) return;
-    const request = prepareDraftGeneration(draftSession, action);
-    if (!request) return;
-    void startRequest({
-      onStart: () => dispatch({ type: "draftGenerating" }),
-      request: (signal) => generateDraft(draftSession, request, signal, api.draftPrompt),
-      onSuccess: (next) => { if (next) dispatch({ type: "draftReplaced", session: next }); },
-      onError: (err) => {
-        console.warn("[prompt-enhancer] 提示词起草失败", err);
-        dispatch({ type: "error", errorKey: aiErrorKey(err) });
-      },
-      onFinish: backToDraftStatus,
-      onCancel: backToDraftStatus,
+  const openNewDraft = (): void => {
+    if (!hasChatIdentity) return;
+    close();
+    returnFocus();
+    void startNewDraftWorkspace({
+      chatId: sessionId,
+      entryGeneration: entryGenRef.current,
+      composerDraft: draft,
+      returnFocus,
+    }).then((result) => {
+      if (!result.ok && result.reason === "budget" && aliveRef.current) {
+        dispatch({ type: "requestFail", errorKey: "ai.draft.pageBudgetExceeded" });
+      }
     });
   };
 
-  const searchDraft = (query: string): void => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    void startRequest({
-      onStart: () => dispatch({ type: "draftSearching" }),
-      request: (signal) => api.searchDraft(trimmed, signal),
-      onSuccess: (search) => updateDraft({ type: "searched", search }),
-      onError: (err) => {
-        console.warn("[prompt-enhancer] 起草搜索失败", err);
-        updateDraft({ type: "searched", search: { status: "failed" } });
-      },
-      onFinish: backToDraftStatus,
-      onCancel: backToDraftStatus,
+  const resumeDraft = (): void => {
+    if (!hasChatIdentity) return;
+    close();
+    resumeDraftWorkspace({
+      chatId: sessionId,
+      entryGeneration: entryGenRef.current,
+      returnFocus,
     });
   };
 
@@ -324,26 +322,18 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
     switch (application.kind) {
       case "fill": dispatch({ type: "fillTarget", value: variable }); break;
       case "blocked": dispatch({ type: "draftChanged", value: true }); dispatch({ type: "fillTarget", value: null }); break;
-      case "confirm": dispatch({ type: "draftReplacement", replacement: application }); dispatch({ type: "fillTarget", value: null }); break;
       case "apply": writeComposer(application.text); break;
     }
   };
 
   const resultSource: ComposerApplicationSource = templateSession
-    ? {
-        kind: "template",
-        original: templateSession.original,
-        ...(trip?.source === "draft" ? { draftComposer: draftSession?.composer } : {}),
-      }
+    ? { kind: "template", original: templateSession.original }
     : { kind: "polish", original };
   const resultApplication = requestComposerApplication(resultSource, draft, { kind: "try", text: resultBody });
   const applyLabel = resultApplication.kind === "fill" ? "ai.tryTemplate" : "ai.apply";
   const tryResult = (variable = ""): void => handleApplication(resultApplication, variable);
   const applyFilled = (text: string): void => {
     handleApplication(requestComposerApplication(resultSource, draft, { kind: "submit", text }));
-  };
-  const confirmReplacement = (): void => {
-    if (replacement) handleApplication(confirmDraftApplication(replacement, draft));
   };
 
   const applyReviewedCheck = (): void => {
@@ -374,26 +364,23 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
   const hint = busyKey !== null ? t(busyKey) : t("ai.tip");
   const showRefined = view.showRefined;
   const showTemplateResult = view.showTemplateResult;
-  const showDraft = view.showDraft;
   const showCheckReport = view.showCheckReport;
   const showCheckRevision = view.showCheckRevision;
   const showMenu = view.showMenu;
   const reportOwner = view.reportOwner;
-  const successOutcome = trip ? roundTripOutcome(trip, "success") : undefined;
   const failureRetry = view.failureRetry;
-  const draftCheck = reportOwner === "draft-check" ? draftSession?.checked : undefined;
-  const checkStale = reportOwner === "draft-check"
-    ? (draftSession ? draftCheckIsStale(draftSession) : false)
-    : !!reportedCheck && needsInsertionConfirmation("overwrite", reportedCheck.baseline, input);
+  const checkStale = !!reportedCheck && needsInsertionConfirmation("overwrite", reportedCheck.baseline, input);
   const recheckTrip = recheckRoundTrip(reportOwner);
-  const checkAgain = recheckTrip && canCheckAgain(
-    checkStale, recheckTrip.source === "draft" ? draftSession?.body ?? "" : draft,
-  ) ? () => run("check", recheckTrip.source) : undefined;
+  const checkAgain = recheckTrip && recheckTrip.source === "composer" && canCheckAgain(checkStale, draft)
+    ? () => run("check", "composer")
+    : undefined;
   const dialogLabel = t(view.dialogLabelKey);
+  const excerpt = chatDraft ? draftExcerpt(chatDraft, 20) : "";
 
   return (
     <div ref={rootRef} style={WRAP}>
       <button
+        ref={triggerRef}
         type="button"
         style={{ ...BUTTON, cursor: triggerDisabled ? "default" : "pointer", opacity: triggerDisabled ? 0.6 : 1 }}
         title={hint}
@@ -428,7 +415,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
             <div
               role="dialog"
               aria-label={dialogLabel}
-              style={showCheckRevision ? CHECK_COMPARE_PANEL : showRefined || showDraft || replacement ? TEMPLATE_PANEL : showCheckReport ? CHECK_PANEL : showMenu ? MENU_PANEL : PANEL}
+              style={showCheckRevision ? CHECK_COMPARE_PANEL : showRefined ? TEMPLATE_PANEL : showCheckReport ? CHECK_PANEL : showMenu ? MENU_PANEL : PANEL}
             >
               <span style={showCheckReport ? { ...PANEL_HEADER, flexShrink: 0 } : PANEL_HEADER}>
                 <strong>{t(view.headerKey)}</strong>
@@ -444,46 +431,23 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                     <button type="button" style={empty ? DISABLED_MODE : PRIMARY_MODE} disabled={empty} onClick={() => run("polish", "composer")}>{t("ai.lightPolish")}</button>
                     <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("check", "composer")}>{t("ai.check")}</button>
                     <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("template", "composer")}>{t("ai.refine")}</button>
-                    <button type="button" style={empty ? PRIMARY_MODE : MENU_BUTTON} onClick={startDraft}>{t("ai.draft.title")}</button>
+                    {!hasChatIdentity ? (
+                      <button type="button" style={DISABLED_MODE} disabled>{t("ai.draft.title")}</button>
+                    ) : chatDraft ? (
+                      <>
+                        <button type="button" style={empty ? PRIMARY_MODE : MENU_BUTTON} onClick={resumeDraft}>
+                          <span>{t("ai.draft.resumeLast")}</span>
+                          {excerpt && <span style={EXCERPT}>{excerpt}</span>}
+                        </button>
+                        <button type="button" style={MENU_BUTTON} onClick={openNewDraft}>{t("ai.draft.startNew")}</button>
+                      </>
+                    ) : (
+                      <button type="button" style={empty ? PRIMARY_MODE : MENU_BUTTON} onClick={openNewDraft}>{t("ai.draft.title")}</button>
+                    )}
                   </div>
+                  {!hasChatIdentity && <span style={MUTED}>{t("ai.draft.noChatIdentity")}</span>}
                   {empty && <span style={MUTED}>{t("ai.empty")}</span>}
                 </>
-              )}
-              {replacement ? (
-                <>
-                  <div style={RESULT_CONTENT}>
-                    <span role="alert">{t(replacement.current === draft ? "ai.draft.replaceWarning" : "ai.draft.replaceChanged")}</span>
-                    <span style={HEADER}>{t("ai.draft.currentComposer")}</span>
-                    <pre style={PREVIEW}>{draft || "—"}</pre>
-                    <span style={HEADER}>{t("ai.draft.result")}</span>
-                    <pre style={PREVIEW}>{replacement.proposed}</pre>
-                  </div>
-                  <footer style={RESULT_ACTIONS}>
-                    <button type="button" style={PANEL_BUTTON} onClick={() => dispatch({ type: "draftReplacement", replacement: null })}>{t("ai.draft.keepEditing")}</button>
-                    <button type="button" style={PRIMARY} onClick={confirmReplacement}>
-                      {t(replacement.current === draft ? "ai.draft.replace" : "ai.draft.confirmCurrent")}
-                    </button>
-                  </footer>
-                </>
-              ) : showDraft && draftSession && (
-                <PromptDraftForm
-                  t={t}
-                  session={draftSession}
-                  busy={busyKey !== null}
-                  error={errorKey}
-                  update={updateDraft}
-                  generate={runDraftGeneration}
-                  onSearch={searchDraft}
-                  onBack={() => dispatch({ type: "draftAbandoned" })}
-                  onApply={() => handleApplication(requestComposerApplication(
-                    { kind: "draft", composer: draftSession.composer }, draft, { kind: "submit", text: draftSession.body },
-                  ))}
-                  onCheck={() => run("check", "draft")}
-                  onViewCheck={() => dispatch({ type: "draftReport" })}
-                  onEnhance={() => run("template", "draft")}
-                  onCopy={() => copy(draftSession.body)}
-                  copyLabel={copyLabel("result")}
-                />
               )}
               {view.showDraftChanged && <span role="alert" style={MUTED}>{t("ai.draftChanged")}</span>}
               {view.kind === "done" && missing.length > 0 && (
@@ -500,9 +464,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   <span role="alert" style={MUTED}>{t(errorKey ?? "ai.fail")}</span>
                   {failureRetry && (
                     <div style={ACTIONS}>
-                      {view.failureActions?.backToDraft && (
-                        <button type="button" style={PANEL_BUTTON} onClick={backToDraft}>{t("ai.draft.backToResult")}</button>
-                      )}
                       <button type="button" style={PRIMARY} onClick={() => run(failureRetry.operation, failureRetry.source)}>{t("ai.retry")}</button>
                     </div>
                   )}
@@ -514,12 +475,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   onCopy={copySuggestion} copyLabel={copyLabel}
                   actions={{ kind: "composer", selected: reportedCheck.selected, error: errorKey,
                     onSelect: (index, selected) => dispatch({ type: "checkEdited", edit: { type: "select", index, selected } }), onGenerate: generateCheckRevision }} />
-              )}
-              {draftSession && draftCheck && (
-                <PromptCheckReport t={t} report={draftCheck.report} stale={checkStale} onCheckAgain={checkAgain}
-                  onBack={backToDraft} onCopy={copySuggestion} copyLabel={copyLabel}
-                  actions={{ kind: "draft", canUseSuggestion: (finding) => draftSuggestionFeedback(draftSession, finding) !== undefined,
-                    onUseSuggestion: (finding) => { updateDraft({ type: "useSuggestion", finding }); backToDraft(); } }} />
               )}
               {comparedCheck && (
                 <PromptCheckRevisionPanel t={t} original={comparedCheck.baseline.draft} revision={comparedCheck.revision}
@@ -580,7 +535,7 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   </span>
                 </>
               )}
-              {!replacement && showTemplateResult && templateSession && finalTemplate && (
+              {showTemplateResult && templateSession && finalTemplate && (
                 <PromptTemplateResult
                   t={t}
                   session={templateSession}
@@ -594,7 +549,6 @@ export function AIPolishButton({ t, useInput, inputActions }: AIPolishButtonProp
                   onCopy={() => copy(finalTemplate.body)}
                   onSave={save}
                   onRetryWriteBack={retryWriteBack}
-                  onBackToDraft={successOutcome?.actions.backToDraft ? backToDraft : undefined}
                   onClose={close}
                 />
               )}
@@ -657,6 +611,7 @@ const WAIT_ELAPSED: React.CSSProperties = { ...MUTED, fontVariantNumeric: "tabul
 
 const MENU_PANEL: React.CSSProperties = { ...PANEL, width: "min(260px, calc(100vw - 120px))", gap: 10 };
 const MENU_ACTIONS: React.CSSProperties = { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 4, flexShrink: 0 };
+const EXCERPT: React.CSSProperties = { display: "block", fontSize: 11, fontWeight: 400, color: TOKEN.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
 const PRIMARY_MODE: React.CSSProperties = { ...MENU_BUTTON, color: TOKEN.accent, background: TOKEN.hover, fontWeight: 600 };
 const PANEL_HEADER: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 };
 

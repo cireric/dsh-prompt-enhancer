@@ -13,7 +13,8 @@ import {
   abandonExplore, abandonRevise, confirmWorkspaceOverwrite, cancelWorkspaceOverwrite,
   requestWorkspaceUndo, confirmWorkspaceUndo, cancelWorkspaceUndo,
   recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion,
-  authorizeDraftTarget, authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody,
+  authorizeDraftTarget, clearDraftTarget, rebindWorkspaceEntry, canFillWorkspaceExample,
+  authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody,
   projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
   createDraftWorkspaceStore, putWorkspace, getWorkspace, abandonWorkspace,
   deleteChatWorkspace, disposeInstanceWorkspaces, compactWorkspaceSnapshot,
@@ -1112,4 +1113,97 @@ test("评审回归：pendingOverwrite/explore/reviseGroup/stopped 撤回隔离�
   const afterRevOnlyNew = revokeDraftAuthorization(undoneU, { removeSourceIds: ["chat-u"] }).session;
   assert.equal(afterRevOnlyNew.briefTainted, false);
   assert.equal(afterRevOnlyNew.brief?.goal, "干净目标");
+});
+
+test("工作区辅助：clearDraftTarget、rebindWorkspaceEntry、canFillWorkspaceExample 与 query/searched 同步 sources", () => {
+  // 1) clearDraftTarget: 无 target 时为 no-op；有 target 时清 target、升 auth.version、清 reauthorizedFor/inFlight/lastFailure
+  const noTarget = createDraftWorkspace(wsScope, "");
+  assert.strictEqual(clearDraftTarget(noTarget), noTarget);
+
+  let ws = createDraftWorkspace(wsScope, "初始草稿基线", { target: wsTarget });
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  ws = authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-clr",
+    fragments: [{ id: "chat-clr", role: "user", text: "片段" }],
+  }).session;
+  ws = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-clr"] }).session;
+  ws = reauthorizeDraftBody(ws, ws.body, wsTarget).session;
+  assert.ok(ws.result?.reauthorizedFor);
+  const prepared = prepareDraftTurn(ws, { action: "regenerate", mode: "direct" });
+  assert.equal(prepared.ok, true);
+  const withFailure = failDraftTurn(prepared.session, prepared.guard, "timeout", "t");
+  const authBefore = withFailure.auth.version;
+  const revBefore = withFailure.revision;
+  const cleared = clearDraftTarget(withFailure);
+  assert.equal(cleared.auth.target, undefined);
+  assert.equal(cleared.auth.version, authBefore + 1);
+  assert.equal(cleared.result?.reauthorizedFor, undefined);
+  assert.equal(cleared.inFlight, undefined);
+  assert.equal(cleared.lastFailure, undefined);
+  assert.equal(cleared.revision, revBefore + 1);
+
+  // 清除 inFlight（若存在）
+  const reauth = authorizeDraftTarget(cleared, wsTarget);
+  const prep2 = prepareDraftTurn(reauth, { action: "regenerate", mode: "direct" });
+  assert.equal(prep2.ok, true);
+  assert.equal(clearDraftTarget(prep2.session).inFlight, undefined);
+
+  // 2) rebindWorkspaceEntry: 更新 entryGeneration 并清 inFlight，保留 composerBaseline/idea/body/evidence/brief/roundCount
+  let rb = createDraftWorkspace(wsScope, "原始基线", { target: wsTarget });
+  rb = editDraftWorkspace(rb, { type: "idea", value: "原需求" });
+  rb = submitAndCommit(rb, { action: "start", mode: "smart" }, makeClarify([makeChoice("语言？")])).session;
+  rb = answerFirstQuestion(rb, { selected: ["中文"] });
+  rb = submitAndCommit(rb, { action: "answer", mode: "smart" }, makeDraft("生成正文")).session;
+  rb = editDraftWorkspace(rb, { type: "body", value: "手改正文" });
+  rb = editDraftWorkspace(rb, { type: "tightenRestriction", text: "禁止删除" });
+  const rbPrep = prepareDraftTurn(rb, { action: "regenerate", mode: "direct" });
+  assert.equal(rbPrep.ok, true);
+  const rebound = rebindWorkspaceEntry(rbPrep.session, 99);
+  assert.equal(rebound.scope.entryGeneration, 99);
+  assert.equal(rebound.inFlight, undefined);
+  assert.equal(rebound.composerBaseline, rb.composerBaseline);
+  assert.equal(rebound.idea, "原需求");
+  assert.equal(rebound.body, "手改正文");
+  assert.deepEqual(rebound.evidence, rb.evidence);
+  assert.deepEqual(rebound.brief, rb.brief);
+  assert.equal(rebound.roundCount, 1);
+  assert.strictEqual(rebindWorkspaceEntry(rebound, 99), rebound);
+
+  // 3) canFillWorkspaceExample: 仅 step==="idea" 且 idea 空白时为 true
+  assert.equal(canFillWorkspaceExample(createDraftWorkspace(wsScope, "")), true);
+  assert.equal(canFillWorkspaceExample(createDraftWorkspace(wsScope, "   ")), true);
+  assert.equal(canFillWorkspaceExample(createDraftWorkspace(wsScope, "已有内容")), false);
+  assert.equal(canFillWorkspaceExample(editDraftWorkspace(createDraftWorkspace(wsScope, ""), { type: "idea", value: "写了" })), false);
+  assert.equal(canFillWorkspaceExample(rb), false);
+
+  // 4) query / searched 同步 sources（上限 DRAFT_LIMITS.sources，唯一 s<seq> ID；非 found 与 query 变更均清空）
+  let sq = createDraftWorkspace(wsScope, "");
+  sq = editDraftWorkspace(sq, { type: "query", value: "dsh" });
+  const manySources = Array.from({ length: 6 }, (_, i) => ({
+    url: `https://example.org/${i}`,
+    title: `T${i}`,
+    snippet: `S${i}`,
+  }));
+  sq = editDraftWorkspace(sq, { type: "searched", search: { status: "found", sources: manySources } });
+  assert.equal(sq.sources.length, 4);
+  assert.equal(new Set(sq.sources.map((s) => s.id)).size, 4);
+  assert.ok(sq.sources.every((s) => /^s\d+$/.test(s.id)));
+  assert.equal(sq.sources[0].url, "https://example.org/0");
+
+  // 再次 found 仍分配不重复 ID
+  const sq2 = editDraftWorkspace(sq, { type: "searched", search: { status: "found", sources: [{ url: "https://example.org/x" }] } });
+  assert.equal(sq2.sources.length, 1);
+  assert.ok(!sq.sources.some((s) => s.id === sq2.sources[0].id));
+
+  // 非 found 状态清空 sources
+  for (const status of ["empty", "unavailable", "failed"]) {
+    const clearedSrc = editDraftWorkspace(sq, { type: "searched", search: { status } });
+    assert.deepEqual(clearedSrc.sources, []);
+  }
+
+  // 修改 query 同时清空 search 与 sources
+  const queryChanged = editDraftWorkspace(sq, { type: "query", value: "dsh v2" });
+  assert.equal(queryChanged.search, undefined);
+  assert.deepEqual(queryChanged.sources, []);
 });

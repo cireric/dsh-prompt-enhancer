@@ -20,9 +20,12 @@ import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots
 import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
 import { resolveConfirm, useConfirmRequest, type ConfirmRequest } from "../utils/confirm.ts";
 import { actions, backdrop, button, dialogTitle, muted, primaryButton } from "../utils/dialog-style.ts";
+import { hideDraftWorkspace, useDraftWorkspaceHost } from "../utils/draft-workspace-host.ts";
 import { zh, type PromptEnhancerKey } from "../utils/i18n.ts";
+import { useSettings } from "../utils/settings-store.ts";
 import { TOKEN, overlayBase } from "../utils/theme.ts";
 import { closeManager, useManagerState, useOverlayClaim } from "../utils/ui-state.ts";
+import { PromptDraftForm } from "./PromptDraftForm.tsx";
 import { PromptManagerModal } from "./PromptManagerModal.tsx";
 
 /** shell.overlay 的 props：无 owner props（B1），只用 locale 面的 `t`。 */
@@ -54,6 +57,17 @@ function ConfirmDialog({
   request: ConfirmRequest;
   t: PromptSurfaceHostProps["t"];
 }): React.ReactElement {
+  const cancelRef = React.useRef<HTMLButtonElement | null>(null);
+  const confirmRef = React.useRef<HTMLButtonElement | null>(null);
+  React.useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (previous && previous.isConnected && previous !== document.body) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, []);
   return (
     <div
       // T7 活体探针的**独立**锚点：确认层存在即在场，与 data-prompt-enhancer-manager 分开取证。
@@ -61,6 +75,30 @@ function ConfirmDialog({
       style={CONFIRM_LAYER}
       onPointerDownCapture={(ev) => {
         if (ev.target === ev.currentTarget) resolveConfirm(false);
+      }}
+      onKeyDown={(ev) => {
+        if (ev.key === "Escape" && !ev.nativeEvent.isComposing) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          resolveConfirm(false);
+          return;
+        }
+        if (ev.key !== "Tab") return;
+        const cancelBtn = cancelRef.current;
+        const confirmBtn = confirmRef.current;
+        if (!cancelBtn || !confirmBtn) return;
+        const active = document.activeElement;
+        const inside = active === cancelBtn || active === confirmBtn;
+        if (!inside) {
+          ev.preventDefault();
+          (ev.shiftKey ? confirmBtn : cancelBtn).focus();
+        } else if (ev.shiftKey && active === cancelBtn) {
+          ev.preventDefault();
+          confirmBtn.focus();
+        } else if (!ev.shiftKey && active === confirmBtn) {
+          ev.preventDefault();
+          cancelBtn.focus();
+        }
       }}
     >
       <div role="dialog" aria-modal="true" aria-label={label(t, request.title)} style={CONFIRM_SURFACE}>
@@ -74,10 +112,10 @@ function ConfirmDialog({
           </ul>
         )}
         <div style={actions}>
-          <button type="button" style={button} onClick={() => resolveConfirm(false)}>
+          <button ref={cancelRef} type="button" style={button} onClick={() => resolveConfirm(false)}>
             {label(t, request.cancelLabel)}
           </button>
-          <button type="button" style={primaryButton} onClick={() => resolveConfirm(true)}>
+          <button ref={confirmRef} type="button" style={primaryButton} onClick={() => resolveConfirm(true)}>
             {label(t, request.confirmLabel)}
           </button>
         </div>
@@ -88,6 +126,8 @@ function ConfirmDialog({
 
 export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactElement | null {
   const { open, panel } = useManagerState();
+  const settings = useSettings();
+  const draftHost = useDraftWorkspaceHost();
   // 在途确认也可能在管理面板关闭时发生（AI 面板的「存入词库」）→ 它单独也要能渲染。
   const confirmRequest = useConfirmRequest();
   /**
@@ -117,8 +157,12 @@ export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactEle
   React.useEffect(() => {
     if (!open) setPanelValue(null);
   }, [open]);
+  const showDraftWorkspace = !open
+    && settings.showAIPolishButton !== false
+    && draftHost.view.kind === "draft"
+    && draftHost.workspace !== null;
   // hook 全部在此之前调用，故「开 → 关」分支切换不违反 hook 规则。
-  if (!open && confirmRequest === null) return null;
+  if (!open && !showDraftWorkspace && confirmRequest === null) return null;
   return (
     <div
       // T1：弹窗在场时的 claim 读数（**不是**管理面板锚点，两者语义不同；T5 用它判「弹窗栈不改寄存器归属」）。
@@ -131,10 +175,15 @@ export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactEle
       // 点外面关：作用域是**本弹窗根节点**（不是 document），且判定是「点在遮罩自身」——
       // 卡片内 / 嵌套确认层内的点击目标是后代节点，target !== currentTarget，因此不会被误关。
       onPointerDownCapture={(ev) => {
-        if (ev.target === ev.currentTarget) closeManager();
+        if (ev.target !== ev.currentTarget) return;
+        if (open) closeManager();
+        else if (showDraftWorkspace) hideDraftWorkspace();
       }}
     >
       {open && <PromptManagerModal t={t} panel={panel} panelValue={panelValue} onPanelValue={setPanelValue} />}
+      {showDraftWorkspace && (
+        <PromptDraftForm t={t} snapshot={draftHost} confirmOpen={confirmRequest !== null} />
+      )}
       {confirmRequest !== null && <ConfirmDialog request={confirmRequest} t={t} />}
     </div>
   );

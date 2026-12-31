@@ -38,6 +38,7 @@ import { PromptSurfaceHost } from "./components/PromptSurfaceHost.tsx";
 import { SettingsSection } from "./components/settings/SettingsSection.tsx";
 import { SidebarPromptEntry } from "./components/SidebarPromptEntry.tsx";
 import { setUiConversation, type UiConversationService } from "./utils/conversation-targets.ts";
+import { activateDraftInstance, disposeDraftInstance } from "./utils/draft-workspace-host.ts";
 import { en, NS, zh, type PromptEnhancerKey } from "./utils/i18n.ts";
 import { bindSettingsForms, setSettingsScope, type ClientConfigForms } from "./utils/settings-store.ts";
 import { setDirectoryCapability } from "./utils/workspace-dir.ts";
@@ -131,8 +132,10 @@ export function apply(ctx: ClientContext): void {
   });
 
   ctx.effect(() => {
+    const draftInstanceId = activateDraftInstance();
     if (__DEV__) console.log("[prompt-enhancer] client loaded v" + __PLUGIN_VERSION__);
     return () => {
+      disposeDraftInstance(draftInstanceId);
       if (__DEV__) console.log("[prompt-enhancer] client unloaded");
     };
   }, "prompt-enhancer: lifecycle");

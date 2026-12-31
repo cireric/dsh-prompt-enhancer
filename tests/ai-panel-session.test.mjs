@@ -393,4 +393,12 @@ test("多轮起草工作区投影：单一状态所有者、视图互斥、关�
   state = reducePanel(state, { type: "draftWorkspaceClear" });
   assertUniqueView(selectPanelView(state), "menu");
   assert.equal(state.draftWorkspace, null);
+
+  // draftSearching 与 draftGenerating 一致：清除上一轮 request.errorKey
+  state = reducePanel(state, { type: "draftWorkspaceOpen", workspace: wsA });
+  state = reducePanel(state, { type: "error", errorKey: "ai.timeout" });
+  assert.equal(selectPanelView(state).errorKey, "ai.timeout");
+  state = reducePanel(state, { type: "draftSearching" });
+  assert.equal(selectPanelView(state).busyKey, "ai.draft.searching");
+  assert.equal(selectPanelView(state).errorKey, null);
 });

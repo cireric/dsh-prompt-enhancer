@@ -601,6 +601,10 @@ export function createDraftWorkspace(
   };
 }
 
+export function canFillWorkspaceExample(session: DraftWorkspaceSession): boolean {
+  return session.step === "idea" && isBlank(session.idea);
+}
+
 export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWorkspaceEdit): DraftWorkspaceSession {
   const rev = bumpRevision(session);
   switch (edit.type) {
@@ -609,14 +613,28 @@ export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWo
     case "executor":
       return { ...session, executor: edit.value, revision: rev };
     case "fillExample":
-      if (session.step !== "idea" || !isBlank(session.idea)) return session;
+      if (!canFillWorkspaceExample(session)) return session;
       return { ...session, idea: edit.value, effectiveIdea: edit.value, revision: rev };
     case "references":
       return { ...session, references: [...edit.references], revision: rev };
     case "query":
-      return { ...session, query: edit.value, search: undefined, revision: rev };
-    case "searched":
-      return { ...session, search: edit.search, revision: rev };
+      return { ...session, query: edit.value, search: undefined, sources: [], revision: rev };
+    case "searched": {
+      if (edit.search.status !== "found") {
+        return { ...session, search: edit.search, sources: [], revision: rev };
+      }
+      let seq = session.nextSeq;
+      const sources: DraftSourceRecord[] = edit.search.sources.slice(0, DRAFT_LIMITS.sources).map((src) => {
+        seq += 1;
+        return {
+          id: `s${seq}`,
+          url: src.url,
+          ...(src.title !== undefined ? { title: src.title } : {}),
+          ...(src.snippet !== undefined ? { snippet: src.snippet } : {}),
+        };
+      });
+      return { ...session, search: edit.search, sources, nextSeq: seq, revision: rev };
+    }
     case "toggleOption": {
       const q = session.questions.find((item) => item.id === edit.questionId);
       if (!q || q.type === "text" || !q.options.includes(edit.option)) return session;
@@ -1923,6 +1941,32 @@ export function authorizeDraftTarget(session: DraftWorkspaceSession, target: Dra
     result: session.result ? { ...session.result, reauthorizedFor: undefined } : undefined,
     inFlight: undefined,
     lastFailure: undefined,
+    revision: bumpRevision(session),
+  };
+}
+
+export function clearDraftTarget(session: DraftWorkspaceSession): DraftWorkspaceSession {
+  if (session.auth.target === undefined) return session;
+  return {
+    ...session,
+    auth: {
+      ...session.auth,
+      target: undefined,
+      version: session.auth.version + 1,
+    },
+    result: session.result ? { ...session.result, reauthorizedFor: undefined } : undefined,
+    inFlight: undefined,
+    lastFailure: undefined,
+    revision: bumpRevision(session),
+  };
+}
+
+export function rebindWorkspaceEntry(session: DraftWorkspaceSession, entryGeneration: number): DraftWorkspaceSession {
+  if (session.scope.entryGeneration === entryGeneration && session.inFlight === undefined) return session;
+  return {
+    ...session,
+    scope: { ...session.scope, entryGeneration },
+    inFlight: undefined,
     revision: bumpRevision(session),
   };
 }

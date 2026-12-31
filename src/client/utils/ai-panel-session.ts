@@ -277,7 +277,10 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       };
 
     case "draftSearching":
-      return withPhase(state, "searching");
+      return {
+        ...withPhase(state, "searching"),
+        request: state.request ? { ...state.request, errorKey: null } : null,
+      };
 
     case "draftSettled":
       return state.draft || state.draftWorkspace ? withPhase(state, "draft") : state;
