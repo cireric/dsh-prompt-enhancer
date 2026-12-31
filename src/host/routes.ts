@@ -127,7 +127,7 @@ function isNonRevocableTurn(request: DraftTurnRequest): boolean {
   if (input.brief !== undefined || input.evidence?.length) return false;
   if (request.action === "explore" || request.action === "revise") return false;
   if ("revision" in request && request.revision !== undefined) return false;
-  return request.action === "start" || request.action === "regenerate";
+  return request.action === "start";
 }
 
 function isDraftProtocolPath(seg: string[]): boolean {

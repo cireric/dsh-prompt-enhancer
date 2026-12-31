@@ -15,7 +15,7 @@ import {
   recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion, canApplyWorkspaceCheckSuggestion,
   deriveWorkspaceEffectiveConstraints, checkWorkspacePreWriteConstraints,
   authorizeDraftTarget, clearDraftTarget, rebindWorkspaceEntry, canFillWorkspaceExample,
-  authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody,
+  authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody, needsBodyReauthorization,
   projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
   createDraftWorkspaceStore, putWorkspace, getWorkspace, abandonWorkspace,
   deleteChatWorkspace, disposeInstanceWorkspaces, compactWorkspaceSnapshot,
@@ -1428,4 +1428,70 @@ test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 
   const afterCorr = checkWorkspacePreWriteConstraints(specWs, "只读分析，允许联网查文档，输出 /new/path.csv。");
   assert.equal(afterCorr.ok, true);
   assert.deepEqual(afterCorr.violations, []);
+});
+
+test("09 authorizeChatFragments 绑定接收方、拒绝空片段/错目标；切换 receiver 清 chatFragments 并要求重授权", () => {
+  let ws = newWorkspace("总结对话");
+  // 空片段拒绝
+  assert.deepEqual(authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-empty",
+    target: wsTarget,
+    fragments: [],
+  }), { ok: false, code: "target-stale" });
+
+  // 不匹配目标拒绝
+  const wrongTarget = { provider: "demo", model: "chat", bindingVersion: "v-wrong" };
+  assert.deepEqual(authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-bad-target",
+    target: wrongTarget,
+    fragments: [{ id: "chat-t1", role: "user", text: "CTX_ONE" }],
+  }), { ok: false, code: "target-stale" });
+
+  // 正常授权并记录 chatAuthorizedTarget
+  const auth = authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-t1",
+    target: wsTarget,
+    fragments: [{ id: "chat-t1", role: "user", text: "CTX_ONE" }],
+  });
+  assert.equal(auth.ok, true);
+  ws = auth.session;
+  assert.deepEqual(ws.auth.chatAuthorizedTarget, wsTarget);
+
+  // 同目标再次 authorizeDraftTarget 无副作用，保留 chatFragments
+  assert.strictEqual(authorizeDraftTarget(ws, { ...wsTarget }), ws);
+  assert.equal(ws.auth.chatFragments.length, 1);
+
+  // 生成含派生标记的正文
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("派生正文")).session;
+  assert.deepEqual(ws.result?.generatedTarget, wsTarget);
+  assert.equal(needsBodyReauthorization(ws), false);
+
+  // 切换接收方（即使同名 provider/model 但 bindingVersion 改变）：清空 chatFragments、记旧快照失效、要求重授权
+  const rotatedTarget = { provider: "demo", model: "chat", bindingVersion: "v-rotated" };
+  const switched = authorizeDraftTarget(ws, rotatedTarget);
+  assert.equal(switched.auth.chatFragments.length, 0);
+  assert.equal(switched.auth.chatSnapshotId, undefined);
+  assert.equal(switched.auth.chatAuthorizedTarget, undefined);
+  assert.ok(switched.auth.revokedSnapshotIds.includes("snap-t1"));
+  assert.equal(needsBodyReauthorization(switched), true);
+  assert.deepEqual(projectDraftTurnPayload(switched, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
+  assert.deepEqual(projectDraftCheckPayload(switched), { ok: false, code: "reauth-required" });
+  assert.deepEqual(projectDraftRefinePayload(switched), { ok: false, code: "reauth-required" });
+
+  // 重授权后允许发送；再编辑正文后必须再次重授权
+  const reauth = reauthorizeDraftBody(switched, switched.body, rotatedTarget);
+  assert.equal(reauth.ok, true);
+  assert.equal(needsBodyReauthorization(reauth.session), false);
+  const edited = editDraftWorkspace(reauth.session, { type: "body", value: "再编辑后的正文" });
+  assert.equal(needsBodyReauthorization(edited), true);
+
+  // clearDraftTarget 同样清空 chatFragments 并记旧快照失效
+  const cleared = clearDraftTarget(ws);
+  assert.equal(cleared.auth.chatFragments.length, 0);
+  assert.equal(cleared.auth.chatSnapshotId, undefined);
+  assert.equal(cleared.auth.chatAuthorizedTarget, undefined);
+  assert.ok(cleared.auth.revokedSnapshotIds.includes("snap-t1"));
 });

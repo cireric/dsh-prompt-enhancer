@@ -43,13 +43,21 @@ import {
   type DraftWriteReceipt,
 } from "./composer-application.ts";
 import { requestConfirm, type ConfirmRequest } from "./confirm.ts";
+import type { UiConversationService } from "./conversation-targets.ts";
 import { notifyDataChanged } from "./data-sync.ts";
+import {
+  createChatSnapshotReader,
+  type ChatUnavailableReason,
+  type OfficialChatMessage,
+  type OfficialChatMeta,
+} from "./draft-chat-context.ts";
 import {
   abandonExplore as abandonExploreSession,
   abandonRevise as abandonReviseSession,
   abandonWorkspace,
   adoptOldDraft as adoptOldDraftSession,
   applyWorkspaceCheckSuggestion,
+  authorizeChatFragments,
   authorizeDraftTarget,
   canApplyWorkspaceCheckSuggestion,
   cancelDraftTurn,
@@ -67,17 +75,21 @@ import {
   exitOldDraft as exitOldDraftSession,
   failDraftTurn,
   getWorkspace,
+  needsBodyReauthorization,
   prepareDraftRetry,
   prepareDraftTurn,
   projectDraftCheckPayload,
   projectDraftRefinePayload,
   putWorkspace,
+  reauthorizeDraftBody,
   rebindWorkspaceEntry,
   recordDraftCheck,
   requestWorkspaceUndo,
+  revokeDraftAuthorization,
   viewOldDraft as viewOldDraftSession,
   type DraftCommitGuard,
   type DraftComposerSnapshot,
+  type DraftScope,
   type DraftTurnIntent,
   type DraftWorkspaceEdit,
   type DraftWorkspaceSession,
@@ -136,12 +148,43 @@ export type DraftComposerApplyState =
 
 type SaveTemplateDeps = Parameters<typeof saveTemplate>[1];
 
+export interface DraftChatPreviewItem extends OfficialChatMessage {
+  readonly fragmentId: string;
+}
+
+export type DraftChatPreviewState =
+  | { readonly kind: "closed" }
+  | { readonly kind: "unavailable"; readonly reason: ChatUnavailableReason }
+  | { readonly kind: "empty"; readonly meta: OfficialChatMeta }
+  | {
+      readonly kind: "ready";
+      readonly snapshotId: string;
+      readonly scope: DraftScope;
+      readonly target?: DraftTarget;
+      readonly authVersion: number;
+      readonly items: readonly DraftChatPreviewItem[];
+      readonly selectedIds: readonly string[];
+      readonly meta: OfficialChatMeta;
+      readonly hasNewerMessages: boolean;
+    };
+
+export type DraftReauthPendingAction =
+  | { readonly kind: "turn"; readonly intent: DraftTurnIntent }
+  | { readonly kind: "check" }
+  | { readonly kind: "refine" };
+
+export type DraftReauthReviewState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "pending"; readonly pendingAction?: DraftReauthPendingAction };
+
 export interface DraftWorkspaceHostDeps {
   getDraftTarget: (signal?: AbortSignal) => Promise<DraftTargetStatus>;
   draftTurn: (payload: DraftTurnRequest, signal?: AbortSignal) => Promise<DraftTurnResult>;
   draftCheck?: (payload: DraftCheckRequest, signal?: AbortSignal) => Promise<PromptCheckResult>;
   draftRefine?: (payload: DraftRefineRequest, signal?: AbortSignal) => Promise<AiRefineResult>;
   searchDraft: (query: string, signal?: AbortSignal) => Promise<PromptDraftSearchResult>;
+  getUiConversation?: () => UiConversationService | null;
+  subscribeUiConversation?: (listener: () => void) => () => void;
   saveTemplateDeps?: Omit<SaveTemplateDeps, "isAlive"> & { isAlive?: () => boolean };
   confirm: (input: Omit<ConfirmRequest, "id">) => Promise<boolean>;
   writeClipboard: (text: string) => Promise<void>;
@@ -158,6 +201,9 @@ export interface DraftWorkspaceHostSnapshot {
   readonly view: PanelView;
   readonly workspace: DraftWorkspaceSession | null;
   readonly targetProbe: DraftTargetProbeState;
+  readonly chatPreview: DraftChatPreviewState;
+  readonly chatRevokedNotice: boolean;
+  readonly reauthReview: DraftReauthReviewState;
   readonly canRetry: boolean;
   readonly canRetryRoundTrip: boolean;
   readonly composerApply: DraftComposerApplyState;
@@ -240,6 +286,12 @@ export function draftErrorKey(errOrCode: unknown): PromptEnhancerKey {
   return aiErrorKey(errOrCode);
 }
 
+export function isDraftReceiverReady(
+  snapshot: Pick<DraftWorkspaceHostSnapshot, "workspace" | "targetProbe">,
+): boolean {
+  return snapshot.targetProbe.kind === "ready" && Boolean(snapshot.workspace?.auth.target);
+}
+
 export function canSubmitDraftTurn(
   snapshot: Pick<DraftWorkspaceHostSnapshot, "workspace" | "view" | "targetProbe">,
   intent: DraftTurnIntent,
@@ -269,6 +321,11 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   let store: DraftWorkspaceStore = createDraftWorkspaceStore();
   let panel: PanelState = initialPanelState();
   let targetProbe: DraftTargetProbeState = { kind: "idle" };
+  let chatPreview: DraftChatPreviewState = { kind: "closed" };
+  let chatRevokedNotice = false;
+  let reauthReview: DraftReauthReviewState = { kind: "idle" };
+  let chatSnapshotSeq = 0;
+  let chatFragmentSeq = 0;
   let composerApply: DraftComposerApplyState = { kind: "idle" };
   let activeRequest: ActiveRequestToken | undefined;
   let requestSeq = 0;
@@ -280,6 +337,43 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   let cancelCopyTimer: (() => void) | undefined;
   const warningsByResult = new Map<string, readonly ConstraintWarning[]>();
   let snapshotCache: DraftWorkspaceHostSnapshot | undefined;
+
+  const chatReader = createChatSnapshotReader({
+    ...(deps.getUiConversation ? { getService: deps.getUiConversation } : {}),
+    ...(deps.subscribeUiConversation ? { subscribeService: deps.subscribeUiConversation } : {}),
+  });
+
+  function resetChatOverlayState(): void {
+    chatPreview = { kind: "closed" };
+    chatRevokedNotice = false;
+    reauthReview = { kind: "idle" };
+  }
+
+  function messageSignature(messages: readonly OfficialChatMessage[]): string {
+    return JSON.stringify(messages.map((m) => [m.key, m.role, m.text]));
+  }
+
+  const offChatReader = chatReader.subscribe(() => {
+    const ws = panel.draftWorkspace;
+    if (!currentInstanceId || !ws || !isVisible() || chatPreview.kind === "closed") return;
+    const live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
+    if (live.kind === "unavailable") {
+      if (chatPreview.kind !== "unavailable" || chatPreview.reason !== live.reason) {
+        chatPreview = { kind: "unavailable", reason: live.reason };
+        emit();
+      }
+      return;
+    }
+    if (chatPreview.kind === "ready") {
+      const changed = live.kind === "empty"
+        ? chatPreview.items.length > 0
+        : messageSignature(live.messages) !== messageSignature(chatPreview.items);
+      if (changed && !chatPreview.hasNewerMessages) {
+        chatPreview = { ...chatPreview, hasNewerMessages: true };
+        emit();
+      }
+    }
+  });
 
   const warningKey = (ws: DraftWorkspaceSession | null): string | undefined =>
     ws?.result ? `${ws.sessionId}:${ws.result.generationId}` : undefined;
@@ -308,6 +402,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       view,
       workspace,
       targetProbe,
+      chatPreview,
+      chatRevokedNotice,
+      reauthReview,
       canRetry,
       canRetryRoundTrip,
       composerApply,
@@ -403,6 +500,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const focusCb = returnFocus;
     returnFocus = undefined;
     resetComposerApply();
+    resetChatOverlayState();
     cancelProbe();
     cancelActiveRequest({ silent: true });
     if (hadVisible) {
@@ -442,6 +540,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     }
     store = disposeInstanceWorkspaces(store, instanceId);
     if (currentInstanceId === instanceId) {
+      chatReader.unbind();
+      resetChatOverlayState();
       resetComposerApply();
       boundEntry = undefined;
       currentInstanceId = null;
@@ -466,9 +566,11 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     }
 
     resetComposerApply();
-    if (!sameChat && isVisible()) {
-      hideWorkspace({ restoreFocus: false });
+    if (!sameChat) {
+      resetChatOverlayState();
+      if (isVisible()) hideWorkspace({ restoreFocus: false });
     } else if (sameChat && entryGeneration !== boundEntryGeneration) {
+      chatPreview = { kind: "closed" };
       if (activeRequest?.chatId === normalized) cancelActiveRequest();
       if (currentInstanceId && normalized) {
         const existing = getWorkspace(store, { instanceId: currentInstanceId, chatId: normalized });
@@ -484,11 +586,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     boundChatId = normalized;
     boundEntryGeneration = entryGeneration;
     boundEntry = entry;
+    chatReader.bind(currentInstanceId, normalized);
   }
 
   function unbindEntry(chatId: string | undefined, entryGeneration: number): void {
     const normalized = normalizeChatId(chatId);
     if (boundChatId !== normalized || boundEntryGeneration !== entryGeneration) return;
+    chatReader.unbind();
+    resetChatOverlayState();
     resetComposerApply();
     boundEntry = undefined;
     if (isVisible() && panel.draftWorkspace?.scope.chatId === normalized) {
@@ -533,14 +638,23 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       const latest = panel.draftWorkspace!;
       probeController = undefined;
       if (result.status === "ready") {
+        const prevVersion = latest.auth.version;
         const next = authorizeDraftTarget(latest, result.target);
         if (!persistWorkspace(next)) return;
+        if (next.auth.version !== prevVersion && chatPreview.kind === "ready") {
+          chatPreview = { kind: "closed" };
+        }
         targetProbe = { kind: "ready", target: { ...result.target } };
+        if (next.step === "result" && needsBodyReauthorization(next)) {
+          reauthReview = { kind: "pending" };
+        }
       } else if (result.status === "not-configured") {
         if (!persistWorkspace(clearDraftTarget(latest))) return;
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         targetProbe = { kind: "not-configured" };
       } else {
         if (!persistWorkspace(clearDraftTarget(latest))) return;
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         targetProbe = { kind: "unavailable", reason: result.reason };
       }
       emit();
@@ -596,6 +710,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     }
     if (existing) clearWarningsForSession(existing.sessionId);
     resetComposerApply();
+    resetChatOverlayState();
     cancelProbe();
     cancelActiveRequest({ silent: true });
     if (deps.isManagerOpen()) deps.closeManager();
@@ -603,6 +718,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     returnFocus = input.returnFocus;
     targetProbe = { kind: "idle" };
     panel = reducePanel(panel, { type: "draftWorkspaceOpen", workspace: session });
+    chatReader.bind(instanceId, chatId);
     emit();
     void probeTarget();
     return { ok: true };
@@ -619,6 +735,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (!existing) return { ok: false, reason: "not-found" };
 
     resetComposerApply();
+    resetChatOverlayState();
     cancelProbe();
     cancelActiveRequest();
     if (deps.isManagerOpen()) deps.closeManager();
@@ -628,6 +745,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     returnFocus = input.returnFocus;
     targetProbe = { kind: "idle" };
     panel = reducePanel(panel, { type: "draftWorkspaceOpen", workspace: rebound });
+    chatReader.bind(currentInstanceId, chatId);
     emit();
     void probeTarget();
     return { ok: true };
@@ -720,6 +838,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftTurn(ws, intent);
     if (!prepared.ok) {
+      if (prepared.code === "reauth-required") {
+        reauthReview = { kind: "pending", pendingAction: { kind: "turn", intent } };
+      }
       panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prepared.code) });
       emit();
       return false;
@@ -866,18 +987,22 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (err instanceof ApiError) {
       if (err.code === "target-stale") {
         targetProbe = { kind: "stale" };
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         return clearDraftTarget(ws);
       }
       if (err.code === "not-configured") {
         targetProbe = { kind: "not-configured" };
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         return clearDraftTarget(ws);
       }
       if (err.code === "no-llm" || err.code === "route") {
         targetProbe = { kind: "unavailable", reason: err.code };
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         return clearDraftTarget(ws);
       }
       if (err.code === "version-incompatible" || err.status === 404) {
         targetProbe = { kind: "incompatible" };
+        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
         return clearDraftTarget(ws);
       }
     }
@@ -938,6 +1063,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prep = projectDraftCheckPayload(ws);
     if (!prep.ok) {
+      if (prep.code === "reauth-required") {
+        reauthReview = { kind: "pending", pendingAction: { kind: "check" } };
+      }
       panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prep.code) });
       emit();
       return false;
@@ -1005,6 +1133,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prep = projectDraftRefinePayload(ws);
     if (!prep.ok) {
+      if (prep.code === "reauth-required") {
+        reauthReview = { kind: "pending", pendingAction: { kind: "refine" } };
+      }
       panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prep.code) });
       emit();
       return false;
@@ -1174,9 +1305,242 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       && writeSeq === token.writeSeq;
   }
 
+  function captureChatPreview(): DraftChatPreviewState {
+    const ws = panel.draftWorkspace;
+    if (!ws || !currentInstanceId || !isVisible()) return { kind: "closed" };
+    let live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
+    if (live.kind === "unavailable" && ws.scope.instanceId === currentInstanceId && ws.scope.chatId === boundChatId) {
+      chatReader.bind(currentInstanceId, ws.scope.chatId);
+      live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
+    }
+    if (live.kind === "unavailable") {
+      chatPreview = { kind: "unavailable", reason: live.reason };
+      emit();
+      return chatPreview;
+    }
+    if (live.kind === "empty") {
+      chatPreview = { kind: "empty", meta: live.meta };
+      emit();
+      return chatPreview;
+    }
+    chatSnapshotSeq += 1;
+    const snapshotId = `chat-snap-${chatSnapshotSeq}`;
+    const items: DraftChatPreviewItem[] = live.messages.map((msg) => ({
+      ...msg,
+      fragmentId: `chat-${++chatFragmentSeq}`,
+    }));
+    const selectedIds = items.filter((item) => !item.exceedsLimit).map((item) => item.fragmentId);
+    chatPreview = {
+      kind: "ready",
+      snapshotId,
+      scope: { ...ws.scope },
+      ...(ws.auth.target ? { target: { ...ws.auth.target } } : {}),
+      authVersion: ws.auth.version,
+      items,
+      selectedIds,
+      meta: live.meta,
+      hasNewerMessages: false,
+    };
+    emit();
+    return chatPreview;
+  }
+
+  function openChatPreview(): DraftChatPreviewState {
+    return captureChatPreview();
+  }
+
+  function refreshChatPreview(): DraftChatPreviewState {
+    return captureChatPreview();
+  }
+
+  function toggleChatPreviewItem(fragmentId: string): boolean {
+    if (chatPreview.kind !== "ready") return false;
+    const prevSelected = chatPreview.selectedIds;
+    const item = chatPreview.items.find((entry) => entry.fragmentId === fragmentId);
+    if (!item || item.exceedsLimit) return false;
+    const exists = prevSelected.includes(fragmentId);
+    const nextSelected = exists
+      ? prevSelected.filter((id) => id !== fragmentId)
+      : chatPreview.items
+          .map((entry) => entry.fragmentId)
+          .filter((id) => id === fragmentId || prevSelected.includes(id));
+    chatPreview = { ...chatPreview, selectedIds: nextSelected };
+    emit();
+    return true;
+  }
+
+  function setChatPreviewSelection(selectedIds: readonly string[]): boolean {
+    if (chatPreview.kind !== "ready") return false;
+    const allow = new Set(selectedIds);
+    const nextSelected = chatPreview.items
+      .filter((entry) => !entry.exceedsLimit && allow.has(entry.fragmentId))
+      .map((entry) => entry.fragmentId);
+    chatPreview = { ...chatPreview, selectedIds: nextSelected };
+    emit();
+    return true;
+  }
+
+  function cancelChatPreview(): void {
+    if (chatPreview.kind === "closed") return;
+    chatPreview = { kind: "closed" };
+    emit();
+  }
+
+  function sameTarget(a: DraftTarget | undefined, b: DraftTarget | undefined): boolean {
+    return !!a && !!b
+      && a.provider === b.provider
+      && a.model === b.model
+      && a.bindingVersion === b.bindingVersion;
+  }
+
+  function settleRevokedSession(revoked: { readonly session: DraftWorkspaceSession; readonly shouldAbortInFlight: boolean }): boolean {
+    const prevKind = activeRequest?.kind;
+    const hadActive = activeRequest !== undefined;
+    // Persist incremented authVersion and clear activeRequest BEFORE calling requests.invalidate() / abort.
+    activeRequest = undefined;
+    elapsedSeconds = 0;
+    snapshotCache = undefined;
+    const persisted = persistWorkspace(revoked.session);
+    if (hadActive || revoked.shouldAbortInFlight) {
+      requests.invalidate();
+      if (prevKind === "check" || prevKind === "refine") {
+        panel = { ...reducePanel(panel, { type: "requestCancel" }), request: null };
+      } else {
+        panel = reducePanel(panel, { type: "draftSettled" });
+      }
+    }
+    return persisted;
+  }
+
+  function confirmChatPreview(): { readonly ok: true } | { readonly ok: false; readonly code: "invalid-input" | "input-limit" | "not-configured" | "target-stale" } {
+    const ws = panel.draftWorkspace;
+    if (!ws || !currentInstanceId || !isVisible() || chatPreview.kind !== "ready") {
+      return { ok: false, code: "invalid-input" };
+    }
+    if (targetProbe.kind !== "ready" || !ws.auth.target) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("not-configured") });
+      emit();
+      return { ok: false, code: "not-configured" };
+    }
+    if (chatPreview.scope.instanceId !== ws.scope.instanceId
+      || chatPreview.scope.chatId !== ws.scope.chatId
+      || chatPreview.scope.entryGeneration !== ws.scope.entryGeneration
+      || chatPreview.authVersion !== ws.auth.version
+      || !sameTarget(chatPreview.target, ws.auth.target)) {
+      chatPreview = { kind: "closed" };
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("target-stale") });
+      emit();
+      return { ok: false, code: "target-stale" };
+    }
+    const chosen = new Set(chatPreview.selectedIds);
+    const selected = chatPreview.items.filter((item) => chosen.has(item.fragmentId));
+    if (selected.length === 0) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("invalid-input") });
+      emit();
+      return { ok: false, code: "invalid-input" };
+    }
+    if (selected.some((item) => item.exceedsLimit)) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("input-limit") });
+      emit();
+      return { ok: false, code: "input-limit" };
+    }
+
+    const hadOldFragments = ws.auth.chatFragments.length > 0;
+    const revoked = hadOldFragments ? revokeDraftAuthorization(ws, { revokeAllChat: true }) : undefined;
+    const baseWs = revoked ? revoked.session : ws;
+    const authRes = authorizeChatFragments(baseWs, {
+      scope: baseWs.scope,
+      snapshotId: chatPreview.snapshotId,
+      target: baseWs.auth.target,
+      fragments: selected.map((item) => ({ id: item.fragmentId, role: item.role, text: item.text })),
+    });
+    if (!authRes.ok) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(authRes.code) });
+      emit();
+      return authRes;
+    }
+    // Validate budget fit before revoking old references or aborting in-flight.
+    const nextStore = putWorkspace(store, authRes.session);
+    if (!nextStore.ok) {
+      panel = reducePanel(panel, { type: "error", errorKey: "ai.draft.pageBudgetExceeded" });
+      emit();
+      return { ok: false, code: "input-limit" };
+    }
+    if (revoked) {
+      settleRevokedSession(revoked);
+    }
+    store = nextStore.store;
+    panel = reducePanel(panel, { type: "draftWorkspaceSync", workspace: authRes.session });
+    chatPreview = { kind: "closed" };
+    chatRevokedNotice = false;
+    reauthReview = needsBodyReauthorization(authRes.session) ? { kind: "pending" } : { kind: "idle" };
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return { ok: true };
+  }
+
+  function revokeChatReferences(removeSourceIds?: readonly string[]): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws) return false;
+    const revoked = revokeDraftAuthorization(
+      ws,
+      removeSourceIds && removeSourceIds.length > 0 ? { removeSourceIds } : { revokeAllChat: true },
+    );
+    resetComposerApply();
+    settleRevokedSession(revoked);
+    chatPreview = { kind: "closed" };
+    chatRevokedNotice = true;
+    reauthReview = needsBodyReauthorization(revoked.session) ? { kind: "pending" } : { kind: "idle" };
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function dismissChatRevokedNotice(): void {
+    if (!chatRevokedNotice) return;
+    chatRevokedNotice = false;
+    emit();
+  }
+
+  function openReauthReview(pendingAction?: DraftReauthPendingAction): void {
+    reauthReview = { kind: "pending", ...(pendingAction ? { pendingAction } : {}) };
+    emit();
+  }
+
+  function cancelBodyReauthorization(): void {
+    if (reauthReview.kind === "idle") return;
+    reauthReview = { kind: "idle" };
+    emit();
+  }
+
+  async function confirmBodyReauthorization(opts: { executePending?: boolean } = {}): Promise<boolean> {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest || targetProbe.kind !== "ready" || !ws.auth.target || !ws.body.trim()) {
+      return false;
+    }
+    const res = reauthorizeDraftBody(ws, ws.body, ws.auth.target);
+    if (!res.ok) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(res.code) });
+      emit();
+      return false;
+    }
+    const pending = reauthReview.kind === "pending" ? reauthReview.pendingAction : undefined;
+    if (!persistWorkspace(res.session)) return false;
+    reauthReview = { kind: "idle" };
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    if (opts.executePending && pending) {
+      if (pending.kind === "turn") return submitTurn(pending.intent);
+      if (pending.kind === "check") return runDraftCheck();
+      if (pending.kind === "refine") return runDraftRefine();
+    }
+    return true;
+  }
+
   function clearAppliedSession(token: WriteToken): void {
     if (!isWriteTokenAlive(token)) return;
     resetComposerApply();
+    resetChatOverlayState();
     cancelProbe();
     cancelActiveRequest({ silent: true });
     clearWarningsForSession(token.sessionId);
@@ -1420,6 +1784,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     cancelProbe();
     cancelActiveRequest({ silent: true });
     resetComposerApply();
+    resetChatOverlayState();
     clearWarningsForSession(sessionId);
     store = abandonWorkspace(store, { instanceId, chatId });
     const focusCb = returnFocus;
@@ -1444,6 +1809,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     cancelCopyTimer = undefined;
     cancelProbe();
     cancelActiveRequest();
+    offChatReader();
+    chatReader.dispose();
     offManager();
   }
 
@@ -1485,6 +1852,17 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     requestApplyToComposer,
     confirmComposerApply,
     cancelComposerApply,
+    openChatPreview,
+    refreshChatPreview,
+    toggleChatPreviewItem,
+    setChatPreviewSelection,
+    cancelChatPreview,
+    confirmChatPreview,
+    revokeChatReferences,
+    dismissChatRevokedNotice,
+    openReauthReview,
+    cancelBodyReauthorization,
+    confirmBodyReauthorization,
     searchSources,
     cancelActiveRequest,
     copyBody,

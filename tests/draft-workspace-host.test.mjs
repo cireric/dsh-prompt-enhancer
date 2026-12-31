@@ -1237,3 +1237,516 @@ test("10 React ref 写后未同步重渲染（无 readAfter）返回 unconfirmed
   assert.equal(host.getSnapshot().composerApply.kind, "idle");
   host.dispose();
 });
+
+// ── Ticket 09: 可预览聊天引用、防混入、撤回与重授权 ────────────────────────────
+
+function makeTicket09Harness(sessions, overrides = {}) {
+  const listeners = new Map();
+  let svcActive = overrides.svcActive ?? true;
+  const svcListeners = new Set();
+  const calls = { target: [], turn: [], check: [], refine: [], search: [], confirm: [], clipboard: [], closeManager: 0 };
+  let managerOpen = false;
+  const managerListeners = new Set();
+  let fakeService = {
+    binding(sessionId) {
+      if (overrides.throwOnBinding?.(sessionId)) throw new Error("no permission");
+      return {
+        target(name) {
+          if (name !== "chat") throw new Error("bad target");
+          return {
+            getSnapshot() {
+              if (overrides.throwOnGet?.(sessionId)) throw new Error("get failed");
+              return sessions.get(sessionId);
+            },
+            subscribe(listener) {
+              if (overrides.throwOnSubscribe?.(sessionId)) throw new Error("sub failed");
+              let set = listeners.get(sessionId);
+              if (!set) {
+                set = new Set();
+                listeners.set(sessionId, set);
+              }
+              set.add(listener);
+              return () => {
+                if (!overrides.ignoreUnsubscribe) set.delete(listener);
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+  const host = createDraftWorkspaceHost({
+    getDraftTarget: overrides.getDraftTarget ?? (async (signal) => {
+      calls.target.push({ signal });
+      return { status: "ready", target: TARGET_1 };
+    }),
+    draftTurn: overrides.draftTurn ?? (async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      return makeDraftResult();
+    }),
+    draftCheck: overrides.draftCheck ?? (async (payload, signal) => {
+      calls.check.push({ payload, signal });
+      return { findings: [] };
+    }),
+    draftRefine: overrides.draftRefine ?? (async (payload, signal) => {
+      calls.refine.push({ payload, signal });
+      return { title: "标题", tags: [], summary: "摘要", body: payload.body };
+    }),
+    searchDraft: overrides.searchDraft ?? (async (query, signal) => {
+      calls.search.push({ query, signal });
+      return { status: "empty" };
+    }),
+    confirm: overrides.confirm ?? (async (input) => {
+      calls.confirm.push(input);
+      return true;
+    }),
+    writeClipboard: async (text) => { calls.clipboard.push(text); },
+    closeManager: () => {
+      calls.closeManager += 1;
+      managerOpen = false;
+      for (const l of [...managerListeners]) l(false);
+    },
+    subscribeManagerOpen: (listener) => {
+      managerListeners.add(listener);
+      return () => managerListeners.delete(listener);
+    },
+    isManagerOpen: () => managerOpen,
+    getUiConversation: () => (svcActive ? fakeService : null),
+    subscribeUiConversation: (fn) => {
+      svcListeners.add(fn);
+      return () => svcListeners.delete(fn);
+    },
+  });
+  return {
+    host,
+    calls,
+    emitChat(sessionId) {
+      for (const fn of [...(listeners.get(sessionId) ?? [])]) fn();
+    },
+    setServiceActive(active) {
+      svcActive = active;
+      for (const fn of [...svcListeners]) fn();
+    },
+    setServiceActiveSilently(active) {
+      svcActive = active;
+    },
+    replaceServiceSilently(nextService) {
+      fakeService = nextService;
+      svcActive = true;
+    },
+  };
+}
+
+test("09 默认关闭、预览未确认、取消、排除单条、超限不截断、未就绪禁确认及载荷 1:1 一致", async () => {
+  const overLimit = "X".repeat(4005);
+  const sessions = new Map([
+    ["chat-a", {
+      legacy: {
+        nodes: [
+          { kind: "user", seq: 1, content: [{ type: "text", text: "KEEP_U1" }] },
+          { kind: "assistant", seq: 2, blocks: [{ kind: "reasoning", text: "HIDDEN_R" }, { kind: "text", text: "DROP_A1" }] },
+          { kind: "user", seq: 3, content: [{ type: "text", text: overLimit }] },
+        ],
+      },
+    }],
+  ]);
+  let targetReady = false;
+  const { host, calls } = makeTicket09Harness(sessions, {
+    getDraftTarget: async () => (targetReady ? { status: "ready", target: TARGET_1 } : { status: "not-configured" }),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结重点" });
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+
+  // 打开预览：未确认前不授权、不发请求；超限项默认不选且禁选，保留原文长度
+  const preview = host.openChatPreview();
+  assert.equal(preview.kind, "ready");
+  assert.equal(preview.items.length, 3);
+  assert.equal(preview.items[2].exceedsLimit, true);
+  assert.equal(preview.items[2].text.length, 4005);
+  assert.equal(preview.selectedIds.length, 2);
+  assert.equal(host.toggleChatPreviewItem(preview.items[2].fragmentId), false);
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+
+  // 接收方未就绪时禁止确认
+  assert.deepEqual(host.confirmChatPreview(), { ok: false, code: "not-configured" });
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+
+  // 取消预览不泄露
+  host.cancelChatPreview();
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+
+  // 就绪后重新预览、排除 assistant 条目并确认
+  targetReady = true;
+  await host.probeTarget();
+  const preview2 = host.openChatPreview();
+  assert.equal(host.toggleChatPreviewItem(preview2.items[1].fragmentId), true);
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+  assert.deepEqual(
+    host.getSnapshot().workspace.auth.chatFragments.map((f) => [f.role, f.text]),
+    [["user", "KEEP_U1"]],
+  );
+
+  // 实际发送载荷 1:1 吻合预览选区，不含 DROP_A1 / HIDDEN_R / overLimit
+  await host.submitTurn({ action: "start", mode: "direct" });
+  assert.equal(calls.turn.length, 1);
+  const sentChat = calls.turn[0].payload.input.chat;
+  assert.deepEqual(sentChat.map((c) => [c.role, c.text]), [["user", "KEEP_U1"]]);
+  const serialized = JSON.stringify(calls.turn[0].payload);
+  assert.equal(serialized.includes("DROP_A1"), false);
+  assert.equal(serialized.includes("HIDDEN_R"), false);
+  assert.equal(serialized.includes(overLimit), false);
+
+  // 独立关键词搜索只发 query
+  host.editWorkspace({ type: "query", value: "independent keyword" });
+  await host.searchSources();
+  assert.deepEqual(calls.search.map((c) => c.query), ["independent keyword"]);
+  host.dispose();
+});
+
+test("09 新增消息不自动混入预览或已授权片段；刷新重捕后取消不泄露；服务消失与 A→B 隔离", async () => {
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "MSG_A1" }] }] } }],
+    ["chat-b", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "MSG_B1" }] }] } }],
+  ]);
+  const { host, calls, emitChat, setServiceActive } = makeTicket09Harness(sessions, { ignoreUnsubscribe: true });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "整理" });
+  await host.probeTarget();
+
+  // 打开预览后新增消息：不自动混入 items 或 selectedIds，仅提示 hasNewerMessages
+  const p1 = host.openChatPreview();
+  assert.equal(p1.hasNewerMessages, false);
+  sessions.set("chat-a", {
+    legacy: {
+      nodes: [
+        { kind: "user", seq: 1, content: [{ type: "text", text: "MSG_A1" }] },
+        { kind: "user", seq: 2, content: [{ type: "text", text: "NEW_MSG_LATE" }] },
+      ],
+    },
+  });
+  emitChat("chat-a");
+  const afterNew = host.getSnapshot().chatPreview;
+  assert.equal(afterNew.kind, "ready");
+  assert.equal(afterNew.hasNewerMessages, true);
+  assert.equal(afterNew.items.length, 1);
+  assert.equal(afterNew.items[0].text, "MSG_A1");
+
+  // 确认仅包含 MSG_A1
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.deepEqual(host.getSnapshot().workspace.auth.chatFragments.map((f) => f.text), ["MSG_A1"]);
+
+  // 刷新选择看到新消息，但取消刷新不改变原授权
+  const refreshed = host.refreshChatPreview();
+  assert.equal(refreshed.kind, "ready");
+  assert.equal(refreshed.items.length, 2);
+  host.cancelChatPreview();
+  assert.deepEqual(host.getSnapshot().workspace.auth.chatFragments.map((f) => f.text), ["MSG_A1"]);
+
+  // 切到 B 后，A 的迟到通知不得影响 B；服务消失立即呈 unavailable
+  host.bindEntry("chat-b", 2);
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+  await host.startNewWorkspace({ chatId: "chat-b", entryGeneration: 2, composerDraft: "B 整理" });
+  const pB = host.openChatPreview();
+  assert.deepEqual(pB.items.map((i) => i.text), ["MSG_B1"]);
+  emitChat("chat-a");
+  assert.deepEqual(host.getSnapshot().chatPreview.items.map((i) => i.text), ["MSG_B1"]);
+  setServiceActive(false);
+  assert.deepEqual(host.getSnapshot().chatPreview, { kind: "unavailable", reason: "no-service" });
+  assert.equal(calls.turn.length, 0);
+  host.dispose();
+});
+
+test("09 在途撤回先升 authVersion 再 abort；撤回后拒绝重授权零发送、确认重授权仅发可见正文不复活旧引用", async () => {
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "SENSITIVE_CHAT" }] }] } }],
+  ]);
+  let resolveTurn;
+  let capturedSignal;
+  const { host, calls } = makeTicket09Harness(sessions, {
+    draftTurn: async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      capturedSignal = signal;
+      if (resolveTurn) {
+        return new Promise((resolve) => { resolveTurn = resolve; });
+      }
+      return {
+        kind: "draft",
+        brief: {
+          goal: "总结",
+          stage: "execute",
+          deliverable: "提示词",
+          items: [{ kind: "quote", quote: "SENSITIVE_CHAT", text: "引用", sourceIds: [payload.input.chat[0].id] }],
+        },
+        body: "派生初稿正文",
+        assumptions: [],
+      };
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "根据对话起草" });
+  await host.probeTarget();
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+
+  // 第一次生成带派生标记的稿件
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  assert.equal(host.getSnapshot().workspace.body, "派生初稿正文");
+
+  // 发起在途改写后立即撤回引用 → 先升 authVersion 再 abort，迟到响应不得落盘
+  host.editWorkspace({ type: "feedback", value: "精简一下" });
+  const versionBeforeRevoke = host.getSnapshot().workspace.auth.version;
+  resolveTurn = () => {};
+  const inFlight = host.submitTurn({ action: "revise", mode: "smart" });
+  assert.equal(host.revokeChatReferences(), true);
+  assert.ok(host.getSnapshot().workspace.auth.version > versionBeforeRevoke);
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(host.getSnapshot().chatRevokedNotice, true);
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  resolveTurn(makeDraftResult("迟到脏稿"));
+  resolveTurn = undefined;
+  assert.equal(await inFlight, false);
+  assert.equal(host.getSnapshot().workspace.body, "派生初稿正文");
+
+  // 拒绝重授权 → 零发送，手改稿保留
+  host.editWorkspace({ type: "body", value: "手改后的可见文本" });
+  host.cancelBodyReauthorization();
+  assert.equal(host.getSnapshot().reauthReview.kind, "idle");
+  assert.equal(host.getSnapshot().workspace.body, "手改后的可见文本");
+
+  // 未重授权时 check / refine / regenerate / retry 全部拦截零发送并打开重授权复核
+  const turnsBefore = calls.turn.length;
+  assert.equal(await host.runDraftCheck(), false);
+  assert.equal(calls.check.length, 0);
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  host.cancelBodyReauthorization();
+  assert.equal(await host.runDraftRefine(), false);
+  assert.equal(calls.refine.length, 0);
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  host.cancelBodyReauthorization();
+  assert.equal(await host.retryLastTurn(), false);
+  assert.equal(calls.turn.length, turnsBefore);
+
+  // 确认仅授权当前可见文本并继续增强 → 仅发手改稿，绝不附带旧 chatFragments
+  assert.equal(await host.runDraftRefine(), false);
+  assert.equal(await host.confirmBodyReauthorization({ executePending: true }), true);
+  assert.equal(calls.refine.length, 1);
+  assert.equal(calls.refine[0].payload.body, "手改后的可见文本");
+  assert.equal(host.getSnapshot().workspace.auth.chatFragments.length, 0);
+  assert.equal(JSON.stringify(calls.refine[0].payload).includes("SENSITIVE_CHAT"), false);
+  host.dispose();
+});
+
+test("09 单条移除、切聊后旧预览失效及模型建议不进入 confirmed 列表", async () => {
+  const { projectBriefSummary } = await import("../src/client/utils/draft-exploration-view.ts");
+  const sessions = new Map([
+    ["chat-a", {
+      legacy: {
+        nodes: [
+          { kind: "user", seq: 1, content: [{ type: "text", text: "USER_KEEP" }] },
+          { kind: "assistant", seq: 2, blocks: [{ kind: "text", text: "ASST_DROP_SUGGESTION" }] },
+        ],
+      },
+    }],
+  ]);
+  const { host } = makeTicket09Harness(sessions, {
+    draftTurn: async (payload) => ({
+      kind: "draft",
+      brief: {
+        goal: "总结",
+        stage: "execute",
+        deliverable: "提示词",
+        items: [{ kind: "suggestion", text: "ASST_DROP_SUGGESTION", sourceIds: [payload.input.chat[1].id] }],
+      },
+      body: "正文",
+      assumptions: [],
+    }),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
+  await host.probeTarget();
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+
+  // 已引用对话与模型建议均不得出现在 confirmed 中
+  const summary = projectBriefSummary(host.getSnapshot().workspace, host.getSnapshot().warnings);
+  assert.equal(summary.confirmed.length, 0);
+
+  // 单条排除 assistant 片段后，仅保留 user 片段
+  const asstId = host.getSnapshot().workspace.auth.chatFragments[1].id;
+  assert.equal(host.revokeChatReferences([asstId]), true);
+  assert.deepEqual(host.getSnapshot().workspace.auth.chatFragments.map((f) => f.text), ["USER_KEEP"]);
+  // 撤回后旧摘要已失效，且提示需要重授权
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  assert.equal(host.getSnapshot().workspace.briefTainted, true);
+  host.dispose();
+});
+
+test("09 评审回归：预览期切换 receiver/重挂关闭预览并报错；重新确认不吞 reauthReview；check 在途撤回清 panel.request", async () => {
+  const sessions = new Map([
+    ["chat-a", {
+      legacy: {
+        nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "CTX_R" }] }],
+      },
+    }],
+  ]);
+  let probeTargetVal = TARGET_1;
+  let resolveCheck;
+  let checkSignal;
+  const { host } = makeTicket09Harness(sessions, {
+    getDraftTarget: async () => ({ status: "ready", target: probeTargetVal }),
+    draftTurn: async (payload) => ({
+      kind: "draft",
+      brief: {
+        goal: "总结",
+        stage: "execute",
+        deliverable: "提示词",
+        items: [{ kind: "quote", quote: "CTX_R", text: "引用", sourceIds: payload.input.chat ? [payload.input.chat[0].id] : ["idea"] }],
+      },
+      body: "派生稿",
+      assumptions: [],
+    }),
+    draftCheck: async (_payload, signal) => {
+      checkSignal = signal;
+      return new Promise((resolve) => { resolveCheck = resolve; });
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
+  await host.probeTarget();
+
+  // 1) 预览期切换 receiver（同名不同 bindingVersion）→ 预览自动关闭，confirmChatPreview 拒绝且报错可见
+  const p1 = host.openChatPreview();
+  assert.equal(p1.kind, "ready");
+  assert.deepEqual(p1.target, TARGET_1);
+  probeTargetVal = TARGET_2;
+  await host.probeTarget();
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+  assert.deepEqual(host.confirmChatPreview(), { ok: false, code: "invalid-input" });
+
+  // 2) 同聊天重挂关闭旧预览
+  assert.equal(host.openChatPreview().kind, "ready");
+  host.bindEntry("chat-a", 2);
+  assert.equal(host.getSnapshot().chatPreview.kind, "closed");
+
+  // 3) 授权并生成派生稿 → check 在途撤回：先升 authVersion、abort check、清理 panel.request
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  const verBefore = host.getSnapshot().workspace.auth.version;
+  const inFlightCheck = host.runDraftCheck();
+  assert.equal(host.getSnapshot().panel.request?.trip?.operation, "check");
+  assert.equal(host.revokeChatReferences(), true);
+  assert.ok(host.getSnapshot().workspace.auth.version > verBefore);
+  assert.equal(checkSignal.aborted, true);
+  assert.equal(host.getSnapshot().panel.request, null, "check 撤回后应清理 panel.request");
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  resolveCheck({ findings: [] });
+  assert.equal(await inFlightCheck, false);
+
+  // 4) 仍需重授权时重新确认新聊天片段，不得静默关闭 reauthReview
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  host.dispose();
+});
+
+test("09 评审回归：revokeDraftAuthorization 当 undo.previousBriefSourceIds 命中被移除片段时同时失效 previousResult.basisValid", async () => {
+  const {
+    createDraftWorkspace, authorizeChatFragments, prepareDraftTurn, commitDraftTurn,
+    editDraftWorkspace, revokeDraftAuthorization,
+  } = await import("../src/client/utils/draft-session.ts");
+  let ws = createDraftWorkspace({ instanceId: "i1", chatId: "c1", entryGeneration: 1 }, "写报告", { target: TARGET_1 });
+  const briefWithChat = {
+    goal: "总结",
+    stage: "execute",
+    deliverable: "报告",
+    items: [{ kind: "quote", quote: "SECRET_U", text: "引用", sourceIds: ["chat-u1"] }],
+  };
+  ws = authorizeChatFragments(ws, {
+    scope: ws.scope,
+    snapshotId: "snap-u1",
+    target: TARGET_1,
+    fragments: [{ id: "chat-u1", role: "user", text: "SECRET_U" }],
+  }).session;
+  const p1 = prepareDraftTurn(ws, { action: "start", mode: "direct" });
+  ws = commitDraftTurn(p1.session, p1.guard, { kind: "draft", brief: briefWithChat, body: "v1", assumptions: [] }).session;
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "精简" });
+  const p2 = prepareDraftTurn(ws, { action: "revise", mode: "direct" });
+  ws = commitDraftTurn(p2.session, p2.guard, { kind: "draft", brief: { goal: "精简", stage: "execute", deliverable: "报告", items: [] }, body: "v2", assumptions: [] }).session;
+  // 模拟 previousResult 本身无 taintedSourceIds 但 previousBriefSourceIds 引用了 chat-u1
+  ws = {
+    ...ws,
+    undo: { ...ws.undo, previousResult: { ...ws.undo.previousResult, taintedSourceIds: [] } },
+  };
+  const revoked = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-u1"] }).session;
+  assert.equal(revoked.undo.previousResult.basisValid, false);
+});
+
+test("09 预览恢复回归：晚注入或首次 binding 瞬态失败后点击预览/刷新可恢复；归属不匹配或服务卸载不误恢复", async () => {
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "RECOVERED_MSG" }] }] } }],
+    ["chat-b", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "OTHER_CHAT_MSG" }] }] } }],
+  ]);
+
+  // 1) 服务晚注入（未发 subscribeUiConversation 通知）：首次预览不可用，服务出现后点击预览/刷新可恢复
+  const lateSvc = makeTicket09Harness(sessions, { svcActive: false });
+  lateSvc.host.activateInstance();
+  lateSvc.host.bindEntry("chat-a", 1);
+  await lateSvc.host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
+  assert.deepEqual(lateSvc.host.openChatPreview(), { kind: "unavailable", reason: "no-service" });
+  lateSvc.setServiceActiveSilently(true);
+  const recoveredLate = lateSvc.host.refreshChatPreview();
+  assert.equal(recoveredLate.kind, "ready");
+  assert.deepEqual(recoveredLate.items.map((i) => i.text), ["RECOVERED_MSG"]);
+  // 服务再次卸载后不得误恢复或保留旧快照
+  lateSvc.setServiceActive(false);
+  assert.deepEqual(lateSvc.host.openChatPreview(), { kind: "unavailable", reason: "no-service" });
+  lateSvc.host.dispose();
+
+  // 2) 首次 binding() 瞬态抛错，恢复后点击预览/刷新可重试成功
+  let shouldThrow = true;
+  const transient = makeTicket09Harness(sessions, {
+    throwOnBinding: () => shouldThrow,
+  });
+  transient.host.activateInstance();
+  transient.host.bindEntry("chat-a", 1);
+  await transient.host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
+  assert.deepEqual(transient.host.openChatPreview(), { kind: "unavailable", reason: "binding-error" });
+  shouldThrow = false;
+  const recoveredTransient = transient.host.refreshChatPreview();
+  assert.equal(recoveredTransient.kind, "ready");
+  assert.deepEqual(recoveredTransient.items.map((i) => i.text), ["RECOVERED_MSG"]);
+  transient.host.dispose();
+
+  // 3) 负样本：ws.scope.chatId !== boundChatId 时，不得因瞬态重绑逻辑跨会话恢复
+  const mismatch = makeTicket09Harness(sessions);
+  mismatch.host.activateInstance();
+  mismatch.host.bindEntry("chat-b", 1);
+  await mismatch.host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "A" });
+  mismatch.replaceServiceSilently({
+    binding(id) {
+      return {
+        target() {
+          return {
+            getSnapshot: () => sessions.get(id),
+            subscribe: () => () => {},
+          };
+        },
+      };
+    },
+  });
+  assert.deepEqual(mismatch.host.openChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
+  assert.deepEqual(mismatch.host.refreshChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
+  mismatch.host.dispose();
+});

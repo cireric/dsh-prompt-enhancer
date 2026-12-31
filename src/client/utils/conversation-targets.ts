@@ -42,15 +42,26 @@ export interface UiConversationService {
 }
 
 let uiConversationRef: UiConversationService | null = null;
+const uiConversationListeners = new Set<() => void>();
 
 /** apply 阶段注入宿主 uiConversation 服务（不存在时传 null，功能静默降级）。 */
 export function setUiConversation(svc: UiConversationService | null): void {
+  if (uiConversationRef === svc) return;
   uiConversationRef = svc;
+  for (const listener of [...uiConversationListeners]) listener();
 }
 
 /** 取缓存的 uiConversation 服务（未注入或宿主缺失时为 null）。 */
 export function getUiConversation(): UiConversationService | null {
   return uiConversationRef;
+}
+
+/** 订阅 uiConversation 服务引用的变化（卸载/切换时立即通知调用方清理快照）。 */
+export function subscribeUiConversation(listener: () => void): () => void {
+  uiConversationListeners.add(listener);
+  return () => {
+    uiConversationListeners.delete(listener);
+  };
 }
 
 /**

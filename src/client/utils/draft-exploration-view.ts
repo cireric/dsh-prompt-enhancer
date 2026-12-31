@@ -8,6 +8,7 @@ import type { ConstraintWarning } from "../../draft-constraints.ts";
 import type { DraftBrief, DraftCorrection } from "../../types.ts";
 import {
   inspectDraftConflicts,
+  needsBodyReauthorization,
   type DraftConflictReport,
   type DraftReviewItem,
   type DraftSourceRecord,
@@ -462,19 +463,7 @@ export function projectOldDraftDiff(ws: DraftWorkspaceSession): OldDraftDiffProj
   const conflicts: DraftConflictReport = result
     ? inspectDraftConflicts(ws, result.modelBody)
     : { hardConflicts: [], reviewNeeded: [] };
-  const reauthRequired = (() => {
-    if (!result || result.taintedSourceIds.length === 0) return false;
-    const revoked = new Set(ws.auth.revokedSourceIds);
-    if (!result.taintedSourceIds.some((id) => revoked.has(id))) return false;
-    const target = ws.auth.target;
-    const reauth = result.reauthorizedFor;
-    if (!target || !reauth) return true;
-    return reauth.body !== result.modelBody
-      || reauth.authVersion !== ws.auth.version
-      || reauth.target.provider !== target.provider
-      || reauth.target.model !== target.model
-      || reauth.target.bindingVersion !== target.bindingVersion;
-  })();
+  const reauthRequired = result !== undefined && needsBodyReauthorization(ws, result.modelBody);
   const supersededItems = ws.evidence.filter((ev) => ev.status === "superseded");
   const needsReviewItems = ws.evidence.filter((ev) => ev.status === "needs-review");
   const newCorrections = ws.evidence.filter((ev) => ev.origin === "correction" && ev.status === "active");

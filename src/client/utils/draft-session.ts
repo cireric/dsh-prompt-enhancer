@@ -251,6 +251,7 @@ export interface DraftResultRecord {
   readonly toVerify: readonly string[];
   readonly requirementsRevision: number;
   readonly taintedSourceIds: readonly string[];
+  readonly generatedTarget?: DraftTarget;
   readonly reauthorizedFor?: { readonly body: string; readonly target: DraftTarget; readonly authVersion: number };
   readonly basisValid: boolean;
 }
@@ -278,6 +279,7 @@ export type DraftTurnIntent =
 
 export interface DraftAuthorization {
   readonly target?: DraftTarget;
+  readonly chatAuthorizedTarget?: DraftTarget;
   readonly chatSnapshotId?: string;
   readonly chatFragments: readonly DraftChatFragment[];
   readonly revokedSourceIds: readonly string[];
@@ -990,10 +992,7 @@ function targetsEqual(a: DraftTarget | undefined, b: DraftTarget | undefined): b
 
 export function adoptOldDraft(session: DraftWorkspaceSession): { ok: true; session: DraftWorkspaceSession } | { ok: false; code: "hard-conflict" | "no-draft" | "reauth-required" } {
   if (!session.result) return { ok: false, code: "no-draft" };
-  const tainted = session.auth.target
-    ? hasUnreauthorizedTaint(session, session.auth.target, session.result.modelBody)
-    : session.result.taintedSourceIds.some((id) => session.auth.revokedSourceIds.includes(id));
-  if (tainted) return { ok: false, code: "reauth-required" };
+  if (needsBodyReauthorization(session, session.result.modelBody)) return { ok: false, code: "reauth-required" };
   const report = inspectDraftConflicts(session, session.result.modelBody);
   if (report.hardConflicts.length > 0) return { ok: false, code: "hard-conflict" };
   return {
@@ -1014,7 +1013,8 @@ function hasUnreauthorizedTaint(session: DraftWorkspaceSession, target: DraftTar
   if (!result || result.taintedSourceIds.length === 0) return false;
   const revoked = new Set(session.auth.revokedSourceIds);
   const hitRevoked = result.taintedSourceIds.some((id) => revoked.has(id));
-  if (!hitRevoked) return false;
+  const receiverChanged = !!result.generatedTarget && !targetsEqual(result.generatedTarget, target);
+  if (!hitRevoked && !receiverChanged) return false;
   const reauth = result.reauthorizedFor;
   return !reauth
     || reauth.body !== body
@@ -1022,6 +1022,13 @@ function hasUnreauthorizedTaint(session: DraftWorkspaceSession, target: DraftTar
     || reauth.target.provider !== target.provider
     || reauth.target.model !== target.model
     || reauth.target.bindingVersion !== target.bindingVersion;
+}
+
+export function needsBodyReauthorization(session: DraftWorkspaceSession, body = session.body): boolean {
+  const result = session.result;
+  if (!result || result.taintedSourceIds.length === 0) return false;
+  if (session.auth.target) return hasUnreauthorizedTaint(session, session.auth.target, body);
+  return result.taintedSourceIds.some((id) => session.auth.revokedSourceIds.includes(id));
 }
 
 function hasRevocableOrDerivedContent(session: DraftWorkspaceSession): boolean {
@@ -1046,6 +1053,7 @@ function buildResultRecord(
   result: Extract<DraftTurnResult, { kind: "draft" }>,
   requirementsRevision: number,
   taintedSourceIds: readonly string[],
+  generatedTarget?: DraftTarget,
 ): DraftResultRecord {
   return {
     generationId,
@@ -1057,6 +1065,7 @@ function buildResultRecord(
     toVerify: [...(result.toVerify ?? [])],
     requirementsRevision,
     taintedSourceIds: [...taintedSourceIds],
+    ...(generatedTarget ? { generatedTarget: { ...generatedTarget } } : {}),
     basisValid: true,
   };
 }
@@ -1067,6 +1076,9 @@ export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTu
   const target = session.auth.target;
   if (!target) return { ok: false, code: "not-configured" };
   if (isBlank(session.effectiveIdea)) return { ok: false, code: "invalid-input" };
+  if (session.auth.chatFragments.length > 0 && session.auth.chatAuthorizedTarget && !targetsEqual(session.auth.chatAuthorizedTarget, target)) {
+    return { ok: false, code: "reauth-required" };
+  }
   if ((intent.action === "revise" || intent.action === "explore" || intent.action === "regenerate")
     && hasUnreauthorizedTaint(session, target, session.body)) {
     return { ok: false, code: "reauth-required" };
@@ -1394,7 +1406,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
     }
     if (result.kind === "draft") {
       seq += 1;
-      const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint);
+      const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint, request.target);
       return { ok: true, session: toResultState(base, request, record, seq, { roundCount: 0, committedTurnIds: [] }) };
     }
     return { ok: false, code: "schema-mismatch" };
@@ -1459,7 +1471,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
 
     if (result.kind === "draft") {
       seq += 1;
-      const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint);
+      const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint, request.target);
       if (base.exploreGroup && base.result && base.body !== base.result.modelBody) {
         return {
           ok: true,
@@ -1647,7 +1659,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
       ...(pending ? { reviseGroupId: pending.groupId } : {}),
     });
     seq += 1;
-    const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint);
+    const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint, request.target);
     const exclusiveIds = pending ? [...new Set([...pending.evidenceIds, ...(base.reviseGroup?.evidenceIds ?? [])])] : [];
     const undo = base.result ? {
       previousResult: base.result,
@@ -1691,7 +1703,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
 
   if (request.action === "regenerate" && result.kind === "draft") {
     seq += 1;
-    const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint);
+    const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint, request.target);
     if (base.result && base.body !== base.result.modelBody) {
       return { ok: true, session: { ...base, pendingOverwrite: { candidate: record, from: "regenerate" }, nextSeq: seq } };
     }
@@ -2085,14 +2097,21 @@ export function authorizeDraftTarget(session: DraftWorkspaceSession, target: Dra
     && prev.model === target.model
     && prev.bindingVersion === target.bindingVersion;
   if (unchanged) return session;
+  const revokedSnapshotIds = session.auth.chatSnapshotId
+    ? [...new Set([...session.auth.revokedSnapshotIds, session.auth.chatSnapshotId])]
+    : session.auth.revokedSnapshotIds;
   return {
     ...session,
     auth: {
       ...session.auth,
       target: { ...target },
+      chatAuthorizedTarget: undefined,
+      chatSnapshotId: undefined,
+      chatFragments: [],
+      revokedSnapshotIds,
       version: session.auth.version + 1,
     },
-    // Switching receiver invalidates previous reauthorization & in-flight retry.
+    // Switching receiver invalidates previous chat authorization, reauthorization & in-flight retry.
     result: session.result ? { ...session.result, reauthorizedFor: undefined } : undefined,
     inFlight: undefined,
     lastFailure: undefined,
@@ -2102,11 +2121,18 @@ export function authorizeDraftTarget(session: DraftWorkspaceSession, target: Dra
 
 export function clearDraftTarget(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (session.auth.target === undefined) return session;
+  const revokedSnapshotIds = session.auth.chatSnapshotId
+    ? [...new Set([...session.auth.revokedSnapshotIds, session.auth.chatSnapshotId])]
+    : session.auth.revokedSnapshotIds;
   return {
     ...session,
     auth: {
       ...session.auth,
       target: undefined,
+      chatAuthorizedTarget: undefined,
+      chatSnapshotId: undefined,
+      chatFragments: [],
+      revokedSnapshotIds,
       version: session.auth.version + 1,
     },
     result: session.result ? { ...session.result, reauthorizedFor: undefined } : undefined,
@@ -2128,25 +2154,35 @@ export function rebindWorkspaceEntry(session: DraftWorkspaceSession, entryGenera
 
 export function authorizeChatFragments(
   session: DraftWorkspaceSession,
-  input: { readonly scope: DraftScope; readonly snapshotId: string; readonly fragments: readonly DraftChatFragment[] },
+  input: {
+    readonly scope: DraftScope;
+    readonly snapshotId: string;
+    readonly target?: DraftTarget;
+    readonly fragments: readonly DraftChatFragment[];
+  },
 ): { readonly ok: true; readonly session: DraftWorkspaceSession } | { readonly ok: false; readonly code: "target-stale" | "input-limit" } {
   if (input.scope.instanceId !== session.scope.instanceId
     || input.scope.chatId !== session.scope.chatId
     || input.scope.entryGeneration !== session.scope.entryGeneration) {
     return { ok: false, code: "target-stale" };
   }
-  if (!input.snapshotId.trim() || session.auth.revokedSnapshotIds.includes(input.snapshotId)) {
+  if (!input.snapshotId.trim() || session.auth.revokedSnapshotIds.includes(input.snapshotId) || input.fragments.length === 0) {
+    return { ok: false, code: "target-stale" };
+  }
+  if (input.target && !targetsEqual(session.auth.target, input.target)) {
     return { ok: false, code: "target-stale" };
   }
   if (input.fragments.some((f) => f.text.length > DRAFT_LIMITS.fragment || session.auth.revokedSourceIds.includes(f.id))) {
     return { ok: false, code: input.fragments.some((f) => f.text.length > DRAFT_LIMITS.fragment) ? "input-limit" : "target-stale" };
   }
+  const boundTarget = input.target ?? session.auth.target;
   return {
     ok: true,
     session: {
       ...session,
       auth: {
         ...session.auth,
+        ...(boundTarget ? { chatAuthorizedTarget: { ...boundTarget } } : {}),
         chatSnapshotId: input.snapshotId,
         chatFragments: input.fragments.map((f) => ({ ...f })),
         version: session.auth.version + 1,
@@ -2209,12 +2245,16 @@ export function revokeDraftAuthorization(
       reauthorizedFor: undefined,
     } : session.pendingOverwrite.candidate,
   } : undefined;
+  const undoPreviousHit = !!session.undo && (
+    session.undo.previousResult.taintedSourceIds.some((id) => removedIds.has(id))
+    || session.undo.previousBriefSourceIds.some((id) => removedIds.has(id))
+  );
   const nextUndo = session.undo ? {
     ...session.undo,
     taintedSourceIds: [...new Set([...session.undo.taintedSourceIds, ...removedIds])],
     previousResult: {
       ...session.undo.previousResult,
-      ...(session.undo.previousResult.taintedSourceIds.some((id) => removedIds.has(id)) ? { basisValid: false, reauthorizedFor: undefined } : {}),
+      ...(undoPreviousHit ? { basisValid: false, reauthorizedFor: undefined } : {}),
     },
   } : undefined;
   const nextChecked = session.checked ? {
@@ -2250,6 +2290,7 @@ export function revokeDraftAuthorization(
       } : {}),
       auth: {
         ...session.auth,
+        chatAuthorizedTarget: remainingChat.length > 0 ? session.auth.chatAuthorizedTarget : undefined,
         chatSnapshotId: remainingChat.length > 0 ? session.auth.chatSnapshotId : undefined,
         chatFragments: remainingChat,
         revokedSourceIds,
