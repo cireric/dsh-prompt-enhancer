@@ -20,7 +20,7 @@ import {
   useChatDraftWorkspace,
 } from "../utils/draft-workspace-host.ts";
 import {
-  applyCheckRevision, canUseCheckRevision, requestComposerApplication,
+  applyCheckRevision, canUseCheckRevision, requestComposerApplication, snapshotComposerInput,
   type ComposerApplication, type ComposerApplicationSource,
 } from "../utils/composer-application.ts";
 import { aiErrorKey, keepVariablesFor, missingVariables } from "../utils/ai-flow.ts";
@@ -107,6 +107,8 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
   const rootRef = React.useRef<HTMLDivElement | null>(null);
   const triggerRef = React.useRef<HTMLButtonElement | null>(null);
   const entryGenRef = React.useRef(0);
+  const latestInputRef = React.useRef(input);
+  latestInputRef.current = input;
   const [requests] = React.useState(() => createAIRequestLifecycle());
   const [elapsedSeconds, setElapsedSeconds] = React.useState(0);
   const aliveRef = React.useRef(true);
@@ -120,7 +122,10 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
       hideDraftWorkspace({ restoreFocus: false });
       return;
     }
-    bindDraftEntry(sessionId, gen);
+    bindDraftEntry(sessionId, gen, {
+      readState: () => latestInputRef.current,
+      actions: inputActions,
+    });
     return () => {
       unbindDraftEntry(sessionId, gen);
     };
@@ -248,6 +253,7 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
       chatId: sessionId,
       entryGeneration: entryGenRef.current,
       composerDraft: draft,
+      composerSnapshot: snapshotComposerInput(sessionId!, entryGenRef.current, latestInputRef.current),
       returnFocus,
     }).then((result) => {
       if (!result.ok && result.reason === "budget" && aliveRef.current) {

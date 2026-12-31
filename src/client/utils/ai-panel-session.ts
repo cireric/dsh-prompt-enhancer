@@ -106,6 +106,7 @@ export type PanelIntent =
   | { readonly type: "draftSettled" }
   | { readonly type: "draftWorkspaceOpen"; readonly workspace: DraftWorkspaceSession }
   | { readonly type: "draftWorkspaceSync"; readonly workspace: DraftWorkspaceSession }
+  | { readonly type: "draftWorkspaceChecked"; readonly workspace: DraftWorkspaceSession }
   | { readonly type: "draftWorkspaceHide" }
   | { readonly type: "draftWorkspaceReopen" }
   | { readonly type: "draftWorkspaceSwitch"; readonly workspace: DraftWorkspaceSession | null }
@@ -254,7 +255,9 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       };
 
     case "draftReport":
-      return state.draft?.session.checked ? withPhase(state, "draftReport") : state;
+      return state.draft?.session.checked || state.draftWorkspace?.checked
+        ? withPhase(state, "draftReport")
+        : state;
 
     case "draftChecked":
       return state.draft
@@ -301,8 +304,20 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
     case "draftWorkspaceSync":
       return { ...state, draftWorkspace: intent.workspace };
 
+    case "draftWorkspaceChecked":
+      return {
+        ...withPhase(state, "draftReport"),
+        request: state.request ? { ...state.request, errorKey: null } : null,
+        draftWorkspace: intent.workspace,
+      };
+
     case "draftWorkspaceHide":
-      return withPhase(state, "closed");
+      return {
+        ...state,
+        panel: { ...state.panel, phase: "closed", fillTarget: null, draftChanged: false },
+        template: null,
+        save: undefined,
+      };
 
     case "draftWorkspaceReopen":
       return state.draftWorkspace ? withPhase(state, "draft") : state;

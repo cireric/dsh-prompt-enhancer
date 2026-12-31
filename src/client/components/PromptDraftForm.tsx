@@ -1,10 +1,15 @@
 import * as React from "react";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
-import type { ConstraintWarning, LowConfidenceWarningCode } from "../../draft-constraints.ts";
+import { type ConstraintWarning, type HardRuleId, type LowConfidenceWarningCode } from "../../draft-constraints.ts";
 import type { DraftBrief, PromptDraftSearchResult, PromptDraftSource } from "../../types.ts";
+import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { DRAFT_LIMITS } from "../../draft-limits.ts";
 import { reasonOf } from "../../err-text.ts";
+import { PromptCheckReport } from "./PromptCheckReport.tsx";
+import { PromptTemplateResult } from "./PromptTemplateResult.tsx";
+import { TemplateVariablesDialog } from "./TemplateVariablesDialog.tsx";
 import { api, type AiSelectable } from "../utils/api.ts";
+import type { DraftConfirmReason } from "../utils/composer-application.ts";
 import { actions, button, dialogTitle, muted, primaryButton, select, textArea, textInput } from "../utils/dialog-style.ts";
 import {
   previewCorrectionImpact,
@@ -19,7 +24,9 @@ import {
   type HistoryEntry,
 } from "../utils/draft-exploration-view.ts";
 import {
+  canApplyWorkspaceCheckSuggestion,
   canFillWorkspaceExample,
+  isWorkspaceCheckStale,
   type DraftReferenceRecord,
   type DraftTurnIntent,
   type DraftWorkspaceSession,
@@ -29,12 +36,14 @@ import {
 import {
   canSubmitDraftTurn,
   draftWorkspaceHost,
+  type DraftComposerApplyState,
   type DraftTargetProbeState,
   type DraftWorkspaceHostSnapshot,
 } from "../utils/draft-workspace-host.ts";
 import type { PromptEnhancerKey } from "../utils/i18n.ts";
 import { modelOptions, providerOptions } from "../utils/settings-options.ts";
 import { updateSettings, useSettings } from "../utils/settings-store.ts";
+import { deriveTemplateRefinement } from "../utils/template-refine-session.ts";
 import { TOKEN, TONE, overlayBase } from "../utils/theme.ts";
 
 interface Props {
@@ -111,6 +120,24 @@ const NOTICE_KEYS: Record<"explore" | "revise" | "initial", PromptEnhancerKey> =
   initial: "ai.draft.initialNotice",
 };
 
+const APPLY_REASON_KEYS: Record<DraftConfirmReason, PromptEnhancerKey> = {
+  "draft-changed": "ai.draft.applyReason.draftChanged",
+  "rev-changed": "ai.draft.applyReason.revChanged",
+  "entry-remounted": "ai.draft.applyReason.entryRemounted",
+  "inline-refs-removed": "ai.draft.applyReason.inlineRefsRemoved",
+  "approval-stale": "ai.draft.applyReason.approvalStale",
+};
+
+const HARD_RULE_KEYS: Record<HardRuleId, PromptEnhancerKey> = {
+  "readonly-write-conflict": "ai.draft.rule.readonlyWrite",
+  "offline-network-conflict": "ai.draft.rule.offlineNetwork",
+  "rejected-path-revived": "ai.draft.rule.rejectedPath",
+  "protected-placeholder-missing": "ai.draft.rule.placeholderMissing",
+  "protected-command-missing": "ai.draft.rule.commandMissing",
+  "protected-path-missing": "ai.draft.rule.pathMissing",
+  "protected-code-missing": "ai.draft.rule.codeMissing",
+};
+
 function receiverSummary(t: TranslateNS<"prompt-enhancer">, probe: DraftTargetProbeState): { text: string; tone?: string } {
   switch (probe.kind) {
     case "ready":
@@ -142,6 +169,9 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
   const [narrowBriefOpen, setNarrowBriefOpen] = React.useState(false);
   const [correctionOpen, setCorrectionOpen] = React.useState(false);
   const [correctionDraft, setCorrectionDraft] = React.useState<CorrectionDraft | null>(null);
+  const [compareOpen, setCompareOpen] = React.useState(false);
+  const [compareSide, setCompareSide] = React.useState<"before" | "after">("after");
+  const [moreOpen, setMoreOpen] = React.useState(false);
   const prevTargetCfg = React.useRef(`${settings.aiProvider}\0${settings.aiModel}`);
   const surfaceRef = React.useRef<HTMLElement | null>(null);
   const primaryRef = React.useRef<HTMLTextAreaElement | HTMLButtonElement | null>(null);
@@ -173,7 +203,14 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
     setNarrowBriefOpen(false);
     setCorrectionOpen(false);
     setCorrectionDraft(null);
+    setCompareOpen(false);
+    setCompareSide("after");
+    setMoreOpen(false);
   }, [ws?.sessionId]);
+
+  React.useEffect(() => {
+    if (!ws?.undo) setCompareOpen(false);
+  }, [ws?.undo]);
 
   React.useEffect(() => {
     if (!ws || pickerOpen || confirmOpen) return;
@@ -187,21 +224,32 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
   if (!ws) return null;
 
   const busy = snapshot.view.waiting;
+  const saving = snapshot.panel.panel.phase === "saving";
+  const viewKind = snapshot.view.kind;
   const busyKey = snapshot.view.busyKey;
   const hasOverwrite = ws.pendingOverwrite !== undefined;
+  const hasUndoConfirm = ws.pendingUndoConfirm === true;
+  const templateSession = snapshot.panel.template;
+  const finalTemplate = templateSession ? deriveTemplateRefinement(templateSession) : null;
+  const fillTarget = snapshot.panel.panel.fillTarget;
   const canStartSmart = canSubmitDraftTurn(snapshot, { action: "start", mode: "smart" });
   const canStartDirect = canSubmitDraftTurn(snapshot, { action: "start", mode: "direct" });
   const canAnswerSmart = canSubmitDraftTurn(snapshot, { action: "answer", mode: "smart" });
   const canAnswerDirect = canSubmitDraftTurn(snapshot, { action: "answer", mode: "direct" });
   const questionControls = projectQuestionControls(ws, canAnswerSmart, canAnswerDirect);
-  const copyLabel: PromptEnhancerKey = snapshot.copyFeedback?.label ?? "ai.copy";
+  const copyLabel: PromptEnhancerKey =
+    (snapshot.copyFeedback?.target === "result" ? snapshot.copyFeedback.label : undefined) ?? "ai.copy";
   const receiver = receiverSummary(t, snapshot.targetProbe);
   const needsReceiver = snapshot.targetProbe.kind !== "ready";
   const roundBadge = projectRoundBadge(ws);
   const stoppedDirectIntent = projectStoppedDirectIntent(ws);
   const hasPendingCorrectionDraft = correctionOpen && Boolean(correctionDraft && correctionDraft.text.trim().length > 0);
   const stepTitle: PromptEnhancerKey =
-    ws.step === "questions" ? "ai.draft.stepQuestions"
+    viewKind === "report" ? "ai.checkReport"
+    : viewKind === "template" ? "ai.refined"
+    : viewKind === "error" ? snapshot.view.headerKey
+    : saving ? "ai.saving"
+    : ws.step === "questions" ? "ai.draft.stepQuestions"
     : ws.step === "checkpoint" ? "ai.draft.stepCheckpoint"
     : ws.step === "stopped" ? "ai.draft.stepStopped"
     : ws.step === "result" ? "ai.draft.result"
@@ -266,8 +314,19 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
     if (ev.key !== "Escape") return;
     ev.preventDefault();
     ev.stopPropagation();
-    if (pickerOpen) {
+    if (saving) return;
+    if (fillTarget !== null) {
+      draftWorkspaceHost.setFillTarget(null);
+    } else if (snapshot.composerApply.kind === "confirm") {
+      draftWorkspaceHost.cancelComposerApply();
+    } else if (hasUndoConfirm) {
+      draftWorkspaceHost.cancelUndo();
+    } else if (viewKind === "report" || viewKind === "template" || viewKind === "error") {
+      draftWorkspaceHost.backToDraft();
+    } else if (pickerOpen) {
       setPickerOpen(false);
+    } else if (moreOpen) {
+      setMoreOpen(false);
     } else if (correctionOpen) {
       setCorrectionOpen(false);
     } else if (examplesOpen) {
@@ -348,7 +407,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           )}
         </div>
         <div style={HEADER_ACTIONS}>
-          {ws.step === "result" && (
+          {viewKind === "draft" && ws.step === "result" && !saving && (
             <button type="button" style={button} disabled={busy}
               onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
               {t("ai.draft.abandon")}
@@ -359,9 +418,11 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
               {t("ai.cancelRequest")}
             </button>
           )}
-          <button type="button" style={button} onClick={() => draftWorkspaceHost.hideWorkspace()}>
-            {t("ai.close")}
-          </button>
+          {!saving && (
+            <button type="button" style={button} onClick={() => draftWorkspaceHost.hideWorkspace()}>
+              {t("ai.close")}
+            </button>
+          )}
         </div>
       </header>
 
@@ -376,9 +437,12 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             )}
           </div>
         )}
-        {snapshot.errorKey !== null && (
+        {viewKind !== "error" && snapshot.errorKey !== null && (
           <div role="alert" style={ERROR_BOX}>
-            <span>{t(snapshot.errorKey)}</span>
+            <span>
+              {t(snapshot.errorKey)}
+              {!snapshot.canRetry && ws.lastFailure ? ` · ${t("ai.draft.reviewBeforeResubmit")}` : ""}
+            </span>
             {snapshot.canRetry && (
               <button type="button" style={button} onClick={() => void draftWorkspaceHost.retryLastTurn()}>
                 {t("ai.retry")}
@@ -387,9 +451,27 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           </div>
         )}
 
-        {ws.pendingOverwrite && (
+        <ComposerApplyBanner
+          t={t}
+          state={snapshot.composerApply}
+          onEditBody={() => {
+            draftWorkspaceHost.cancelComposerApply();
+            if (viewKind === "template") draftWorkspaceHost.backToDraft();
+          }}
+          onCorrectBrief={() => {
+            draftWorkspaceHost.cancelComposerApply();
+            if (viewKind === "template") draftWorkspaceHost.backToDraft();
+            openCorrection();
+          }}
+          onKeepEditing={() => draftWorkspaceHost.cancelComposerApply()}
+          onConfirmReplace={() => void draftWorkspaceHost.confirmComposerApply()}
+          onDismiss={() => draftWorkspaceHost.cancelComposerApply()}
+        />
+
+        {viewKind === "draft" && ws.pendingOverwrite && (
           <PendingOverwritePanel
             t={t}
+            from={ws.pendingOverwrite.from}
             currentBody={ws.body}
             candidateBody={ws.pendingOverwrite.candidate.modelBody}
             busy={busy}
@@ -398,7 +480,94 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           />
         )}
 
-        {ws.step === "idea" && (
+        {viewKind === "error" && (
+          <div style={SUB_PANEL}>
+            <span role="alert">{t(snapshot.errorKey ?? "ai.fail")}</span>
+            {!snapshot.canRetryRoundTrip && (
+              <span style={muted}>{t("ai.draft.reviewBeforeResubmit")}</span>
+            )}
+            <div style={actions}>
+              <button type="button" style={button} onClick={() => draftWorkspaceHost.backToDraft()}>
+                {t("ai.draft.backToResult")}
+              </button>
+              {snapshot.canRetryRoundTrip && (
+                <button type="button" style={primaryButton} onClick={() => void draftWorkspaceHost.retryRoundTripFailure()}>
+                  {t("ai.retry")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {viewKind === "report" && ws.checked && (
+          <PromptCheckReport
+            t={t}
+            report={ws.checked.report}
+            stale={isWorkspaceCheckStale(ws)}
+            onCheckAgain={
+              snapshot.targetProbe.kind === "ready" && ws.auth.target && !ws.viewingOldDraft
+                ? () => void draftWorkspaceHost.runDraftCheck()
+                : undefined
+            }
+            onBack={() => draftWorkspaceHost.backToDraft()}
+            onCopy={(finding) => void draftWorkspaceHost.copyCheckSuggestion(finding)}
+            copyLabel={(finding) =>
+              (snapshot.copyFeedback?.target === finding ? snapshot.copyFeedback.label : undefined)
+              ?? "ai.checkCopySuggestion"
+            }
+            actions={{
+              kind: "draft",
+              canUseSuggestion: (finding) => canApplyWorkspaceCheckSuggestion(ws, finding),
+              onUseSuggestion: (finding) => { draftWorkspaceHost.useCheckSuggestion(finding); },
+            }}
+          />
+        )}
+
+        {viewKind === "template" && templateSession && finalTemplate && (
+          fillTarget !== null ? (
+            <TemplateVariablesDialog
+              body={finalTemplate.body}
+              variables={finalTemplate.variables}
+              t={t}
+              focusVariable={fillTarget}
+              confirmUnfilled
+              confirmLabel={t("ai.apply")}
+              onFilled={(text, filledNames) => {
+                draftWorkspaceHost.requestApplyToComposer({
+                  source: "template",
+                  text,
+                  filledVariables: filledNames,
+                });
+              }}
+              onCancel={() => draftWorkspaceHost.setFillTarget(null)}
+            />
+          ) : (
+            <PromptTemplateResult
+              t={t}
+              session={templateSession}
+              final={finalTemplate}
+              saveResult={snapshot.panel.save}
+              draftChanged={false}
+              copyLabel={copyLabel}
+              applyLabel={finalTemplate.names.length > 0 ? "ai.tryTemplate" : "ai.apply"}
+              onEdit={(edit) => draftWorkspaceHost.editTemplate(edit)}
+              onTry={(variable) => {
+                if (finalTemplate.names.length > 0) {
+                  draftWorkspaceHost.setFillTarget(variable ?? "");
+                } else {
+                  draftWorkspaceHost.requestApplyToComposer({ source: "template", text: finalTemplate.body });
+                }
+              }}
+              onCopy={() => void draftWorkspaceHost.copyTemplateBody()}
+              onSave={() => void draftWorkspaceHost.saveDraftTemplate()}
+              onRetryWriteBack={() => void draftWorkspaceHost.retryDraftTemplateWriteBack()}
+              onBackToDraft={() => draftWorkspaceHost.backToDraft()}
+              onClose={() => draftWorkspaceHost.backToDraft()}
+            />
+          )
+        )}
+
+        {viewKind === "draft" && ws.step === "idea" && (
           <IdeaScreen
             t={t}
             ws={ws}
@@ -411,7 +580,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           />
         )}
 
-        {ws.step === "questions" && renderWithBrief(
+        {viewKind === "draft" && ws.step === "questions" && renderWithBrief(
           <QuestionsScreen
             t={t}
             ws={ws}
@@ -421,7 +590,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           />,
         )}
 
-        {ws.step === "checkpoint" && renderWithBrief(
+        {viewKind === "draft" && ws.step === "checkpoint" && renderWithBrief(
           <CheckpointScreen
             t={t}
             ws={ws}
@@ -434,7 +603,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           />,
         )}
 
-        {ws.step === "stopped" && renderWithBrief(
+        {viewKind === "draft" && ws.step === "stopped" && renderWithBrief(
           <StoppedScreen
             t={t}
             ws={ws}
@@ -447,119 +616,243 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           />,
         )}
 
-        {ws.step === "result" && renderWithBrief(
+        {viewKind === "draft" && ws.step === "result" && renderWithBrief(
           <ResultScreen
             t={t}
             ws={ws}
-            busy={busy || hasOverwrite}
+            wide={wide}
+            busy={busy || hasOverwrite || hasUndoConfirm}
+            hasUndoConfirm={hasUndoConfirm}
+            compareOpen={compareOpen}
+            setCompareOpen={setCompareOpen}
+            compareSide={compareSide}
+            setCompareSide={setCompareSide}
+            moreOpen={moreOpen}
+            setMoreOpen={setMoreOpen}
+            canCheck={snapshot.targetProbe.kind === "ready" && Boolean(ws.auth.target) && !ws.viewingOldDraft && Boolean(ws.body.trim())}
+            canRefine={snapshot.targetProbe.kind === "ready" && Boolean(ws.auth.target) && !ws.viewingOldDraft && Boolean(ws.body.trim())}
+            canRevise={canSubmitDraftTurn(snapshot, { action: "revise", mode: "smart" })}
             canRegenerate={canSubmitDraftTurn(snapshot, { action: "regenerate", mode: "direct" })}
             onExitOldDraft={() => { draftWorkspaceHost.exitOldDraft(); }}
             onAdoptOldDraft={() => { draftWorkspaceHost.adoptOldDraft(); }}
             onGenerateFromNew={() => submit({ action: "regenerate", mode: "direct" })}
+            onRunCheck={() => void draftWorkspaceHost.runDraftCheck()}
+            onRunRefine={() => void draftWorkspaceHost.runDraftRefine()}
+            onOpenReport={() => { setMoreOpen(false); draftWorkspaceHost.openExistingReport(); }}
+            onRegenerate={() => { setMoreOpen(false); submit({ action: "regenerate", mode: "direct" }); }}
+            onAbandon={() => { setMoreOpen(false); void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true }); }}
+            onRevise={() => submit({ action: "revise", mode: "smart" })}
+            onRequestUndo={() => { draftWorkspaceHost.requestUndo(); }}
+            onConfirmUndo={() => { draftWorkspaceHost.confirmUndo(); }}
+            onCancelUndo={() => { draftWorkspaceHost.cancelUndo(); }}
             editorRef={primaryRef as React.MutableRefObject<HTMLTextAreaElement | null>}
           />,
         )}
       </div>
 
-      <footer style={FOOTER}>
-        <div style={RECEIVER_ROW}>
-          <div style={RECEIVER_INFO}>
-            <span style={muted}>{t("ai.draft.receiverLabel")}</span>
-            <span style={{ ...RECEIVER_VALUE, color: receiver.tone ?? TOKEN.fg }}>{receiver.text}</span>
+      {viewKind === "draft" && (
+        <footer style={FOOTER}>
+          <div style={RECEIVER_ROW}>
+            <div style={RECEIVER_INFO}>
+              <span style={muted}>{t("ai.draft.receiverLabel")}</span>
+              <span style={{ ...RECEIVER_VALUE, color: receiver.tone ?? TOKEN.fg }}>{receiver.text}</span>
+            </div>
+            <div style={RECEIVER_ACTIONS}>
+              <button type="button" style={button} disabled={busy || snapshot.targetProbe.kind === "probing"}
+                onClick={() => void draftWorkspaceHost.probeTarget()}>
+                {t("ai.draft.receiverRecheck")}
+              </button>
+              <button type="button" style={needsReceiver ? primaryButton : button} aria-expanded={pickerOpen}
+                onClick={() => setPickerOpen((open) => !open)}>
+                {t("ai.draft.receiverSelect")}
+              </button>
+            </div>
           </div>
-          <div style={RECEIVER_ACTIONS}>
-            <button type="button" style={button} disabled={busy || snapshot.targetProbe.kind === "probing"}
-              onClick={() => void draftWorkspaceHost.probeTarget()}>
-              {t("ai.draft.receiverRecheck")}
-            </button>
-            <button type="button" style={needsReceiver ? primaryButton : button} aria-expanded={pickerOpen}
-              onClick={() => setPickerOpen((open) => !open)}>
-              {t("ai.draft.receiverSelect")}
-            </button>
+
+          {pickerOpen && (
+            <ReceiverPicker
+              t={t}
+              provider={settings.aiProvider}
+              model={settings.aiModel}
+              onClose={() => setPickerOpen(false)}
+            />
+          )}
+
+          <div style={FOOTER_ACTIONS}>
+            {ws.step === "idea" && (
+              <>
+                <button type="button" style={button} disabled={busy}
+                  onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
+                  {t("ai.draft.abandon")}
+                </button>
+                <button type="button" style={button} disabled={busy || !canStartDirect}
+                  onClick={() => submit({ action: "start", mode: "direct" })}>
+                  {t("ai.draft.generateDirect")}
+                </button>
+                <button type="button" style={primaryButton} disabled={busy || !canStartSmart}
+                  onClick={() => submit({ action: "start", mode: "smart" })}>
+                  {t("ai.draft.generateSmart")}
+                </button>
+              </>
+            )}
+            {ws.step === "questions" && (
+              <>
+                {(ws.pendingRevision || ws.reviseGroup) && (
+                  <button type="button" style={button} disabled={busy}
+                    onClick={() => { draftWorkspaceHost.abandonRevise(); }}>
+                    {t("ai.draft.abandonRevise")}
+                  </button>
+                )}
+                {ws.exploreGroup && (
+                  <button type="button" style={button} disabled={busy}
+                    onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
+                    {t("ai.draft.abandonExplore")}
+                  </button>
+                )}
+                <button type="button" style={button} disabled={busy}
+                  onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
+                  {t("ai.draft.abandon")}
+                </button>
+                <button type="button" style={button}
+                  disabled={busy || !questionControls.canGenerateDirect}
+                  onClick={() => submit({ action: "answer", mode: "direct" })}>
+                  {t("ai.draft.generateNow")}
+                </button>
+                <button type="button" style={primaryButton}
+                  disabled={busy || !questionControls.canContinue}
+                  onClick={() => submit({ action: "answer", mode: "smart" })}>
+                  {t("ai.draft.continueClarify")}
+                </button>
+              </>
+            )}
+            {(ws.step === "checkpoint" || ws.step === "stopped") && (
+              <>
+                {(ws.pendingRevision || ws.reviseGroup) && (
+                  <button type="button" style={button} disabled={busy}
+                    onClick={() => { draftWorkspaceHost.abandonRevise(); }}>
+                    {t("ai.draft.abandonRevise")}
+                  </button>
+                )}
+                {ws.exploreGroup && (
+                  <button type="button" style={button} disabled={busy}
+                    onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
+                    {t("ai.draft.abandonExplore")}
+                  </button>
+                )}
+                <button type="button" style={button} disabled={busy}
+                  onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
+                  {t("ai.draft.abandon")}
+                </button>
+              </>
+            )}
+            {ws.step === "result" && (
+              <>
+                <button type="button" style={button}
+                  disabled={busy || !(ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body).trim()}
+                  onClick={() => void draftWorkspaceHost.copyBody()}>
+                  <span aria-live="polite">{t(copyLabel)}</span>
+                </button>
+                {!ws.viewingOldDraft && (
+                  <button type="button" style={primaryButton}
+                    disabled={busy || hasOverwrite || hasUndoConfirm || snapshot.composerApply.kind === "verifying" || !ws.body.trim()}
+                    onClick={() => draftWorkspaceHost.requestApplyToComposer({ source: "draft", text: ws.body })}>
+                    {t("ai.apply")}
+                  </button>
+                )}
+              </>
+            )}
           </div>
-        </div>
-
-        {pickerOpen && (
-          <ReceiverPicker
-            t={t}
-            provider={settings.aiProvider}
-            model={settings.aiModel}
-            onClose={() => setPickerOpen(false)}
-          />
-        )}
-
-        <div style={FOOTER_ACTIONS}>
-          {ws.step === "idea" && (
-            <>
-              <button type="button" style={button} disabled={busy}
-                onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
-                {t("ai.draft.abandon")}
-              </button>
-              <button type="button" style={button} disabled={busy || !canStartDirect}
-                onClick={() => submit({ action: "start", mode: "direct" })}>
-                {t("ai.draft.generateDirect")}
-              </button>
-              <button type="button" style={primaryButton} disabled={busy || !canStartSmart}
-                onClick={() => submit({ action: "start", mode: "smart" })}>
-                {t("ai.draft.generateSmart")}
-              </button>
-            </>
-          )}
-          {ws.step === "questions" && (
-            <>
-              {ws.exploreGroup && (
-                <button type="button" style={button} disabled={busy}
-                  onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
-                  {t("ai.draft.abandonExplore")}
-                </button>
-              )}
-              <button type="button" style={button} disabled={busy}
-                onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
-                {t("ai.draft.abandon")}
-              </button>
-              <button type="button" style={button}
-                disabled={busy || !questionControls.canGenerateDirect}
-                onClick={() => submit({ action: "answer", mode: "direct" })}>
-                {t("ai.draft.generateNow")}
-              </button>
-              <button type="button" style={primaryButton}
-                disabled={busy || !questionControls.canContinue}
-                onClick={() => submit({ action: "answer", mode: "smart" })}>
-                {t("ai.draft.continueClarify")}
-              </button>
-            </>
-          )}
-          {(ws.step === "checkpoint" || ws.step === "stopped") && (
-            <>
-              {ws.exploreGroup && (
-                <button type="button" style={button} disabled={busy}
-                  onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
-                  {t("ai.draft.abandonExplore")}
-                </button>
-              )}
-              <button type="button" style={button} disabled={busy}
-                onClick={() => void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true })}>
-                {t("ai.draft.abandon")}
-              </button>
-            </>
-          )}
-          {ws.step === "result" && (
-            <button type="button" style={button}
-              disabled={busy || !(ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body).trim()}
-              onClick={() => void draftWorkspaceHost.copyBody()}>
-              <span aria-live="polite">{t(copyLabel)}</span>
-            </button>
-          )}
-        </div>
-      </footer>
+        </footer>
+      )}
     </section>
   );
 }
 
-function PendingOverwritePanel({
-  t, currentBody, candidateBody, busy, onKeep, onConfirm,
+function ComposerApplyBanner({
+  t, state, onEditBody, onCorrectBrief, onKeepEditing, onConfirmReplace, onDismiss,
 }: {
   t: TranslateNS<"prompt-enhancer">;
+  state: DraftComposerApplyState;
+  onEditBody: () => void;
+  onCorrectBrief: () => void;
+  onKeepEditing: () => void;
+  onConfirmReplace: () => void;
+  onDismiss: () => void;
+}): React.ReactElement | null {
+  if (state.kind === "idle") return null;
+  if (state.kind === "verifying") {
+    return (
+      <div role="status" style={SUB_PANEL}>
+        <span style={muted}>{t("ai.draft.applyVerifying")}</span>
+      </div>
+    );
+  }
+  if (state.kind === "unconfirmed") {
+    return (
+      <div role="status" style={WARN_BOX}>
+        <span>{t("ai.draft.applyUnconfirmed")}</span>
+        <div style={actions}>
+          <button type="button" style={button} onClick={onDismiss}>{t("ai.draft.applyDismiss")}</button>
+        </div>
+      </div>
+    );
+  }
+  if (state.kind === "rejected") {
+    return (
+      <div role="alert" style={ERROR_BOX}>
+        <span>{t("ai.draft.applyRejected")}</span>
+        <button type="button" style={button} onClick={onDismiss}>{t("ai.draft.applyDismiss")}</button>
+      </div>
+    );
+  }
+  if (state.kind === "blocked-constraint") {
+    return (
+      <div role="alert" style={ERROR_BOX}>
+        <div style={FIELD}>
+          <strong style={LABEL}>{t("ai.draft.applyBlockedTitle")}</strong>
+          <ul style={LIST}>
+            {state.violations.map((v, i) => (
+              <li key={`${v.rule}-${v.sourceId}-${i}`}>{t(HARD_RULE_KEYS[v.rule])}</li>
+            ))}
+          </ul>
+          <div style={actions}>
+            <button type="button" style={button} onClick={onCorrectBrief}>{t("ai.draft.correctBrief")}</button>
+            <button type="button" style={primaryButton} onClick={onEditBody}>{t("ai.draft.applyEditBody")}</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div role="region" aria-label={t("ai.draft.replace")} style={WARN_BOX}>
+      <ul style={LIST}>
+        {state.reasons.map((reason) => (
+          <li key={reason}>{t(APPLY_REASON_KEYS[reason])}</li>
+        ))}
+      </ul>
+      <div style={COMPARE_GRID}>
+        <div style={FIELD}>
+          <span style={muted}>{t("ai.draft.currentComposer")}</span>
+          <pre style={PREVIEW_BOX}>{state.approval.snapshot.draft}</pre>
+        </div>
+        <div style={FIELD}>
+          <span style={muted}>{t("ai.draft.overwriteCandidate")}</span>
+          <pre style={PREVIEW_BOX}>{state.approval.text}</pre>
+        </div>
+      </div>
+      <div style={actions}>
+        <button type="button" style={button} onClick={onKeepEditing}>{t("ai.draft.keepEditing")}</button>
+        <button type="button" style={primaryButton} onClick={onConfirmReplace}>{t("ai.draft.replace")}</button>
+      </div>
+    </div>
+  );
+}
+
+function PendingOverwritePanel({
+  t, from, currentBody, candidateBody, busy, onKeep, onConfirm,
+}: {
+  t: TranslateNS<"prompt-enhancer">;
+  from: "explore" | "regenerate" | "answer";
   currentBody: string;
   candidateBody: string;
   busy: boolean;
@@ -569,6 +862,9 @@ function PendingOverwritePanel({
   return (
     <div role="region" aria-label={t("ai.draft.overwriteTitle")} style={WARN_BOX}>
       <strong style={LABEL}>{t("ai.draft.overwriteTitle")}</strong>
+      {from === "regenerate" && (
+        <span style={muted}>{t("ai.draft.regenerateOverwriteNote")}</span>
+      )}
       <div style={COMPARE_GRID}>
         <div style={FIELD}>
           <span style={muted}>{t("ai.draft.overwriteCurrent")}</span>
@@ -1243,18 +1539,42 @@ function StoppedScreen({
 }
 
 function ResultScreen({
-  t, ws, busy, canRegenerate, onExitOldDraft, onAdoptOldDraft, onGenerateFromNew, editorRef,
+  t, ws, wide, busy, hasUndoConfirm, compareOpen, setCompareOpen, compareSide, setCompareSide,
+  moreOpen, setMoreOpen, canCheck, canRefine, canRevise, canRegenerate,
+  onExitOldDraft, onAdoptOldDraft, onGenerateFromNew, onRunCheck, onRunRefine,
+  onOpenReport, onRegenerate, onAbandon, onRevise, onRequestUndo, onConfirmUndo, onCancelUndo, editorRef,
 }: {
   t: TranslateNS<"prompt-enhancer">;
   ws: DraftWorkspaceSession;
+  wide: boolean;
   busy: boolean;
+  hasUndoConfirm: boolean;
+  compareOpen: boolean;
+  setCompareOpen: (open: boolean) => void;
+  compareSide: "before" | "after";
+  setCompareSide: (side: "before" | "after") => void;
+  moreOpen: boolean;
+  setMoreOpen: (open: boolean) => void;
+  canCheck: boolean;
+  canRefine: boolean;
+  canRevise: boolean;
   canRegenerate: boolean;
   onExitOldDraft: () => void;
   onAdoptOldDraft: () => void;
   onGenerateFromNew: () => void;
+  onRunCheck: () => void;
+  onRunRefine: () => void;
+  onOpenReport: () => void;
+  onRegenerate: () => void;
+  onAbandon: () => void;
+  onRevise: () => void;
+  onRequestUndo: () => void;
+  onConfirmUndo: () => void;
+  onCancelUndo: () => void;
   editorRef: React.MutableRefObject<HTMLTextAreaElement | null>;
 }): React.ReactElement {
   const editorId = React.useId();
+  const feedbackId = React.useId();
   const diff = projectOldDraftDiff(ws);
   const displayBody = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
 
@@ -1298,7 +1618,86 @@ function ResultScreen({
           </div>
         </div>
       )}
-      <label htmlFor={editorId} style={LABEL}>{t("ai.draft.result")}</label>
+      {!ws.viewingOldDraft && (
+        <div style={RECEIVER_ROW}>
+          <label htmlFor={editorId} style={LABEL}>{t("ai.draft.result")}</label>
+          <div style={TOGGLE_ROW}>
+            <button type="button" style={button} disabled={busy || !canCheck} onClick={onRunCheck}>
+              {t("ai.check")}
+            </button>
+            <button type="button" style={button} disabled={busy || !canRefine} onClick={onRunRefine}>
+              {t("ai.refine")}
+            </button>
+            <button type="button" style={button} disabled={busy} aria-expanded={moreOpen} onClick={() => setMoreOpen(!moreOpen)}>
+              {t("ai.draft.moreActions")} ▾
+            </button>
+          </div>
+        </div>
+      )}
+      {!ws.viewingOldDraft && moreOpen && (
+        <div style={TOGGLE_ROW}>
+          <button type="button" style={button} disabled={busy || !canRegenerate} onClick={onRegenerate}>
+            {t("ai.draft.regenerate")}
+          </button>
+          {ws.checked && (
+            <button type="button" style={button} disabled={busy} onClick={onOpenReport}>
+              {t("ai.draft.viewReport")}
+            </button>
+          )}
+          <button type="button" style={button} disabled={busy} onClick={onAbandon}>
+            {t("ai.draft.abandon")}
+          </button>
+        </div>
+      )}
+      {ws.viewingOldDraft && <label htmlFor={editorId} style={LABEL}>{t("ai.draft.result")}</label>}
+      {hasUndoConfirm && ws.undo && (
+        <div role="region" aria-label={t("ai.draft.undoConfirmTitle")} style={WARN_BOX}>
+          <strong style={LABEL}>{t("ai.draft.undoConfirmTitle")}</strong>
+          <span style={muted}>{t("ai.draft.undoConfirmMessage")}</span>
+          <div style={actions}>
+            <button type="button" style={button} onClick={onCancelUndo}>{t("manager.confirm.cancel")}</button>
+            <button type="button" style={primaryButton} onClick={onConfirmUndo}>{t("ai.draft.undoConfirmOk")}</button>
+          </div>
+        </div>
+      )}
+      {!ws.viewingOldDraft && ws.undo && (
+        <div style={TOGGLE_ROW}>
+          <button type="button" style={button} disabled={busy} aria-expanded={compareOpen} onClick={() => setCompareOpen(!compareOpen)}>
+            {t("ai.draft.compareToggle")}
+          </button>
+          <button type="button" style={button} disabled={busy} onClick={onRequestUndo}>
+            {t("ai.draft.undoRevision")}
+          </button>
+        </div>
+      )}
+      {!ws.viewingOldDraft && ws.undo && compareOpen && (
+        <div style={SUB_PANEL}>
+          {wide ? (
+            <div style={COMPARE_GRID}>
+              <div style={FIELD}>
+                <span style={muted}>{t("ai.draft.compareBefore")}</span>
+                <pre style={PREVIEW_BOX}>{ws.undo.previousBody}</pre>
+              </div>
+              <div style={FIELD}>
+                <span style={muted}>{t("ai.draft.compareAfter")}</span>
+                <pre style={PREVIEW_BOX}>{ws.body}</pre>
+              </div>
+            </div>
+          ) : (
+            <div style={FIELD}>
+              <div style={TOGGLE_ROW}>
+                <button type="button" style={compareSide === "before" ? primaryButton : button} aria-pressed={compareSide === "before"} onClick={() => setCompareSide("before")}>
+                  {t("ai.draft.compareBefore")}
+                </button>
+                <button type="button" style={compareSide === "after" ? primaryButton : button} aria-pressed={compareSide === "after"} onClick={() => setCompareSide("after")}>
+                  {t("ai.draft.compareAfter")}
+                </button>
+              </div>
+              <pre style={PREVIEW_BOX}>{compareSide === "before" ? ws.undo.previousBody : ws.body}</pre>
+            </div>
+          )}
+        </div>
+      )}
       <textarea
         id={editorId}
         ref={editorRef}
@@ -1307,6 +1706,24 @@ function ResultScreen({
         style={RESULT_EDITOR}
         onChange={(ev) => draftWorkspaceHost.editWorkspace({ type: "body", value: ev.currentTarget.value })}
       />
+      {!ws.viewingOldDraft && (
+        <div style={TOGGLE_ROW}>
+          <textarea
+            id={feedbackId}
+            aria-label={t("ai.draft.feedbackPlaceholder")}
+            placeholder={t("ai.draft.feedbackPlaceholder")}
+            value={ws.feedback}
+            maxLength={DRAFT_FEEDBACK_MAX_LENGTH}
+            rows={2}
+            readOnly={busy}
+            style={{ ...textArea, flex: "1 1 240px" }}
+            onChange={(ev) => draftWorkspaceHost.editWorkspace({ type: "feedback", value: ev.currentTarget.value })}
+          />
+          <button type="button" style={button} disabled={busy || !canRevise} onClick={onRevise}>
+            {t("ai.draft.reviseAction")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

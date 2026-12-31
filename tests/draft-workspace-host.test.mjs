@@ -843,3 +843,397 @@ test("08 评审回归：viewingOldDraft 复制 modelBody、correct quote-not-fou
   assert.equal(host.getSnapshot().workspace?.body, "已手改的正文内容");
   host.dispose();
 });
+
+// ── Ticket 10: 改写保护、起草检查/增强往返与安全交付 ─────────────────────────
+
+function makeComposerEntry(initial = {}) {
+  let state = {
+    draft: initial.draft ?? "进入时的草稿",
+    draftRev: initial.draftRev ?? 1,
+    phase: initial.phase ?? "plain",
+    occurrences: initial.occurrences ?? [],
+    claim: initial.claim,
+  };
+  const writes = [];
+  let submits = 0;
+  const entry = {
+    readState: () => state,
+    ...(initial.omitReadAfter ? {} : { readAfter: () => state }),
+    actions: {
+      setDraft: (text) => {
+        writes.push(text);
+        if (initial.throwOnWrite) throw new Error("write boom");
+        if (initial.onWrite) {
+          state = initial.onWrite(state, text);
+        } else {
+          state = {
+            ...state,
+            draft: text.replace(/\r\n?/g, "\n"),
+            draftRev: (state.draftRev ?? 0) + 1,
+            occurrences: [],
+            claim: undefined,
+          };
+        }
+      },
+      captureInsertion: () => ({ start: 0, end: 0, draftRev: state.draftRev }),
+      submit: () => { submits += 1; },
+    },
+    ...(initial.verifyWrite ? { verifyWrite: initial.verifyWrite } : {}),
+  };
+  return {
+    entry,
+    writes,
+    getSubmits: () => submits,
+    setState: (patch) => { state = { ...state, ...patch }; },
+    getState: () => state,
+  };
+}
+
+function makeTicket10Harness(overrides = {}) {
+  const calls = { target: [], turn: [], check: [], refine: [], search: [], clipboard: [], confirm: [] };
+  const host = createDraftWorkspaceHost({
+    getDraftTarget: overrides.getDraftTarget ?? (async () => ({ status: "ready", target: TARGET_1 })),
+    draftTurn: overrides.draftTurn ?? (async (payload) => {
+      calls.turn.push(payload);
+      return makeDraftResult("初始正文");
+    }),
+    draftCheck: overrides.draftCheck ?? (async (payload) => {
+      calls.check.push(payload);
+      return { findings: [{ quote: "初始", issue: "不够具体", suggestion: "补充交付格式。" }] };
+    }),
+    draftRefine: overrides.draftRefine ?? (async (payload) => {
+      calls.refine.push(payload);
+      return {
+        title: "模板标题",
+        tags: [],
+        summary: "模板摘要",
+        body: "只读分析 {{log}}，禁止写入。",
+        suggestions: ["将汇总写入原库。"],
+      };
+    }),
+    searchDraft: overrides.searchDraft ?? (async (q) => {
+      calls.search.push(q);
+      return { status: "empty" };
+    }),
+    saveTemplateDeps: overrides.saveTemplateDeps ?? {
+      create: async (input) => ({ prompt: { id: "p1", title: input.title, body: input.body, tags: [], summary: "", contentVersion: "cv1" }, evicted: false }),
+      update: async (_id, patch) => ({ id: "p1", body: patch.body, contentVersion: "cv2" }),
+      seed: () => {},
+      notify: () => {},
+      isAlive: () => true,
+    },
+    confirm: overrides.confirm ?? (async (input) => {
+      calls.confirm.push(input);
+      return true;
+    }),
+    writeClipboard: overrides.writeClipboard ?? (async (text) => {
+      calls.clipboard.push(text);
+    }),
+    closeManager: () => {},
+    subscribeManagerOpen: () => () => {},
+    isManagerOpen: () => false,
+    now: overrides.now ?? (() => 0),
+    setTimer: (fn) => {
+      return () => { void fn; };
+    },
+  });
+  return { host, calls };
+}
+
+test("10 改写对照与撤销、放弃改写、重生与失败重试语义分开", async () => {
+  let turnImpl = async () => makeDraftResult("第一稿");
+  const { host, calls } = makeTicket10Harness({
+    draftTurn: async (payload) => {
+      calls.turn.push(payload);
+      return turnImpl(payload);
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-10a", 1);
+  await host.startNewWorkspace({ chatId: "chat-10a", entryGeneration: 1, composerDraft: "写报告" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // 改写成功 → 有 undo；再手改后请求撤销 → 进入确认，取消不动，确认恢复前稿与未提交反馈
+  host.editWorkspace({ type: "feedback", value: "精简为三点" });
+  turnImpl = async () => makeDraftResult("第二稿");
+  assert.equal(await host.submitTurn({ action: "revise", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.undo);
+  host.editWorkspace({ type: "body", value: "第二稿（已手改）" });
+
+  assert.equal(host.requestUndo(), true);
+  assert.equal(host.getSnapshot().workspace?.pendingUndoConfirm, true);
+  assert.equal(canSubmitDraftTurn(host.getSnapshot(), { action: "regenerate", mode: "direct" }), false);
+  assert.equal(host.cancelUndo(), true);
+  assert.equal(host.getSnapshot().workspace?.pendingUndoConfirm, undefined);
+  assert.equal(host.getSnapshot().workspace?.body, "第二稿（已手改）");
+
+  assert.equal(host.requestUndo(), true);
+  assert.equal(host.confirmUndo(), true);
+  assert.equal(host.getSnapshot().workspace?.body, "第一稿");
+  assert.equal(host.getSnapshot().workspace?.feedback, "精简为三点");
+  assert.equal(host.getSnapshot().workspace?.undo, undefined);
+
+  // 改写触发澄清后放弃改写：恢复原稿与反馈，保留已收紧限制
+  host.editWorkspace({ type: "tightenRestriction", text: "禁止写入生产库。" });
+  turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "删哪段？", impact: "范围", options: ["开头", "结尾"] }] });
+  assert.equal(await host.submitTurn({ action: "revise", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.pendingRevision);
+  assert.equal(host.abandonRevise(), true);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+  assert.equal(host.getSnapshot().workspace?.body, "第一稿");
+  assert.equal(host.getSnapshot().workspace?.feedback, "精简为三点");
+  assert.ok(host.getSnapshot().workspace?.evidence.some((e) => e.tightenedRestriction && e.status === "active"));
+
+  // 重生失败保留当前稿和既有撤销资格
+  turnImpl = async () => makeDraftResult("第三稿");
+  assert.equal(await host.submitTurn({ action: "revise", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.undo);
+  turnImpl = async () => { throw new ApiError("timeout", 503, false, "timeout"); };
+  assert.equal(await host.submitTurn({ action: "regenerate", mode: "direct" }), false);
+  assert.equal(host.getSnapshot().workspace?.body, "第三稿");
+  assert.ok(host.getSnapshot().workspace?.undo);
+  host.dispose();
+});
+
+test("10 起草检查与模板增强往返：同文新稿旧建议失效、带入只预填、模板返回不丢会话、存库禁关", async () => {
+  let checkDeferred;
+  let saveDeferred;
+  let turnImpl = async () => makeDraftResult("初始正文");
+  const { host, calls } = makeTicket10Harness({
+    draftTurn: async (payload) => {
+      calls.turn.push(payload);
+      return turnImpl(payload);
+    },
+    draftCheck: async (payload) => {
+      calls.check.push(payload);
+      if (checkDeferred) return checkDeferred.promise;
+      return { findings: [{ quote: "初始", issue: "不够具体", suggestion: "补充交付格式。" }] };
+    },
+    saveTemplateDeps: {
+      create: async (input) => {
+        if (saveDeferred) await saveDeferred.promise;
+        return { prompt: { id: "p1", title: input.title, body: input.body, tags: [], summary: "", contentVersion: "cv1" }, evicted: false };
+      },
+      update: async (_id, patch) => ({ id: "p1", body: patch.body, contentVersion: "cv2" }),
+      seed: () => {},
+      notify: () => {},
+      isAlive: () => true,
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-10b", 1);
+  await host.startNewWorkspace({ chatId: "chat-10b", entryGeneration: 1, composerDraft: "写方案" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // 检查成功进入 report；带入建议只预填反馈并回到 result
+  assert.equal(await host.runDraftCheck(), true);
+  assert.equal(host.getSnapshot().view.kind, "report");
+  assert.equal(host.getSnapshot().view.reportOwner, "draft-check");
+  const finding = host.getSnapshot().workspace.checked.report.findings[0];
+  assert.equal(host.useCheckSuggestion(finding), true);
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().workspace.feedback, "补充交付格式。");
+  assert.equal(host.getSnapshot().workspace.body, "初始正文");
+
+  // 重生出相同文本但新 generationId → 旧报告可读但不可带入
+  turnImpl = async () => makeDraftResult("初始正文");
+  await host.submitTurn({ action: "regenerate", mode: "direct" });
+  assert.equal(host.openExistingReport(), true);
+  assert.equal(host.getSnapshot().view.kind, "report");
+  assert.equal(host.useCheckSuggestion(finding), false);
+  host.backToDraft();
+
+  // 进入模板增强并返回不丢起草会话
+  assert.equal(await host.runDraftRefine(), true);
+  assert.equal(host.getSnapshot().view.kind, "template");
+  assert.ok(host.getSnapshot().panel.template);
+  host.backToDraft();
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().workspace.body, "初始正文");
+
+  // 再次进入模板增强并发起存库：saving 阶段 hideWorkspace 被忽略
+  assert.equal(await host.runDraftRefine(), true);
+  saveDeferred = Promise.withResolvers();
+  const saving = host.saveDraftTemplate();
+  assert.equal(host.getSnapshot().panel.panel.phase, "saving");
+  host.hideWorkspace();
+  assert.equal(host.getSnapshot().view.kind, "working");
+  saveDeferred.resolve();
+  await saving;
+  assert.equal(host.getSnapshot().view.kind, "template");
+  assert.equal(host.getSnapshot().workspace.body, "初始正文");
+
+  // 取消在途检查回到起草 result，迟到结果不覆盖
+  host.backToDraft();
+  checkDeferred = Promise.withResolvers();
+  const pendingCheck = host.runDraftCheck();
+  host.cancelActiveRequest();
+  checkDeferred.resolve({ findings: [{ quote: "初始", issue: "迟到问题", suggestion: "不应出现" }] });
+  assert.equal(await pendingCheck, false);
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.notEqual(host.getSnapshot().workspace.checked?.report.findings[0]?.issue, "迟到问题");
+  host.dispose();
+});
+
+test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次变化、无回执保稿、可归因清稿与迟到回执隔离", async () => {
+  const cA = makeComposerEntry({ draft: "进入原稿", draftRev: 1 });
+  const cB = makeComposerEntry({ draft: "B 原稿", draftRev: 1 });
+  let turnImpl = async () => makeDraftResult("只读分析 {{log}}，禁止写入。");
+  const { host } = makeTicket10Harness({
+    draftTurn: async () => turnImpl(),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, cA.entry);
+  await host.startNewWorkspace({
+    chatId: "chat-a",
+    entryGeneration: 1,
+    composerDraft: cA.getState().draft,
+    composerSnapshot: { chatId: "chat-a", entryGeneration: 1, draft: "进入原稿", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  host.editWorkspace({ type: "idea", value: "只读分析 {{log}}，禁止写入。" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // 只读限制下：模板勾选写库建议 → blocked-constraint，setDraft 零调用
+  await host.runDraftRefine();
+  host.editTemplate({ type: "suggestion", index: 0, checked: true });
+  const sugBlocked = host.requestApplyToComposer({
+    source: "template",
+    text: "只读分析日志，禁止写入。将汇总写入原库。",
+    filledVariables: ["log"],
+  });
+  assert.equal(sugBlocked.kind, "blocked-constraint");
+  assert.equal(cA.writes.length, 0);
+
+  // 变量正常填入「索取日志」且 Composer 两次变化 → 两次确认后单次写入（无官方归因回执 → unconfirmed 保稿）
+  cA.setState({ draft: "第一次改动", draftRev: 2 });
+  const confirm1 = host.requestApplyToComposer({
+    source: "template",
+    text: "只读分析，先索取日志。禁止写入。",
+    filledVariables: ["log"],
+  });
+  assert.equal(confirm1.kind, "confirm");
+  assert.equal(cA.writes.length, 0);
+
+  cA.setState({ draft: "第二次改动", draftRev: 3 });
+  const confirm2 = await host.confirmComposerApply();
+  assert.equal(confirm2.kind, "confirm");
+  assert.equal(cA.writes.length, 0);
+
+  const unconfirmed = await host.confirmComposerApply();
+  assert.equal(unconfirmed.kind, "unconfirmed");
+  assert.equal(cA.writes.length, 1);
+  assert.equal(cA.getSubmits(), 0);
+  assert.ok(host.getChatWorkspace("chat-a"), "rc.5 无归因回执不得自动清稿");
+
+  // 取消确认不写入
+  cA.setState({ draft: "取消测试", draftRev: 5 });
+  assert.equal(host.requestApplyToComposer({ source: "draft", text: "只读分析 {{log}}，禁止写入。" }).kind, "confirm");
+  host.cancelComposerApply();
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
+  assert.equal(cA.writes.length, 1);
+
+  // 切聊 B 保留 A，可归因异步回执在切聊后迟到 → 不清 A 或 B
+  const lateReceipt = Promise.withResolvers();
+  const cAttr = makeComposerEntry({
+    draft: "A2 原稿",
+    draftRev: 1,
+    verifyWrite: () => lateReceipt.promise,
+  });
+  host.bindEntry("chat-a", 2, cAttr.entry);
+  host.resumeWorkspace({ chatId: "chat-a", entryGeneration: 2 });
+  host.editWorkspace({ type: "body", value: "只读分析 {{log}}，禁止写入。" });
+  // 重挂后需确认
+  assert.equal(host.requestApplyToComposer({ source: "draft", text: "只读分析 {{log}}，禁止写入。" }).kind, "confirm");
+  const pendingWrite = host.confirmComposerApply();
+  assert.equal(cAttr.writes.length, 1);
+
+  // 期间切换到 B 并新建 B 草稿（刻意构造同文本高修订以验证令牌隔离，而非巧合的文本不匹配）
+  // 先验证 verifying 期间重入 Apply 被忽略，不重复调用 setDraft
+  assert.deepEqual(host.requestApplyToComposer({ source: "draft", text: "只读分析 {{log}}，禁止写入。" }), { kind: "ignored" });
+  assert.equal(cAttr.writes.length, 1);
+
+  cB.setState({ draft: "只读分析 {{log}}，禁止写入。", draftRev: 2 });
+  host.bindEntry("chat-b", 3, cB.entry);
+  await host.startNewWorkspace({
+    chatId: "chat-b",
+    entryGeneration: 3,
+    composerDraft: "B 原稿",
+    composerSnapshot: { chatId: "chat-b", entryGeneration: 3, draft: "B 原稿", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  lateReceipt.resolve({ attributable: true, accepted: true });
+  const lateOutcome = await pendingWrite;
+  assert.deepEqual(lateOutcome, { kind: "ignored" });
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
+  assert.ok(host.getChatWorkspace("chat-a"), "迟到异步回执不得清旧会话");
+  assert.ok(host.getChatWorkspace("chat-b"), "迟到异步回执不得清新会话");
+
+  // 正常可归因写入成功 → 仅清当前聊天 B，不影响 A
+  const cBOk = makeComposerEntry({
+    draft: "B2",
+    draftRev: 1,
+    verifyWrite: async () => ({ attributable: true, accepted: true }),
+  });
+  host.bindEntry("chat-b", 4, cBOk.entry);
+  await host.probeTarget();
+  turnImpl = async () => makeDraftResult("B 最终稿");
+  await host.submitTurn({ action: "start", mode: "direct" });
+  const bConfirm = host.requestApplyToComposer({ source: "draft", text: "B 最终稿" });
+  assert.equal(bConfirm.kind, "confirm");
+  const bApplied = await host.confirmComposerApply();
+  assert.equal(bApplied.kind, "applied");
+  assert.equal(cBOk.writes.length, 1);
+  assert.equal(cBOk.getSubmits(), 0);
+  assert.equal(host.getChatWorkspace("chat-b"), undefined);
+  assert.ok(host.getChatWorkspace("chat-a"));
+  assert.equal(host.getSnapshot().view.kind, "closed");
+  host.dispose();
+});
+
+test("10 React ref 写后未同步重渲染（无 readAfter）返回 unconfirmed 保稿而不误判 rejected；viewingOldDraft 禁检查/增强/应用", async () => {
+  const staleRef = { draft: "旧内容", draftRev: 1, phase: "plain", occurrences: [] };
+  const writes = [];
+  const staleEntry = {
+    readState: () => staleRef,
+    actions: {
+      // 模拟 React ref 在 setDraft 返回瞬间尚未重渲染更新
+      setDraft: (text) => { writes.push(text); },
+      captureInsertion: () => ({ start: 0, end: 0, draftRev: staleRef.draftRev }),
+    },
+  };
+  const { host } = makeTicket10Harness({
+    draftTurn: async () => makeDraftResult("待写入正文"),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-ref", 1, staleEntry);
+  await host.startNewWorkspace({
+    chatId: "chat-ref",
+    entryGeneration: 1,
+    composerDraft: "旧内容",
+    composerSnapshot: { chatId: "chat-ref", entryGeneration: 1, draft: "旧内容", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // 回看旧稿期间：禁止发起检查、增强与应用
+  assert.equal(host.viewOldDraft(), true);
+  assert.equal(await host.runDraftCheck(), false);
+  assert.equal(await host.runDraftRefine(), false);
+  assert.deepEqual(host.requestApplyToComposer({ source: "draft", text: "待写入正文" }), { kind: "ignored" });
+  assert.equal(host.exitOldDraft(), true);
+
+  // 打开填窗后触发 blocked-constraint / confirm / unconfirmed，均自动收起 fillTarget 以展示横幅
+  host.setFillTarget("v");
+  const outcome = host.requestApplyToComposer({ source: "draft", text: "待写入正文" });
+  assert.equal(outcome.kind, "unconfirmed");
+  assert.equal(host.getSnapshot().panel.panel.fillTarget, null);
+  assert.equal(writes.length, 1);
+  assert.ok(host.getChatWorkspace("chat-ref"));
+
+  // 编辑稿件后清理 composerApply 横幅
+  host.editWorkspace({ type: "body", value: "重新编辑" });
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
+  host.dispose();
+});

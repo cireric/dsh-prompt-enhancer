@@ -83,3 +83,16 @@ test("失败重试保留来源，并区分重试检查与重试增强", () => {
   assert.deepEqual(retryRoundTrip(template("draft"), templateFailure), { source: "draft", operation: "template" });
   assert.equal(retryRoundTrip(check("composer"), roundTripOutcome(check("composer"), "failure")), undefined);
 });
+
+test("重开起草报告后的检查新版仍走 draft-check，不覆盖模板失败时的重试意图", () => {
+  const failedTemplateTrip = template("draft");
+  const failedTemplateOutcome = roundTripOutcome(failedTemplateTrip, "failure");
+  assert.deepEqual(retryRoundTrip(failedTemplateTrip, failedTemplateOutcome), failedTemplateTrip);
+  // 重开旧起草报告时报告归属独立为 draft-check
+  const reopenedRecheck = recheckRoundTrip("draft-check");
+  assert.deepEqual(reopenedRecheck, check("draft"));
+  assert.equal(roundTripOutcome(reopenedRecheck, "success").owner, "draft-check");
+  assert.equal(roundTripOutcome(reopenedRecheck, "cancel").destination, "draft");
+  // 原失败模板的重试仍指向 template 而非 check
+  assert.deepEqual(retryRoundTrip(failedTemplateTrip, failedTemplateOutcome), { source: "draft", operation: "template" });
+});

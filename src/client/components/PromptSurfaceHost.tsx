@@ -159,7 +159,7 @@ export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactEle
   }, [open]);
   const showDraftWorkspace = !open
     && settings.showAIPolishButton !== false
-    && draftHost.view.kind === "draft"
+    && draftHost.view.kind !== "closed"
     && draftHost.workspace !== null;
   // hook 全部在此之前调用，故「开 → 关」分支切换不违反 hook 规则。
   if (!open && !showDraftWorkspace && confirmRequest === null) return null;
@@ -177,7 +177,7 @@ export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactEle
       onPointerDownCapture={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         if (open) closeManager();
-        else if (showDraftWorkspace) hideDraftWorkspace();
+        else if (showDraftWorkspace && draftHost.panel.panel.phase !== "saving") hideDraftWorkspace();
       }}
     >
       {open && <PromptManagerModal t={t} panel={panel} panelValue={panelValue} onPanelValue={setPanelValue} />}

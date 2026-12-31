@@ -52,8 +52,9 @@ export function PromptTemplateResult({
         <span style={MUTED}>{t(preview.hint)}</span>
         <span style={PREVIEW}>{preview.text}</span>
         <span style={ACTIONS}>
-          {onBackToDraft && <button type="button" style={PANEL_BUTTON} onClick={onBackToDraft}>{t("ai.draft.backToResult")}</button>}
-          <button type="button" style={PANEL_BUTTON} onClick={onClose}>{t("ai.close")}</button>
+          {onBackToDraft
+            ? <button type="button" style={PANEL_BUTTON} onClick={onBackToDraft}>{t("ai.draft.backToResult")}</button>
+            : <button type="button" style={PANEL_BUTTON} onClick={onClose}>{t("ai.close")}</button>}
         </span>
       </>
     );

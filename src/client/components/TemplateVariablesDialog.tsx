@@ -24,10 +24,10 @@ export type TemplateVariablesDialogProps = {
   variables?: readonly TemplateVariable[];
   /** 取消：关窗且不改草稿；由调用方卸载本组件。 */
   onCancel: () => void;
-  /** 回传正文；有填值记忆时，在保存完成后回传。 */
-  onFilled?: (filledBody: string) => void;
+  /** 回传正文；有填值记忆时，在保存完成后回传。可选第二参数为本次实际填写的变量名列表。 */
+  onFilled?: (filledBody: string, filledNames?: readonly string[]) => void;
   /** 词库的确认流程需要包住记忆等待，才能在等待前后复核同一次操作。 */
-  onConfirm?: (filledBody: string, remember?: () => Promise<boolean>) => void;
+  onConfirm?: (filledBody: string, remember?: () => Promise<boolean>, filledNames?: readonly string[]) => void;
   confirmLabel?: string;
   applyNotice?: string;
   applying?: boolean;
@@ -123,11 +123,12 @@ export function TemplateVariablesDialog({
 
   const filled = fillTemplate(body, filledValues);
   const unfilled = unfilledVariables(names, filledValues);
+  const filledNames = names.filter((name) => !unfilled.includes(name));
   const needsDecision = confirmUnfilled && unfilled.length > 0;
   const canConfirm = !!(onConfirm ?? onFilled);
   const continueWithoutMemory = (): void => {
-    if (onConfirm) onConfirm(filled);
-    else onFilled?.(filled);
+    if (onConfirm) onConfirm(filled, undefined, filledNames);
+    else onFilled?.(filled, filledNames);
   };
   const saveMemory = async (key: string, value: string | null): Promise<boolean> => {
     if (savedMemory.current?.key === key && savedMemory.current.value === value) return true;
@@ -159,8 +160,8 @@ export function TemplateVariablesDialog({
     }
     const value = rememberValues ? JSON.stringify(pickRemembered(body, filledValues)) : null;
     const remember = () => saveMemory(memoryKey, value);
-    if (onConfirm) onConfirm(filled, remember);
-    else if (await remember() && active.current) latestOnFilled.current?.(filled);
+    if (onConfirm) onConfirm(filled, remember, filledNames);
+    else if (await remember() && active.current) latestOnFilled.current?.(filled, filledNames);
   };
 
   return (

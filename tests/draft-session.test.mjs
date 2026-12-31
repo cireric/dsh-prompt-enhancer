@@ -12,7 +12,8 @@ import {
   inspectDraftConflicts, viewOldDraft, exitOldDraft, adoptOldDraft,
   abandonExplore, abandonRevise, confirmWorkspaceOverwrite, cancelWorkspaceOverwrite,
   requestWorkspaceUndo, confirmWorkspaceUndo, cancelWorkspaceUndo,
-  recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion,
+  recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion, canApplyWorkspaceCheckSuggestion,
+  deriveWorkspaceEffectiveConstraints, checkWorkspacePreWriteConstraints,
   authorizeDraftTarget, clearDraftTarget, rebindWorkspaceEntry, canFillWorkspaceExample,
   authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody,
   projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
@@ -1274,4 +1275,157 @@ test("08 探索状态加固：EvidenceRecord.round/turnId、viewOldDraft/exitOld
   assert.ok(ow.pendingOverwrite);
   assert.deepEqual(prepareDraftTurn(ow, { action: "regenerate", mode: "direct" }), { ok: false, code: "busy" });
   assert.deepEqual(prepareDraftTurn(ow, { action: "explore", mode: "smart" }), { ok: false, code: "busy" });
+});
+
+test("10 写前硬限制复核：只读拦截写库、filledVariables 豁免正常填值、未填值删占位符拦截、低置信仅提示", () => {
+  const baselineSnapshot = {
+    chatId: "chat-a",
+    entryGeneration: 1,
+    draft: "原输入",
+    draftRev: 3,
+    occurrencesCount: 0,
+    hasClaim: false,
+  };
+  let ws = createDraftWorkspace(wsScope, "原输入", {
+    target: wsTarget,
+    composerSnapshot: baselineSnapshot,
+  });
+  assert.deepEqual(ws.composerBaselineSnapshot, baselineSnapshot);
+  ws = editDraftWorkspace(ws, { type: "idea", value: "只读分析 {{logPath}}，禁止写入。" });
+  ws = editDraftWorkspace(ws, { type: "addEvidence", entry: { id: "rej-gql", origin: "rejection", text: "不使用 GraphQL" } });
+  ws = editDraftWorkspace(ws, { type: "addEvidence", entry: { id: "req-off", origin: "requirement", text: "仅本地离线处理", hard: true } });
+
+  const derived = deriveWorkspaceEffectiveConstraints(ws, ["logPath"]);
+  assert.deepEqual(derived.filledVariables, ["logPath"]);
+  assert.equal(derived.rejections?.length, 1);
+
+  // 手改 / 模板建议 / 变量填值含写库指令 → 均拦截
+  const writeCheck = checkWorkspacePreWriteConstraints(ws, "分析 /var/log/app.log 并把结果写入原数据库。");
+  assert.equal(writeCheck.ok, false);
+  assert.ok(writeCheck.violations.some((v) => v.rule === "readonly-write-conflict"));
+
+  // 正常填入「索取日志」替换 {{logPath}} → 通过不误拦
+  const okFill = checkWorkspacePreWriteConstraints(ws, "只读分析，先索取日志。仅本地离线处理。", ["logPath"]);
+  assert.equal(okFill.ok, true);
+  assert.deepEqual(okFill.violations, []);
+
+  // 未填值直接删除 {{logPath}} → 拦截占位符缺失
+  const missingVar = checkWorkspacePreWriteConstraints(ws, "只读分析，仅本地离线处理。");
+  assert.equal(missingVar.ok, false);
+  assert.ok(missingVar.violations.some((v) => v.rule === "protected-placeholder-missing"));
+
+  // 离线冲突 & 复活否决 → 拦截
+  const offlineBad = checkWorkspacePreWriteConstraints(ws, "只读分析，上传到云端。采用 GraphQL。", ["logPath"]);
+  assert.equal(offlineBad.ok, false);
+  assert.ok(offlineBad.violations.some((v) => v.rule === "offline-network-conflict"));
+  assert.ok(offlineBad.violations.some((v) => v.rule === "rejected-path-revived"));
+
+  // 低置信改写仅发 warning 不拦截
+  const paraphrased = checkWorkspacePreWriteConstraints(ws, "仅做读取排查，不改动任何数据，全程断网运行。", ["logPath"]);
+  assert.equal(paraphrased.ok, true);
+  assert.ok(paraphrased.warnings.some((w) => w.code === "hard-constraint-paraphrased"));
+});
+
+test("10 撤销保护与检查报告：手改后撤销需确认、撤销不复活 revoked、过期报告保留可读但禁带入", () => {
+  let ws = newWorkspace("分析日志");
+  ws = authorizeChatFragments(ws, {
+    scope: wsScope,
+    snapshotId: "snap-1",
+    fragments: [{ id: "chat-1", role: "user", text: "聊天敏感片段" }],
+  }).session;
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("第一稿")).session;
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "补充步骤" });
+  ws = submitAndCommit(ws, { action: "revise", mode: "smart" }, makeClarify([makeChoice("补充粒度？", ["简略", "详细"])])).session;
+  ws = answerFirstQuestion(ws, { selected: ["详细"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeDraft("第二稿")).session;
+  assert.ok(ws.undo);
+
+  // 撤回聊天授权后，手改再确认撤销：revoked 状态不变成 undone，auth 不恢复
+  const revoked = revokeDraftAuthorization(ws, { revokeAllChat: true }).session;
+  assert.ok(revoked.auth.revokedSourceIds.includes("chat-1"));
+  const edited = editDraftWorkspace(revoked, { type: "body", value: "第二稿手改" });
+  const asked = requestWorkspaceUndo(edited);
+  assert.equal(asked.pendingUndoConfirm, true);
+  const cancelled = cancelWorkspaceUndo(asked);
+  assert.equal(cancelled.pendingUndoConfirm, undefined);
+  assert.equal(cancelled.body, "第二稿手改");
+
+  const undone = confirmWorkspaceUndo(asked);
+  assert.equal(undone.body, "第一稿");
+  assert.equal(undone.feedback, "补充步骤");
+  assert.equal(undone.undo, undefined);
+  assert.ok(undone.auth.revokedSourceIds.includes("chat-1"));
+  assert.equal(undone.auth.chatFragments.length, 0);
+  const revokedAns = undone.evidence.find((ev) => ev.origin === "answer");
+  assert.equal(revokedAns?.status, "revoked");
+
+  // 过期报告：正文手改或同文新 generationId → canApplyWorkspaceCheckSuggestion 为 false；compact 保留可读旧报告，但撤回授权后清除
+  let chk = submitAndCommit(newWorkspace("写方案"), { action: "start", mode: "direct" }, makeDraft("固定正文")).session;
+  const checkFinding = { quote: "固定", issue: "不够具体", suggestion: "写明交付格式。" };
+  chk = recordDraftCheck(chk, { generationId: chk.result.generationId, body: chk.body }, { findings: [checkFinding] });
+  assert.equal(canApplyWorkspaceCheckSuggestion(chk, checkFinding), true);
+
+  const chkEdited = editDraftWorkspace(chk, { type: "body", value: "固定正文（已改）" });
+  assert.equal(isWorkspaceCheckStale(chkEdited), true);
+  assert.equal(canApplyWorkspaceCheckSuggestion(chkEdited, checkFinding), false);
+  assert.ok(compactWorkspaceSnapshot(chkEdited).checked, "非撤回的过期报告应保留只读查看");
+  assert.strictEqual(applyWorkspaceCheckSuggestion(chkEdited, checkFinding), chkEdited);
+
+  // 同文新 generationId 同样使旧建议失效
+  const regen = submitAndCommit(chk, { action: "regenerate", mode: "direct" }, makeDraft("固定正文")).session;
+  assert.notEqual(regen.result.generationId, chk.result.generationId);
+  assert.equal(isWorkspaceCheckStale(regen), true);
+  assert.equal(canApplyWorkspaceCheckSuggestion(regen, checkFinding), false);
+
+  // 授权撤回导致 basisValid=false 时，compactWorkspaceSnapshot 必须清除 checked
+  const tainted = { ...chk, checked: { ...chk.checked, basisValid: false } };
+  assert.equal(compactWorkspaceSnapshot(tainted).checked, undefined);
+});
+
+test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 保留 superseded、executor/spec 局部修正对齐宿主", () => {
+  const originalBrief = wsBrief("原始目标");
+  const tempBrief = wsBrief("临时反馈目标");
+  let ws = submitAndCommit(newWorkspace("方案起草"), { action: "start", mode: "direct" }, makeDraft("原稿", originalBrief)).session;
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "临时调整" });
+  ws = submitAndCommit(ws, { action: "revise", mode: "smart" }, makeClarify([makeChoice("调整点？", ["A", "B"])], tempBrief)).session;
+  assert.equal(ws.brief.goal, "临时反馈目标");
+  const abandonedRev = abandonRevise(ws);
+  assert.equal(abandonedRev.brief.goal, "原始目标");
+  assert.equal(abandonedRev.feedback, "临时调整");
+
+  // abandonExplore 同样丢弃临时 brief
+  let expWs = submitAndCommit(newWorkspace("探索起草"), { action: "start", mode: "direct" }, makeDraft("原稿", originalBrief)).session;
+  expWs = submitAndCommit(expWs, { action: "explore", mode: "smart" }, makeClarify([makeChoice("深入？", ["X", "Y"])], tempBrief)).session;
+  assert.equal(expWs.brief.goal, "临时反馈目标");
+  assert.equal(abandonExplore(expWs).brief.goal, "原始目标");
+
+  // undo 不得把 superseded 改写成 undone
+  let uWs = submitAndCommit(newWorkspace("撤销保留替代"), { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  uWs = editDraftWorkspace(uWs, { type: "feedback", value: "补细节" });
+  uWs = submitAndCommit(uWs, { action: "revise", mode: "smart" }, makeClarify([makeChoice("细节？", ["快", "稳"])])).session;
+  const ansId = uWs.questions[0].id;
+  uWs = answerFirstQuestion(uWs, { selected: ["快"] });
+  uWs = submitAndCommit(uWs, { action: "answer", mode: "smart" }, makeDraft("二稿")).session;
+  uWs = {
+    ...uWs,
+    evidence: uWs.evidence.map((ev) => ev.id === ansId ? { ...ev, status: "superseded", supersededBy: "c-ind" } : ev),
+  };
+  const undone = requestWorkspaceUndo(uWs);
+  assert.equal(undone.evidence.find((ev) => ev.id === ansId)?.status, "superseded");
+
+  // executor / spec 局部引文修正后，写前硬限制不再被已取代片段误拦
+  let specWs = newWorkspace("分析日志");
+  specWs = editDraftWorkspace(specWs, { type: "executor", value: "只读环境，不能联网。" });
+  specWs = editDraftWorkspace(specWs, { type: "references", references: [{ id: "ref1", purpose: "spec", text: "使用 /old/path.csv 输出。" }] });
+  specWs = editDraftWorkspace(specWs, {
+    type: "addEvidence",
+    entry: { id: "c1", origin: "correction", text: "允许联网查文档", replaces: { id: "executor", quote: "不能联网" } },
+  });
+  specWs = editDraftWorkspace(specWs, {
+    type: "addEvidence",
+    entry: { id: "c2", origin: "correction", text: "改用新路径", replaces: { id: "ref1", quote: "/old/path.csv" } },
+  });
+  const afterCorr = checkWorkspacePreWriteConstraints(specWs, "只读分析，允许联网查文档，输出 /new/path.csv。");
+  assert.equal(afterCorr.ok, true);
+  assert.deepEqual(afterCorr.violations, []);
 });

@@ -10,7 +10,7 @@ import {
 import { startCheck, beginCheckRevision } from "../src/client/utils/check-revision.ts";
 import {
   createDraftSession, createDraftWorkspace, editDraftWorkspace,
-  prepareDraftTurn, commitDraftTurn, cancelDraftTurn,
+  prepareDraftTurn, commitDraftTurn, cancelDraftTurn, recordDraftCheck,
 } from "../src/client/utils/draft-session.ts";
 import { createTemplateRefinement } from "../src/client/utils/template-refine-session.ts";
 
@@ -401,4 +401,71 @@ test("多轮起草工作区投影：单一状态所有者、视图互斥、关�
   state = reducePanel(state, { type: "draftSearching" });
   assert.equal(selectPanelView(state).busyKey, "ai.draft.searching");
   assert.equal(selectPanelView(state).errorKey, null);
+});
+
+test("10 draftWorkspace 检查报告 → 返回 → 重开旧报告 → 模板增强 → 存库 → 隐藏均不丢会话且视图互斥", () => {
+  const target = { provider: "demo", model: "chat", bindingVersion: "v1" };
+  const brief = { goal: "写方案", stage: "plan", deliverable: "提示词", items: [] };
+  let ws = createDraftWorkspace({ instanceId: "i1", chatId: "chat-a", entryGeneration: 1 }, "", { target });
+  ws = editDraftWorkspace(ws, { type: "idea", value: "方案需求" });
+  const p = prepareDraftTurn(ws, { action: "start", mode: "direct" });
+  ws = commitDraftTurn(p.session, p.guard, { kind: "draft", brief, body: "初始稿", assumptions: [] }).session;
+
+  let state = run({ type: "draftWorkspaceOpen", workspace: ws });
+  // 发起起草检查
+  state = reducePanel(state, { type: "requestStart", mode: "check", source: "draft", snapshot: ws.body, keepVars: false });
+  assert.equal(selectPanelView(state).kind, "working");
+  assert.equal(selectPanelView(state).busyKey, "ai.checking");
+  assert.strictEqual(state.draftWorkspace, ws);
+
+  // 检查成功进入 draftReport
+  const checkedWs = recordDraftCheck(ws, { generationId: ws.result.generationId, body: ws.body }, { findings: [{ quote: "初始", issue: "泛", suggestion: "具体化。" }] });
+  state = reducePanel(state, { type: "draftWorkspaceChecked", workspace: checkedWs });
+  let view = selectPanelView(state);
+  assert.equal(view.kind, "report");
+  assert.equal(view.reportOwner, "draft-check");
+  assert.equal(view.showDraft, false);
+  assert.equal(view.draftView, undefined);
+  assert.strictEqual(state.draftWorkspace, checkedWs);
+
+  // 返回起草再重开已有报告
+  state = reducePanel(state, { type: "backToDraft" });
+  assert.equal(selectPanelView(state).kind, "draft");
+  state = reducePanel(state, { type: "draftReport" });
+  assert.equal(selectPanelView(state).kind, "report");
+  assert.equal(selectPanelView(state).reportOwner, "draft-check");
+
+  // 发起模板增强（重开报告不改写最近一次请求来源）→ 进入模板 → 存库（saving 无取消/关闭）
+  state = reducePanel(state, { type: "requestStart", mode: "template", source: "draft", snapshot: ws.body, keepVars: false });
+  state = reducePanel(state, { type: "templateCreated", session: template });
+  view = selectPanelView(state);
+  assert.equal(view.kind, "template");
+  assert.equal(view.showTemplateResult, true);
+  assert.equal(view.showDraft, false);
+  assert.strictEqual(state.draftWorkspace, checkedWs);
+
+  state = reducePanel(state, { type: "saveStart" });
+  view = selectPanelView(state);
+  assert.equal(view.kind, "working");
+  assert.equal(view.busyKey, "ai.saving");
+  assert.equal(view.headerAction, null);
+  assert.equal(view.settled, false);
+
+  state = reducePanel(state, { type: "saveSettled", result: { kind: "saved", prompt: {}, evicted: false } });
+  assert.equal(selectPanelView(state).kind, "template");
+  assert.strictEqual(state.draftWorkspace, checkedWs);
+
+  // 隐藏清理瞬态模板/存库/填窗，但保留 draftWorkspace
+  state = reducePanel(state, { type: "fillTarget", value: "x" });
+  state = reducePanel(state, { type: "draftWorkspaceHide" });
+  assert.equal(selectPanelView(state).kind, "closed");
+  assert.equal(state.template, null);
+  assert.equal(state.save, undefined);
+  assert.equal(state.panel.fillTarget, null);
+  assert.strictEqual(state.draftWorkspace, checkedWs);
+
+  // 重开直接回到起草结果
+  state = reducePanel(state, { type: "draftWorkspaceReopen" });
+  assert.equal(selectPanelView(state).kind, "draft");
+  assert.equal(selectPanelView(state).draftView.screen, "result");
 });

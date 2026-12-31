@@ -6,6 +6,12 @@ import type {
 } from "../../types.ts";
 import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { MAX_REQUEST_BODY_BYTES } from "../../backup-transfer.ts";
+import {
+  checkEffectiveHardConstraints,
+  type ConstraintCheckResult,
+  type EffectiveConstraintSet,
+  type EffectiveHardConstraint,
+} from "../../draft-constraints.ts";
 import { DRAFT_LIMITS, draftJsonBytes, draftPageFits } from "../../draft-limits.ts";
 
 export interface DraftSession {
@@ -308,10 +314,20 @@ export interface DraftPendingRevision {
   readonly manualReplacements?: readonly ManualChoiceReplacement[];
 }
 
+export interface DraftComposerSnapshot {
+  readonly chatId: string;
+  readonly entryGeneration: number;
+  readonly draft: string;
+  readonly draftRev: number | undefined;
+  readonly occurrencesCount: number;
+  readonly hasClaim: boolean;
+}
+
 export interface DraftWorkspaceSession {
   readonly scope: DraftScope;
   readonly sessionId: string;
   readonly composerBaseline: string;
+  readonly composerBaselineSnapshot?: DraftComposerSnapshot;
   readonly idea: string;
   readonly effectiveIdea: string;
   readonly executor: string;
@@ -564,13 +580,18 @@ function bumpRevision(session: DraftWorkspaceSession): number {
 export function createDraftWorkspace(
   scope: DraftScope,
   composerBaseline: string,
-  options: { readonly sessionId?: string; readonly target?: DraftTarget } = {},
+  options: {
+    readonly sessionId?: string;
+    readonly target?: DraftTarget;
+    readonly composerSnapshot?: DraftComposerSnapshot;
+  } = {},
 ): DraftWorkspaceSession {
   const idea = composerBaseline.trim() ? composerBaseline : "";
   return {
     scope: { ...scope },
     sessionId: options.sessionId ?? `${scope.instanceId}:${scope.chatId}:${scope.entryGeneration}`,
     composerBaseline,
+    ...(options.composerSnapshot ? { composerBaselineSnapshot: { ...options.composerSnapshot } } : {}),
     idea,
     effectiveIdea: idea,
     executor: "",
@@ -1680,11 +1701,28 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
   return { ok: false, code: "schema-mismatch" };
 }
 
+function restoreResultBrief(
+  session: DraftWorkspaceSession,
+): Pick<DraftWorkspaceSession, "brief" | "briefSourceIds" | "briefTainted"> {
+  if (!session.result || session.result.requirementsRevision !== session.requirementsRevision) {
+    return { brief: session.brief, briefSourceIds: session.briefSourceIds, briefTainted: session.briefTainted };
+  }
+  const briefSourceIds = [...new Set([...collectBriefSourceIds(session.result.brief), ...session.result.taintedSourceIds])];
+  const revoked = new Set(session.auth.revokedSourceIds);
+  const briefTainted = !session.result.basisValid || briefSourceIds.some((id) => revoked.has(id));
+  return {
+    brief: briefTainted ? undefined : session.result.brief,
+    briefSourceIds,
+    briefTainted,
+  };
+}
+
 export function abandonExplore(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.exploreGroup) return session;
   const dropIds = new Set(session.exploreGroup.evidenceIds);
   return {
     ...session,
+    ...restoreResultBrief(session),
     step: session.result ? "result" : "idea",
     questions: [],
     questionsSourceIds: [],
@@ -1713,6 +1751,7 @@ export function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSes
   const restoredFeedback = session.pendingRevision?.feedback ?? session.feedback;
   return {
     ...session,
+    ...restoreResultBrief(session),
     step: session.result ? "result" : "idea",
     questions: [],
     questionsSourceIds: [],
@@ -1812,9 +1851,9 @@ function applyWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSessi
   const revoked = new Set(session.auth.revokedSourceIds);
   const restoredBriefTainted = undo.previousBriefSourceIds.some((id) => revoked.has(id))
     || undo.taintedSourceIds.some((id) => revoked.has(id));
-  // Never restore revoked auth or undo independent corrections / tightened restrictions.
+  // Never restore revoked auth, overwrite superseded history, or undo independent corrections / tightened restrictions.
   const evidence = session.evidence.map((ev) => {
-    if (undoneIds.has(ev.id) && !ev.tightenedRestriction && ev.origin !== "rejection") {
+    if (undoneIds.has(ev.id) && ev.status === "active" && !ev.tightenedRestriction && ev.origin !== "rejection") {
       return { ...ev, status: "undone" as const };
     }
     return ev;
@@ -1873,13 +1912,96 @@ export function isWorkspaceCheckStale(session: DraftWorkspaceSession): boolean {
     || !session.result.basisValid;
 }
 
-export function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): DraftWorkspaceSession {
-  if (!session.checked || isWorkspaceCheckStale(session)) return session;
-  if (!session.checked.report.findings.includes(finding)) return session;
+export function canApplyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): boolean {
+  if (!session.checked || isWorkspaceCheckStale(session)) return false;
+  if (!session.checked.report.findings.includes(finding)) return false;
   const previous = session.feedback.trim();
   const feedback = previous ? `${previous}\n\n${finding.suggestion}` : finding.suggestion;
-  if (feedback.length > DRAFT_FEEDBACK_MAX_LENGTH) return session;
+  return feedback.length <= DRAFT_FEEDBACK_MAX_LENGTH;
+}
+
+export function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): DraftWorkspaceSession {
+  if (!canApplyWorkspaceCheckSuggestion(session, finding)) return session;
+  const previous = session.feedback.trim();
+  const feedback = previous ? `${previous}\n\n${finding.suggestion}` : finding.suggestion;
   return { ...session, feedback, step: "result", revision: bumpRevision(session) };
+}
+
+function stripUniqueQuotes(text: string, quotes: readonly string[] | undefined): string {
+  if (!quotes?.length) return text;
+  let result = text;
+  for (const quote of quotes) {
+    if (!quote) continue;
+    if (countOccurrences(result, quote) === 1) {
+      result = result.replace(quote, "");
+    }
+  }
+  return result.trim();
+}
+
+/** 从客户端会话派生当前仍有效的硬约束与明确否决集（对齐 host `deriveEffectiveConstraints`，供写前检查复用）。 */
+export function deriveWorkspaceEffectiveConstraints(
+  session: DraftWorkspaceSession,
+  filledVariables?: readonly string[],
+): EffectiveConstraintSet {
+  const wholeSuperseded = new Set<string>();
+  const quotesById = new Map<string, string[]>();
+  for (const ev of session.evidence) {
+    if (ev.status !== "active" || ev.origin !== "correction" || !ev.replaces) continue;
+    if (ev.replaces.quote === undefined) {
+      wholeSuperseded.add(ev.replaces.id);
+      continue;
+    }
+    const existing = quotesById.get(ev.replaces.id);
+    if (existing) existing.push(ev.replaces.quote);
+    else quotesById.set(ev.replaces.id, [ev.replaces.quote]);
+  }
+  const constraints: EffectiveHardConstraint[] = [];
+  const rejections: Array<{ id: string; text: string }> = [];
+
+  if (!wholeSuperseded.has("idea") && session.effectiveIdea.trim()) {
+    constraints.push({ id: "idea", origin: "idea", text: session.effectiveIdea, preserveLiterals: true });
+  }
+  if (!wholeSuperseded.has("executor") && session.executor.trim()) {
+    const execText = stripUniqueQuotes(session.executor.trim(), quotesById.get("executor"));
+    if (execText) constraints.push({ id: "executor", origin: "executor", text: execText, preserveLiterals: false });
+  }
+  for (const ref of session.references) {
+    if (ref.purpose !== "spec" || wholeSuperseded.has(ref.id) || !ref.text.trim()) continue;
+    const specText = stripUniqueQuotes(ref.text, quotesById.get(ref.id));
+    if (specText) constraints.push({ id: ref.id, origin: "spec", text: specText, preserveLiterals: true });
+  }
+  for (const ev of session.evidence) {
+    if (ev.status !== "active" || wholeSuperseded.has(ev.id)) continue;
+    const textValue = (ev.effectiveText ?? ev.text).trim();
+    if (ev.origin === "rejection") {
+      if (textValue) rejections.push({ id: ev.id, text: textValue });
+      continue;
+    }
+    if (ev.origin === "answer") {
+      const raw = ev.answerType === "text"
+        ? textValue
+        : [...(ev.selected ?? []), ...(textValue ? [textValue] : [])].join("\n").trim();
+      if (raw) constraints.push({ id: ev.id, origin: "answer", text: raw, preserveLiterals: true });
+      continue;
+    }
+    if (!textValue) continue;
+    const preserveLiterals = ev.origin !== "correction" && ev.origin !== "feedback";
+    constraints.push({ id: ev.id, origin: ev.origin, text: textValue, preserveLiterals });
+  }
+  return {
+    constraints,
+    rejections,
+    ...(filledVariables?.length ? { filledVariables } : {}),
+  };
+}
+
+export function checkWorkspacePreWriteConstraints(
+  session: DraftWorkspaceSession,
+  text: string,
+  filledVariables?: readonly string[],
+): ConstraintCheckResult {
+  return checkEffectiveHardConstraints(text, deriveWorkspaceEffectiveConstraints(session, filledVariables));
 }
 
 export function cancelDraftTurn(session: DraftWorkspaceSession, requestId?: string): DraftWorkspaceSession {
@@ -2259,7 +2381,7 @@ export function compactWorkspaceSnapshot(session: DraftWorkspaceSession): DraftW
     inFlight: undefined,
     lastFailure: undefined,
     search: session.search?.status === "found" ? session.search : undefined,
-    checked: session.checked && !isWorkspaceCheckStale(session) ? session.checked : undefined,
+    checked: session.checked && session.checked.basisValid ? session.checked : undefined,
   };
 }
 
