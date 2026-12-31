@@ -27,21 +27,27 @@ import { createAIRequestLifecycle } from "./ai-request-lifecycle.ts";
 import { api, ApiError } from "./api.ts";
 import { requestConfirm, type ConfirmRequest } from "./confirm.ts";
 import {
+  abandonExplore as abandonExploreSession,
   abandonWorkspace,
+  adoptOldDraft as adoptOldDraftSession,
   authorizeDraftTarget,
   cancelDraftTurn,
+  cancelWorkspaceOverwrite,
   clearDraftTarget,
   commitDraftTurn,
+  confirmWorkspaceOverwrite,
   createDraftWorkspace,
   createDraftWorkspaceStore,
   disposeInstanceWorkspaces,
   editDraftWorkspace,
+  exitOldDraft as exitOldDraftSession,
   failDraftTurn,
   getWorkspace,
   prepareDraftRetry,
   prepareDraftTurn,
   putWorkspace,
   rebindWorkspaceEntry,
+  viewOldDraft as viewOldDraftSession,
   type DraftCommitGuard,
   type DraftTurnIntent,
   type DraftWorkspaceEdit,
@@ -138,6 +144,10 @@ export function draftErrorKey(errOrCode: unknown): PromptEnhancerKey {
       case "version-incompatible": return "ai.draft.error.versionIncompatible";
       case "input-limit": return "ai.draft.error.inputLimit";
       case "invalid-input": return "ai.draft.error.invalidInput";
+      case "quote-not-found": return "ai.draft.error.quoteNotFound";
+      case "hard-conflict": return "ai.draft.error.hardConflict";
+      case "reauth-required": return "ai.draft.error.reauthRequired";
+      case "busy": return "ai.draft.error.busy";
       case "page-budget-exceeded": return "ai.draft.pageBudgetExceeded";
       case "no-llm": return "ai.code.noLlm";
       case "route": return "ai.code.route";
@@ -156,7 +166,7 @@ export function canSubmitDraftTurn(
   intent: DraftTurnIntent,
 ): boolean {
   const { workspace, view, targetProbe } = snapshot;
-  if (!workspace || view.waiting || workspace.inFlight) return false;
+  if (!workspace || view.waiting || workspace.inFlight || workspace.pendingOverwrite) return false;
   if (targetProbe.kind !== "ready" || !workspace.auth.target) return false;
   const check = prepareDraftTurn(workspace, intent);
   return check.ok;
@@ -508,7 +518,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   function editWorkspace(edit: DraftWorkspaceEdit): void {
     const ws = panel.draftWorkspace;
-    if (!ws || activeRequest?.kind === "turn") return;
+    if (!ws || activeRequest?.kind === "turn" || ws.pendingOverwrite) return;
     const next = editDraftWorkspace(ws, edit);
     if (next === ws) return;
     if (persistWorkspace(next)) emit();
@@ -517,10 +527,10 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   async function executePreparedTurn(
     ws: DraftWorkspaceSession,
     prepared: Extract<ReturnType<typeof prepareDraftTurn>, { ok: true }>,
-  ): Promise<void> {
-    if (!currentInstanceId || !isVisible()) return;
+  ): Promise<boolean> {
+    if (!currentInstanceId || !isVisible()) return false;
     const instanceId = currentInstanceId;
-    if (!persistWorkspace(prepared.session)) return;
+    if (!persistWorkspace(prepared.session)) return false;
     const token: ActiveRequestToken = {
       kind: "turn",
       instanceId,
@@ -532,6 +542,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     };
     activeRequest = token;
     elapsedSeconds = 0;
+    let committedOk = false;
 
     await requests.start({
       onStart: () => {
@@ -550,12 +561,12 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
           emit();
           return;
         }
-        if (committed.session.result && result.warnings?.length) {
-          warningsByResult.set(
-            `${committed.session.sessionId}:${committed.session.result.generationId}`,
-            result.warnings,
-          );
+        const warningGenId = committed.session.pendingOverwrite?.candidate.generationId
+          ?? committed.session.result?.generationId;
+        if (warningGenId && result.warnings?.length) {
+          warningsByResult.set(`${committed.session.sessionId}:${warningGenId}`, result.warnings);
         }
+        committedOk = true;
         persistWorkspace(committed.session);
         panel = reducePanel(panel, { type: "clearError" });
         emit();
@@ -595,32 +606,110 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         // cancelActiveRequest already invalidated and updated workspace state before abort.
       },
     });
+    return committedOk;
   }
 
-  async function submitTurn(intent: DraftTurnIntent): Promise<void> {
+  async function submitTurn(intent: DraftTurnIntent): Promise<boolean> {
     const ws = panel.draftWorkspace;
-    if (!ws || !isVisible() || activeRequest) return;
-    if (targetProbe.kind !== "ready" || !ws.auth.target) return;
+    if (!ws || !isVisible() || activeRequest) return false;
+    if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftTurn(ws, intent);
     if (!prepared.ok) {
       panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prepared.code) });
       emit();
-      return;
+      return false;
     }
-    await executePreparedTurn(ws, prepared);
+    return executePreparedTurn(ws, prepared);
   }
 
-  async function retryLastTurn(): Promise<void> {
+  async function retryLastTurn(): Promise<boolean> {
     const ws = panel.draftWorkspace;
-    if (!ws || !isVisible() || activeRequest) return;
-    if (targetProbe.kind !== "ready" || !ws.auth.target) return;
+    if (!ws || !isVisible() || activeRequest) return false;
+    if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftRetry(ws);
     if (!prepared.ok) {
       panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prepared.code) });
       emit();
-      return;
+      return false;
     }
-    await executePreparedTurn(ws, prepared);
+    return executePreparedTurn(ws, prepared);
+  }
+
+  function confirmOverwrite(): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest || !ws.pendingOverwrite) return false;
+    const next = confirmWorkspaceOverwrite(ws);
+    if (next === ws) return false;
+    if (!persistWorkspace(next)) return false;
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function cancelOverwrite(): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest || !ws.pendingOverwrite) return false;
+    const candidateGenId = ws.pendingOverwrite.candidate.generationId;
+    const next = cancelWorkspaceOverwrite(ws);
+    if (next === ws) return false;
+    if (!persistWorkspace(next)) return false;
+    warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function abandonExplore(): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest || !ws.exploreGroup) return false;
+    const candidateGenId = ws.pendingOverwrite?.from === "explore"
+      ? ws.pendingOverwrite.candidate.generationId
+      : undefined;
+    const next = abandonExploreSession(ws);
+    if (next === ws) return false;
+    if (!persistWorkspace(next)) return false;
+    if (candidateGenId) warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function viewOldDraft(): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest) return false;
+    const next = viewOldDraftSession(ws);
+    if (next === ws) return false;
+    if (!persistWorkspace(next)) return false;
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function exitOldDraft(): boolean {
+    const ws = panel.draftWorkspace;
+    if (!ws || activeRequest) return false;
+    const next = exitOldDraftSession(ws);
+    if (next === ws) return false;
+    if (!persistWorkspace(next)) return false;
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return true;
+  }
+
+  function adoptOldDraft(): { ok: true } | { ok: false; code: "hard-conflict" | "no-draft" | "reauth-required" | "busy" } {
+    const ws = panel.draftWorkspace;
+    if (!ws) return { ok: false, code: "no-draft" };
+    if (activeRequest) return { ok: false, code: "busy" };
+    const result = adoptOldDraftSession(ws);
+    if (!result.ok) {
+      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(result.code) });
+      emit();
+      return result;
+    }
+    if (!persistWorkspace(result.session)) return { ok: false, code: "busy" };
+    panel = reducePanel(panel, { type: "clearError" });
+    emit();
+    return { ok: true };
   }
 
   async function searchSources(queryOverride?: string): Promise<void> {
@@ -670,7 +759,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function copyBody(): Promise<void> {
     const ws = panel.draftWorkspace;
-    if (!ws || !ws.body.trim()) return;
+    if (!ws) return;
+    const text = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
+    if (!text.trim()) return;
     const sessionId = ws.sessionId;
     const pending: CopyFeedback = { target: "result" };
     cancelCopyTimer?.();
@@ -680,7 +771,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
     let label: "ai.copied" | "ai.copyFail" = "ai.copied";
     try {
-      await deps.writeClipboard(ws.body);
+      await deps.writeClipboard(text);
     } catch {
       label = "ai.copyFail";
     }
@@ -759,6 +850,12 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     probeTarget,
     submitTurn,
     retryLastTurn,
+    confirmOverwrite,
+    cancelOverwrite,
+    abandonExplore,
+    viewOldDraft,
+    exitOldDraft,
+    adoptOldDraft,
     searchSources,
     cancelActiveRequest,
     copyBody,

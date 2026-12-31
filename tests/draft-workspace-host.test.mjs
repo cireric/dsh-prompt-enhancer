@@ -571,3 +571,275 @@ test("评审回归：单调 entryGeneration、预算超限保留原稿与 warnin
   assert.equal(host.getSnapshot().copyFeedback, null);
   host.dispose();
 });
+
+// ── Ticket 08: U6b / U6c / U6i / explore / overwrite / old-draft ─────────────
+
+test("08 简单直达与复杂多轮：1–2 问、推荐不预选、部分/全空直出、U6b 检查点零后台请求", async () => {
+  const makeClarify = (questions) => ({ kind: "clarify", brief: BRIEF, questions });
+  let turnImpl = async () => makeDraftResult("感谢您的帮助。");
+  const { host, calls } = makeHarness({
+    draftTurn: async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      return turnImpl(payload, signal);
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-simple", 1);
+
+  // 简单需求一次智能起草直接到正文
+  await host.startNewWorkspace({ chatId: "chat-simple", entryGeneration: 1, composerDraft: "写一封简短的感谢邮件" });
+  await host.probeTarget();
+  const okSimple = await host.submitTurn({ action: "start", mode: "smart" });
+  assert.equal(okSimple, true);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+  assert.equal(host.getSnapshot().workspace?.body, "感谢您的帮助。");
+  assert.equal(calls.turn.length, 1);
+
+  // 复杂需求：第 1–3 轮推进到 U6b 检查点
+  host.bindEntry("chat-u6b", 2);
+  await host.startNewWorkspace({ chatId: "chat-u6b", entryGeneration: 2, composerDraft: "设计协作工具" });
+  await host.probeTarget();
+  turnImpl = async () => makeClarify([
+    { type: "single", question: "部署方式？", impact: "决定成本", options: ["本地", "云端"], recommendation: { option: "本地", reason: "零外发" } },
+    { type: "multiple", question: "目标平台？", impact: "决定端", options: ["Web", "桌面"] },
+  ]);
+  assert.equal(await host.submitTurn({ action: "start", mode: "smart" }), true);
+  assert.equal(host.getSnapshot().workspace?.questions.length, 2);
+  assert.deepEqual(host.getSnapshot().workspace?.answerDrafts[host.getSnapshot().workspace.questions[0].id].selected, []);
+
+  // 第 1 轮仅填补充文字即可提交
+  for (let i = 1; i <= 3; i++) {
+    const q0 = host.getSnapshot().workspace.questions[0].id;
+    host.editWorkspace({ type: "answerText", questionId: q0, text: `回答-${i}` });
+    assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
+  }
+  assert.equal(host.getSnapshot().workspace?.step, "checkpoint");
+  assert.equal(host.getSnapshot().workspace?.checkpoint?.afterRound, 3);
+
+  // U6b: 点击继续澄清不触发后台请求
+  const beforeContinue = calls.turn.length;
+  host.editWorkspace({ type: "continueCheckpoint" });
+  assert.equal(host.getSnapshot().workspace?.step, "questions");
+  assert.equal(calls.turn.length, beforeContinue);
+
+  // 全空直接生成也允许并带上空回答数组
+  turnImpl = async () => makeDraftResult("按当前理解生成的正文");
+  assert.equal(await host.submitTurn({ action: "answer", mode: "direct" }), true);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+  assert.deepEqual(calls.turn.at(-1).payload.turn.answers, []);
+  host.dispose();
+});
+
+test("08 U6c 修正与旧稿回看/采纳 + U6i 第 5 轮改历史第 6 轮检查点直出失败重试", async () => {
+  const makeClarify = (q) => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: q, impact: "范围", options: ["云端", "离线"] }] });
+  let turnImpl = async () => makeClarify("部署？");
+  const { host, calls } = makeHarness({
+    draftTurn: async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      return turnImpl(payload, signal);
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-u6i", 1);
+  await host.startNewWorkspace({ chatId: "chat-u6i", entryGeneration: 1, composerDraft: "构建分析工具" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "smart" });
+  const firstQId = host.getSnapshot().workspace.questions[0].id;
+
+  // 推进到第 5 轮
+  for (let i = 1; i <= 4; i++) {
+    const qid = host.getSnapshot().workspace.questions[0].id;
+    host.editWorkspace({ type: "toggleOption", questionId: qid, option: "云端" });
+    turnImpl = async () => makeClarify(`Q${i + 1}`);
+    await host.submitTurn({ action: "answer", mode: "smart" });
+    if (i === 3) host.editWorkspace({ type: "continueCheckpoint" });
+  }
+  assert.equal(host.getSnapshot().workspace?.roundCount, 4);
+  const q5 = host.getSnapshot().workspace.questions[0].id;
+  host.editWorkspace({ type: "toggleOption", questionId: q5, option: "云端" });
+  turnImpl = async () => makeDraftResult("旧稿：写入数据库。");
+  await host.submitTurn({ action: "answer", mode: "direct" });
+  assert.equal(host.getSnapshot().workspace?.roundCount, 5);
+
+  // U6c: 添加硬要求后，修正第 1 轮取消返回 false（不丢输入）
+  host.editWorkspace({ type: "addEvidence", entry: { id: "ev-ro", origin: "requirement", text: "只读分析，禁止写入。", hard: true } });
+  const cancelRes = Promise.withResolvers();
+  turnImpl = async () => cancelRes.promise;
+  const pendingCorr = host.submitTurn({
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: firstQId }, text: "完全离线" },
+  });
+  host.cancelActiveRequest();
+  cancelRes.resolve(makeClarify("迟到问题"));
+  assert.equal(await pendingCorr, false);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+
+  // 真正提交第 1 轮修正 → 轮数仍为 5，进入 questions
+  turnImpl = async () => makeClarify("Q6");
+  assert.equal(await host.submitTurn({
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: firstQId }, text: "完全离线" },
+  }), true);
+  assert.equal(host.getSnapshot().workspace?.roundCount, 5);
+  assert.equal(host.getSnapshot().workspace?.step, "questions");
+
+  // 回看旧稿与返回原步骤（U6c），硬冲突旧稿拒绝采纳
+  assert.equal(host.viewOldDraft(), true);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+  assert.equal(host.getSnapshot().workspace?.viewingOldDraft, true);
+  const badAdopt = host.adoptOldDraft();
+  assert.deepEqual(badAdopt, { ok: false, code: "hard-conflict" });
+  assert.equal(host.getSnapshot().errorKey, "ai.draft.error.hardConflict");
+  assert.equal(host.exitOldDraft(), true);
+  assert.equal(host.getSnapshot().workspace?.step, "questions");
+
+  // U6i: 第 6 轮提交进入检查点（绝不展示第 7 轮），直出失败后重试保持 finishOnly 且不重复计轮
+  const q6 = host.getSnapshot().workspace.questions[0].id;
+  host.editWorkspace({ type: "toggleOption", questionId: q6, option: "离线" });
+  turnImpl = async () => makeClarify("Q7");
+  assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
+  assert.equal(host.getSnapshot().workspace?.step, "checkpoint");
+  assert.equal(host.getSnapshot().workspace?.checkpoint?.afterRound, 6);
+
+  turnImpl = async () => { throw new ApiError("timeout", 503, false, "timeout"); };
+  assert.equal(await host.submitTurn({ action: "answer", mode: "direct" }), false);
+  assert.equal(calls.turn.at(-1).payload.turn.finishOnly, true);
+  assert.equal(host.getSnapshot().workspace?.step, "checkpoint");
+  assert.equal(host.getSnapshot().canRetry, true);
+
+  turnImpl = async () => makeDraftResult("第 6 轮直出正文");
+  assert.equal(await host.retryLastTurn(), true);
+  assert.equal(host.getSnapshot().workspace?.roundCount, 6);
+  assert.equal(host.getSnapshot().workspace?.body, "第 6 轮直出正文");
+  host.dispose();
+});
+
+test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、abandonExplore 及双击并发保护", async () => {
+  const warnCandidate = [{ code: "unverified-inference-upgrade", sourceId: "idea" }];
+  let turnImpl = async () => makeDraftResult("初稿");
+  const { host, calls } = makeHarness({
+    draftTurn: async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      return turnImpl(payload, signal);
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-exp", 1);
+  await host.startNewWorkspace({ chatId: "chat-exp", entryGeneration: 1, composerDraft: "写方案" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // 手改初稿
+  host.editWorkspace({ type: "body", value: "手改初稿" });
+
+  // explore 若模型越权返回 draft 必须拒绝
+  turnImpl = async () => makeDraftResult("越权换稿");
+  assert.equal(await host.submitTurn({ action: "explore", mode: "smart" }), false);
+  assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
+  assert.equal(host.getSnapshot().errorKey, "ai.code.schemaMismatch");
+
+  // explore 返回 clarify：进入探索组但不换稿
+  turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "受众？", impact: "语气", options: ["技术", "管理"] }] });
+  assert.equal(await host.submitTurn({ action: "explore", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.exploreGroup);
+  assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
+
+  // abandonExplore 保留手改稿与原结果
+  assert.equal(host.abandonExplore(), true);
+  assert.equal(host.getSnapshot().workspace?.step, "result");
+  assert.equal(host.getSnapshot().workspace?.exploreGroup, undefined);
+  assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
+
+  // 再次 explore 并由后续 answer 产出新稿（含候选 warnings）：挂起覆盖确认，不污染旧稿 warnings
+  assert.equal(await host.submitTurn({ action: "explore", mode: "smart" }), true);
+  const qid = host.getSnapshot().workspace.questions[0].id;
+  host.editWorkspace({ type: "toggleOption", questionId: qid, option: "技术" });
+  turnImpl = async () => makeDraftResult("探索新版正文", { warnings: warnCandidate });
+  assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.pendingOverwrite);
+  assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
+  assert.equal(host.getSnapshot().warnings.length, 0, "candidate warnings must not attach to old draft");
+  assert.equal(canSubmitDraftTurn(host.getSnapshot(), { action: "regenerate", mode: "direct" }), false);
+
+  // 取消覆盖保留手改稿并清理候选 warnings
+  assert.equal(host.cancelOverwrite(), true);
+  assert.equal(host.getSnapshot().workspace?.pendingOverwrite, undefined);
+  assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
+  assert.equal(host.getSnapshot().warnings.length, 0);
+
+  // 再次产生覆盖并确认：新稿生效且候选 warnings 可见
+  turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "受众？", impact: "语气", options: ["技术", "管理"] }] });
+  assert.equal(await host.submitTurn({ action: "explore", mode: "smart" }), true);
+  const qid2 = host.getSnapshot().workspace.questions[0].id;
+  host.editWorkspace({ type: "toggleOption", questionId: qid2, option: "管理" });
+  turnImpl = async () => makeDraftResult("确认后的新版正文", { warnings: warnCandidate });
+  assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
+  assert.equal(host.confirmOverwrite(), true);
+  assert.equal(host.getSnapshot().workspace?.body, "确认后的新版正文");
+  assert.equal(host.getSnapshot().warnings.length, 1);
+
+  // 双击保护：在途时 confirmOverwrite/viewOldDraft/submitTurn 均被拒绝
+  const deferred = Promise.withResolvers();
+  turnImpl = async () => deferred.promise;
+  const beforeDouble = calls.turn.length;
+  const p1 = host.submitTurn({ action: "explore", mode: "smart" });
+  const p2 = host.submitTurn({ action: "explore", mode: "smart" });
+  assert.equal(await p2, false);
+  assert.equal(host.viewOldDraft(), false);
+  assert.equal(calls.turn.length, beforeDouble + 1);
+  deferred.resolve({ kind: "clarify", brief: BRIEF, questions: [{ type: "text", question: "补充？", impact: "细节" }] });
+  assert.equal(await p1, true);
+
+  // error key mappings
+  assert.equal(draftErrorKey("quote-not-found"), "ai.draft.error.quoteNotFound");
+  assert.equal(draftErrorKey("hard-conflict"), "ai.draft.error.hardConflict");
+  assert.equal(draftErrorKey("reauth-required"), "ai.draft.error.reauthRequired");
+  assert.equal(draftErrorKey("busy"), "ai.draft.error.busy");
+  host.dispose();
+});
+
+test("08 评审回归：viewingOldDraft 复制 modelBody、correct quote-not-found 显式报错、pendingOverwrite 禁 edit/canRetry", async () => {
+  let turnImpl = async () => makeDraftResult("旧稿正文内容");
+  const { host, calls } = makeHarness({
+    draftTurn: async (payload, signal) => {
+      calls.turn.push({ payload, signal });
+      return turnImpl(payload, signal);
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-r8", 1);
+  await host.startNewWorkspace({ chatId: "chat-r8", entryGeneration: 1, composerDraft: "初始需求" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+  host.editWorkspace({ type: "body", value: "已手改的正文内容" });
+
+  // viewingOldDraft 时复制按钮必须复制画面展示的旧稿 modelBody 而非手改的 ws.body
+  assert.equal(host.viewOldDraft(), true);
+  await host.copyBody();
+  assert.equal(calls.clipboard.at(-1), "旧稿正文内容");
+  assert.equal(host.exitOldDraft(), true);
+
+  // quote-not-found 经 submitTurn 返回 false 并暴露 errorKey
+  const okBadQuote = await host.submitTurn({
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: "idea", quote: "完全不存在的词" }, text: "新词" },
+  });
+  assert.equal(okBadQuote, false);
+  assert.equal(host.getSnapshot().errorKey, "ai.draft.error.quoteNotFound");
+
+  // pendingOverwrite 期间：editWorkspace 被阻止、canRetry === false
+  turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "受众？", impact: "语气", options: ["A", "B"] }] });
+  assert.equal(await host.submitTurn({ action: "explore", mode: "smart" }), true);
+  const qid = host.getSnapshot().workspace.questions[0].id;
+  host.editWorkspace({ type: "toggleOption", questionId: qid, option: "A" });
+  turnImpl = async () => makeDraftResult("新探索候选稿");
+  assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
+  assert.ok(host.getSnapshot().workspace?.pendingOverwrite);
+  assert.equal(host.getSnapshot().canRetry, false);
+  host.editWorkspace({ type: "body", value: "不应写入的修改" });
+  assert.equal(host.getSnapshot().workspace?.body, "已手改的正文内容");
+  host.dispose();
+});

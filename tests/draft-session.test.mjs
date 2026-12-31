@@ -1207,3 +1207,71 @@ test("工作区辅助：clearDraftTarget、rebindWorkspaceEntry、canFillWorkspa
   assert.equal(queryChanged.search, undefined);
   assert.deepEqual(queryChanged.sources, []);
 });
+
+test("08 探索状态加固：EvidenceRecord.round/turnId、viewOldDraft/exitOldDraft 恢复原步、旧稿只读与 pendingOverwrite 阻断并发提交", () => {
+  let ws = newWorkspace("梳理部署方案");
+  ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("部署？", ["云端", "离线"])])).session;
+  ws = answerFirstQuestion(ws, { selected: ["云端"] });
+  const ansRes = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("语言？", ["中文", "英文"])]));
+  ws = ansRes.session;
+  const answerEv = ws.evidence.find((e) => e.origin === "answer");
+  assert.equal(answerEv.round, 1);
+  assert.ok(answerEv.turnId);
+
+  // 出稿并推进到第 3 轮检查点（保留旧稿 result）
+  ws = answerFirstQuestion(ws, { selected: ["中文"] });
+  ws = submitAndCommit(ws, { action: "answer", mode: "direct" }, makeDraft("第一版正文")).session;
+  ws = submitAndCommit(ws, { action: "explore", mode: "smart" }, makeClarify([makeChoice("E1")])).session;
+  for (let i = 1; i <= 3; i++) {
+    ws = answerFirstQuestion(ws, { selected: ["中文"] });
+    ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice(`E${i + 1}`)])).session;
+  }
+  assert.equal(ws.step, "checkpoint");
+
+  // 从 checkpoint 进入 viewOldDraft，编辑 body 被拒（严格只读），exitOldDraft 恢复 checkpoint
+  const viewing = viewOldDraft(ws);
+  assert.equal(viewing.step, "result");
+  assert.equal(viewing.viewingOldDraft, true);
+  assert.equal(viewing.viewingOldDraftFrom, "checkpoint");
+  assert.strictEqual(editDraftWorkspace(viewing, { type: "body", value: "试图改旧稿" }), viewing);
+  const exited = exitOldDraft(viewing);
+  assert.equal(exited.step, "checkpoint");
+  assert.equal(exited.viewingOldDraft, false);
+  assert.equal(exited.viewingOldDraftFrom, undefined);
+
+  // abandonExplore 清除 viewingOldDraft / viewingOldDraftFrom
+  const abandoned = abandonExplore(viewing);
+  assert.equal(abandoned.viewingOldDraft, false);
+  assert.equal(abandoned.viewingOldDraftFrom, undefined);
+
+  // abandonRevise 清除 viewingOldDraft / viewingOldDraftFrom
+  let revWs = submitAndCommit(newWorkspace("改写回看"), { action: "start", mode: "direct" }, makeDraft("初稿")).session;
+  revWs = editDraftWorkspace(revWs, { type: "feedback", value: "精简" });
+  revWs = submitAndCommit(revWs, { action: "revise", mode: "smart" }, makeClarify([makeChoice("删哪？")])).session;
+  const revViewing = viewOldDraft(revWs);
+  const revAbandoned = abandonRevise(revViewing);
+  assert.equal(revAbandoned.viewingOldDraft, false);
+  assert.equal(revAbandoned.viewingOldDraftFrom, undefined);
+
+  // 纯选择题答案支持用已选 option 作为局部修正 quote（不误报 quote-not-found）
+  let choiceCorr = submitAndCommit(newWorkspace("选框架"), { action: "start", mode: "smart" }, makeClarify([makeChoice("框架？", ["React", "Vue"])])).session;
+  const choiceQId = choiceCorr.questions[0].id;
+  choiceCorr = answerFirstQuestion(choiceCorr, { selected: ["React"] });
+  choiceCorr = submitAndCommit(choiceCorr, { action: "answer", mode: "smart" }, makeDraft("使用 React。")).session;
+  const choiceQuotePrep = prepareDraftTurn(choiceCorr, {
+    action: "correct",
+    mode: "smart",
+    correction: { replaces: { id: choiceQId, quote: "React" }, text: "Vue" },
+  });
+  assert.equal(choiceQuotePrep.ok, true);
+
+  // 手改后 explore 返回 draft → pendingOverwrite 期间 prepareDraftTurn 拒绝提交
+  let ow = submitAndCommit(newWorkspace("探索覆盖"), { action: "start", mode: "direct" }, makeDraft("原稿")).session;
+  ow = editDraftWorkspace(ow, { type: "body", value: "手改稿" });
+  ow = submitAndCommit(ow, { action: "explore", mode: "smart" }, makeClarify([makeChoice("深入？")])).session;
+  ow = answerFirstQuestion(ow, { selected: ["中文"] });
+  ow = submitAndCommit(ow, { action: "answer", mode: "smart" }, makeDraft("新候选稿")).session;
+  assert.ok(ow.pendingOverwrite);
+  assert.deepEqual(prepareDraftTurn(ow, { action: "regenerate", mode: "direct" }), { ok: false, code: "busy" });
+  assert.deepEqual(prepareDraftTurn(ow, { action: "explore", mode: "smart" }), { ok: false, code: "busy" });
+});

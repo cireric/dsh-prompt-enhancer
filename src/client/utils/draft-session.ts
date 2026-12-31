@@ -196,6 +196,8 @@ export interface EvidenceRecord {
   readonly dependsOn?: readonly string[];
   readonly hard?: boolean;
   readonly tightenedRestriction?: boolean;
+  readonly round?: number;
+  readonly turnId?: string;
   readonly reviseGroupId?: string;
   readonly exploreGroupId?: string;
   readonly derivedFromSourceIds?: readonly string[];
@@ -344,6 +346,7 @@ export interface DraftWorkspaceSession {
   readonly pendingOverwrite?: { readonly candidate: DraftResultRecord; readonly from: "explore" | "regenerate" | "answer" };
   readonly pendingUndoConfirm?: boolean;
   readonly viewingOldDraft: boolean;
+  readonly viewingOldDraftFrom?: DraftWorkspaceStep;
   readonly checked?: {
     readonly generationId: string;
     readonly body: string;
@@ -675,6 +678,7 @@ export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWo
       };
     }
     case "body":
+      if (session.viewingOldDraft) return session;
       return { ...session, body: edit.value, revision: rev };
     case "feedback":
       return { ...session, feedback: edit.value, revision: rev };
@@ -822,7 +826,12 @@ function sourceTextById(session: DraftWorkspaceSession, id: string): string | un
   if (id === "idea") return session.effectiveIdea;
   if (id === "executor") return session.executor || undefined;
   const ev = session.evidence.find((item) => item.id === id && item.status === "active");
-  if (ev) return ev.effectiveText ?? ev.text;
+  if (ev) {
+    if (ev.origin === "answer" && ev.selected?.length) {
+      return [...ev.selected, ev.effectiveText ?? ev.text].filter(Boolean).join(" / ");
+    }
+    return ev.effectiveText ?? ev.text;
+  }
   const ref = session.references.find((item) => item.id === id);
   if (ref) return ref.text;
   const src = session.sources.find((item) => item.id === id);
@@ -930,13 +939,25 @@ function applyCorrectionUpdate(
 }
 
 export function viewOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
-  if (!session.result) return session;
-  return { ...session, viewingOldDraft: true, step: "result", revision: bumpRevision(session) };
+  if (!session.result || session.viewingOldDraft) return session;
+  return {
+    ...session,
+    viewingOldDraft: true,
+    viewingOldDraftFrom: session.step,
+    step: "result",
+    revision: bumpRevision(session),
+  };
 }
 
 export function exitOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.viewingOldDraft) return session;
-  return { ...session, viewingOldDraft: false, revision: bumpRevision(session) };
+  return {
+    ...session,
+    step: session.viewingOldDraftFrom ?? "result",
+    viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
+    revision: bumpRevision(session),
+  };
 }
 
 function targetsEqual(a: DraftTarget | undefined, b: DraftTarget | undefined): boolean {
@@ -961,6 +982,7 @@ export function adoptOldDraft(session: DraftWorkspaceSession): { ok: true; sessi
       step: "result",
       body: session.result.modelBody,
       viewingOldDraft: false,
+      viewingOldDraftFrom: undefined,
       revision: bumpRevision(session),
     },
   };
@@ -1020,6 +1042,7 @@ function buildResultRecord(
 
 export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTurnIntent): DraftTurnPreparation {
   if (session.inFlight) return { ok: false, code: "busy" };
+  if (session.pendingOverwrite) return { ok: false, code: "busy" };
   const target = session.auth.target;
   if (!target) return { ok: false, code: "not-configured" };
   if (isBlank(session.effectiveIdea)) return { ok: false, code: "invalid-input" };
@@ -1284,6 +1307,7 @@ function toQuestionsState(
     briefSourceIds: collectBriefAndChatSourceIds(brief, request),
     briefTainted: false,
     viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     nextSeq,
     ...extra,
   };
@@ -1313,6 +1337,7 @@ function toResultState(
     body: record.modelBody,
     feedback: "",
     viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     nextSeq,
     ...extra,
   };
@@ -1389,7 +1414,9 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
     const isFinishOnly = request.mode === "direct" && request.turn.finishOnly === true;
     const turnId = request.turn.id;
     if (!isFinishOnly && base.committedTurnIds.includes(turnId)) return { ok: false, code: "duplicate-turn" };
+    const nextRoundCount = isFinishOnly ? base.roundCount : base.roundCount + 1;
     const tagExtra: Partial<EvidenceRecord> = {
+      ...(isFinishOnly ? {} : { round: nextRoundCount, turnId }),
       ...(base.exploreGroup ? { exploreGroupId: base.exploreGroup.id } : {}),
       ...(base.reviseGroup ? { reviseGroupId: base.reviseGroup.id } : {}),
       ...(base.questionsSourceIds.length > 0 ? { derivedFromSourceIds: base.questionsSourceIds } : {}),
@@ -1397,7 +1424,6 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
     const addedAnswers = isFinishOnly ? [] : request.turn.answers.map((ans) => answerToEvidence(ans, tagExtra));
     const addedIds = addedAnswers.map((a) => a.id);
     const newEvidence = isFinishOnly ? base.evidence : [...base.evidence, ...addedAnswers];
-    const nextRoundCount = isFinishOnly ? base.roundCount : base.roundCount + 1;
     const nextCommitted = isFinishOnly ? base.committedTurnIds : [...base.committedTurnIds, turnId];
     const nextExploreGroup = base.exploreGroup ? {
       ...base.exploreGroup,
@@ -1573,6 +1599,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
           briefSourceIds,
           briefTainted: false,
           viewingOldDraft: false,
+          viewingOldDraftFrom: undefined,
           nextSeq: seq,
         },
       };
@@ -1666,6 +1693,8 @@ export function abandonExplore(session: DraftWorkspaceSession): DraftWorkspaceSe
     checkpoint: undefined,
     stopped: undefined,
     exploreGroup: undefined,
+    viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     pendingOverwrite: session.pendingOverwrite?.from === "explore" ? undefined : session.pendingOverwrite,
     // Keep tightened restrictions & independent evidence untouched.
     evidence: session.evidence.map((ev) =>
@@ -1693,6 +1722,8 @@ export function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSes
     stopped: undefined,
     reviseGroup: undefined,
     pendingRevision: undefined,
+    viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     feedback: restoredFeedback,
     evidence: session.evidence.map((ev) =>
       groupId && ev.reviseGroupId === groupId && !ev.tightenedRestriction && ev.status === "active"
@@ -1730,6 +1761,7 @@ export function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): Draft
     feedback: "",
     ...(from === "regenerate" ? { undo: undefined } : {}),
     viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     revision: bumpRevision(session),
   };
 }
@@ -1805,6 +1837,7 @@ function applyWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSessi
     pendingUndoConfirm: undefined,
     checked: undefined,
     viewingOldDraft: false,
+    viewingOldDraftFrom: undefined,
     revision: bumpRevision(session),
   };
 }

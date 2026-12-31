@@ -38,12 +38,12 @@ const CLARIFY_RULES =
 const DRAFT_SCHEMA =
   '出稿：{"kind":"draft","brief":BRIEF,"body":"完整提示词","assumptions":["关键假设"],"missingInputs":["执行前索取的具体材料或确认事项"],"toVerify":["待核实步骤"]}。assumptions、missingInputs 和 toVerify 没有对应项时用空数组。assumptions 引用正文中说明关键假设的原句，不另写同义说明。missingInputs 和 toVerify 写成执行者能采取的具体行动且不得放宽或违反有效硬限制。';
 const CLARIFY_SCHEMA =
-  '追问：{"kind":"clarify","brief":BRIEF,"questions":[{"type":"single|multiple|text","question":"问题","impact":"分歧及影响","options":["选项"],"recommendation":{"option":"选项","reason":"理由"}}]}（text 题省略 options 和 recommendation）。';
+  '追问：{"kind":"clarify","brief":BRIEF,"questions":[{"type":"single|multiple|text","question":"问题","impact":"分歧及影响","options":["选项"],"recommendation":{"option":"选项","reason":"理由"}}]}。无推荐时省略 recommendation，不要写 null；text 题省略 options 和 recommendation，不要写 [] 或 null。';
 const REVIEWED_SCHEMA =
   '仅更新理解/无进展：{"kind":"reviewed","brief":BRIEF,"reason":"说明当前理解或为何不再重复追问"}。';
 
 const BRIEF_SCHEMA =
-  'BRIEF={"goal":"当前理解的目标","stage":"explore|decide|plan|execute","deliverable":"当前理解的交付物","items":[{"text":"条目","kind":"quote|preference|inference|suggestion|assumption|pending|rejection-proposal","sourceIds":["本次输入中的有效来源ID"],"quote":"quote 类型必填的逐字原文片段"}]}。';
+  'BRIEF={"goal":"当前理解的目标","stage":"explore|decide|plan|execute","deliverable":"当前理解的交付物","items":[{"text":"条目","kind":"quote|preference|inference|suggestion|assumption|pending|rejection-proposal","sourceIds":["有效来源ID"],"quote":"仅 quote 必填的逐字原文片段"}]}。sourceIds 只能填固定ID "idea"（指 input.idea，不要写成 "input.idea"）、"executor"（仅当存在 input.executor 时），或本次 evidence/references/sources/chat/turn.answers/correction/revision 条目的 id 字段；每项至少 1 个有效 ID，无合适条目时用 items:[]。非 quote 类型无需引文时省略 quote 字段，不要写 "" 或 null。';
 
 function operationSection(request: DraftTurnRequest): { instruction: string; schemas: string[] } {
   const { action, mode } = request;

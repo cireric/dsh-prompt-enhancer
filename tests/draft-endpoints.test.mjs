@@ -178,6 +178,10 @@ test("buildDraftSystemPrompt 按 T5.3 七段顺序组装，且只列出当前 (a
       const needle = bad.startsWith('"') ? bad : `"kind":"${bad}"`;
       assert.ok(!outputSection.includes(needle), `${req.action}+${req.mode} 不得含 ${needle}`);
     }
+    assert.ok(outputSection.includes('"idea"'), `${req.action}+${req.mode} 应明确固定来源 ID "idea"`);
+    assert.ok(outputSection.includes('"executor"'), `${req.action}+${req.mode} 应明确固定来源 ID "executor"`);
+    assert.ok(outputSection.includes('不要写成 "input.idea"'), `${req.action}+${req.mode} 应警示勿写 "input.idea"`);
+    assert.ok(outputSection.includes('不要写 "" 或 null'), `${req.action}+${req.mode} 应警示省略空/null quote`);
   }
 });
 
@@ -613,4 +617,50 @@ test("卸载态 pre-handler lifetime.aborted：起草目标探测与转交请求
     assert.equal(res.headers["Cache-Control"], "no-store", path);
     assert.deepEqual(JSON.parse(res.body), { ok: false, error: { code: "no-llm" } }, path);
   }
+});
+
+test("draftTurnCore parse 失败时在 trace 记录安全静态 reason 并在第 2 轮 retryDiagnosis 提供具体修复提示（零原文泄露）", async (t) => {
+  const { host } = makeHost();
+  const seenInputs = [];
+  const events = [];
+  const trace = (event, fields) => events.push({ event, ...fields });
+  const badRaw = JSON.stringify({
+    kind: "draft",
+    brief: { ...brief, items: [{ kind: "inference", text: "PRIVATE_ITEM", sourceIds: ["BOGUS_SRC_999"] }] },
+    body: "PRIVATE_BODY",
+    assumptions: [],
+  });
+  const goodRaw = JSON.stringify({
+    kind: "draft",
+    brief: { ...brief, items: [{ kind: "inference", text: "按周总结", sourceIds: ["idea"] }] },
+    body: "已修正来源ID。",
+    assumptions: [],
+  });
+  const binding = bindDraft({
+    stream(options) {
+      seenInputs.push(JSON.parse(options.messages[0].content[0].text));
+      return fakeStream([seenInputs.length === 1 ? badRaw : goodRaw, stop])();
+    },
+  }, host);
+  t.after(binding.release);
+  const valid = host.draft.target();
+  const call = host.draft.authorize(valid, "non-revocable");
+  const outcome = await ai.draftTurnCore(
+    { action: "start", mode: "smart", target: valid, input: { idea: "PRIVATE_IDEA" } },
+    host.config,
+    trace,
+    undefined,
+    call,
+  );
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.value.body, "已修正来源ID。");
+  assert.equal(seenInputs.length, 2);
+  assert.ok(seenInputs[1].retryDiagnosis.includes("brief-source-id"), "重试诊断应给出具体静态 detailCode");
+  assert.equal(seenInputs[1].retryDiagnosis.includes("PRIVATE_"), false, "重试诊断不得回显私有内容");
+
+  const rejectedTrace = events.find((e) => e.event === "validation-end" && e.code === "schema-mismatch");
+  assert.ok(rejectedTrace);
+  assert.equal(rejectedTrace.reason, "brief-source-id");
+  assert.equal(JSON.stringify(events).includes("PRIVATE_"), false);
+  assert.equal(JSON.stringify(events).includes("BOGUS_SRC_999"), false);
 });

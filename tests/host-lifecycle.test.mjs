@@ -33,7 +33,7 @@ async function installHost(services = {}, config = {}, entryId) {
   }, Config(config));
   await fiber;
   const currentRoutes = () => routes;
-  return { fiber, routes: currentRoutes, dispatch: makeDispatch({ makeRoutes: currentRoutes, API_PREFIX }) };
+  return { ctx, fiber, routes: currentRoutes, dispatch: makeDispatch({ makeRoutes: currentRoutes, API_PREFIX }) };
 }
 
 test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route) / ready，禁缓存且零探测调用", async (t) => {
@@ -166,28 +166,51 @@ test("起草目标只属于本次注入，连接、设置或注册代次失效�
   }
 });
 
-test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳定，起草与带依据检查拒发", async (t) => {
+test("rc.5 实例解锁后：显式配置签发 ready、伪造/过期 target 返回 409、adapters-updated 失效、空配置拒发", async (t) => {
   const calls = [];
-  const host = await installHost({ llm: {
+  const runtime = {
     ...catalogRuntime("demo"),
-    prepareCall() { calls.push("prepare"); },
-    async *stream() { calls.push("stream"); },
-  } }, { aiProvider: "demo", aiModel: "chat" });
+    async prepareCall(route, _signal, configure) {
+      calls.push("prepare");
+      return {
+        config: { ...route, ...configure({ temperature: route.temperature }, {}) },
+        stream: async function* () {
+          calls.push("stream");
+          yield { type: "text-delta", index: 0, text: '{"kind":"draft","brief":{"goal":"g","stage":"execute","deliverable":"d","items":[]},"body":"ok","assumptions":[]}' };
+          yield { type: "finish", reason: { kind: "stop" } };
+        },
+      };
+    },
+  };
+  const host = await installHost({ llm: runtime }, { aiProvider: "demo", aiModel: "chat" });
   t.after(() => host.fiber.dispose());
-  const target = { provider: "demo", model: "chat", bindingVersion: "client" };
+
+  // 1) 显式配置返回 ready 且禁缓存
+  const probed = await host.dispatch("GET", "/ai/draft/target");
+  assert.equal(probed.status, 200);
+  assert.equal(probed.headers["Cache-Control"], "no-store");
+  assert.equal(probed.envelope.data.status, "ready");
+  const validTarget = probed.envelope.data.target;
+  assert.equal(validTarget.provider, "demo");
+  assert.equal(validTarget.model, "chat");
+  assert.ok(validTarget.bindingVersion);
+
+  // 2) 伪造/过期 bindingVersion 一律 409 target-stale，零模型调用
+  const fakeTarget = { provider: "demo", model: "chat", bindingVersion: "client" };
   for (const [path, body] of [
-    ["draft/turn", { action: "start", mode: "direct", target, input: { idea: "idea" } }],
-    ["draft/check", { target, body: "body", basis: { idea: "idea" } }],
-    ["draft/refine", { target, body: "body" }],
+    ["draft/turn", { action: "start", mode: "direct", target: fakeTarget, input: { idea: "idea" } }],
+    ["draft/check", { target: fakeTarget, body: "body", basis: { idea: "idea" } }],
+    ["draft/refine", { target: fakeTarget, body: "body" }],
   ]) {
     const result = await host.dispatch("POST", "/ai/" + path, body);
-    assert.equal(result.status, 503);
+    assert.equal(result.status, 409);
     assert.equal(result.headers["Cache-Control"], "no-store");
-    assert.equal(result.envelope.error.code, "route");
+    assert.equal(result.envelope.error.code, "target-stale");
   }
+  // 3) 已退役旧端点仍 409 version-incompatible，零模型调用
   for (const [path, body] of [
-    ["draft", { idea: "idea", target }],
-    ["check", { body: "body", draftContext: { idea: "idea" }, target }],
+    ["draft", { idea: "idea", target: validTarget }],
+    ["check", { body: "body", draftContext: { idea: "idea" }, target: validTarget }],
   ]) {
     const result = await host.dispatch("POST", "/ai/" + path, body);
     assert.equal(result.status, 409);
@@ -195,6 +218,49 @@ test("rc.5 实例即使有同名模型和客户端声明也无法证明连接稳
     assert.equal(result.envelope.error.code, "version-incompatible");
   }
   assert.deepEqual(calls, []);
+
+  // 4) 合法 target 可正常派发到选定的 demo/chat
+  const okTurn = await host.dispatch("POST", "/ai/draft/turn", {
+    action: "start",
+    mode: "direct",
+    target: validTarget,
+    input: { idea: "idea" },
+  });
+  assert.equal(okTurn.status, 200);
+  assert.equal(okTurn.headers["Cache-Control"], "no-store");
+  assert.equal(okTurn.envelope.data.kind, "draft");
+  assert.deepEqual(calls, ["prepare", "stream"]);
+
+  // 5) llm/adapters-updated 使旧 target 失效，重新探测签发新 bindingVersion
+  host.ctx.emit("llm/adapters-updated");
+  const staleAfterUpdate = await host.dispatch("POST", "/ai/draft/turn", {
+    action: "start",
+    mode: "direct",
+    target: validTarget,
+    input: { idea: "idea" },
+  });
+  assert.equal(staleAfterUpdate.status, 409);
+  assert.equal(staleAfterUpdate.envelope.error.code, "target-stale");
+  assert.deepEqual(calls, ["prepare", "stream"]);
+  const refreshed = await host.dispatch("GET", "/ai/draft/target");
+  assert.equal(refreshed.envelope.data.status, "ready");
+  assert.notEqual(refreshed.envelope.data.target.bindingVersion, validTarget.bindingVersion);
+
+  // 6) 自动发现（空配置）仍返回 not-configured 且拒发（零模型调用）
+  const autoHost = await installHost({ llm: runtime }, { aiProvider: "", aiModel: "" });
+  t.after(() => autoHost.fiber.dispose());
+  const autoTarget = await autoHost.dispatch("GET", "/ai/draft/target");
+  assert.equal(autoTarget.status, 200);
+  assert.equal(autoTarget.envelope.data.status, "not-configured");
+  const autoTurn = await autoHost.dispatch("POST", "/ai/draft/turn", {
+    action: "start",
+    mode: "direct",
+    target: fakeTarget,
+    input: { idea: "idea" },
+  });
+  assert.equal(autoTurn.status, 503);
+  assert.equal(autoTurn.envelope.error.code, "not-configured");
+  assert.deepEqual(calls, ["prepare", "stream"]);
 });
 
 test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不分发，新预览只到 B", async (t) => {

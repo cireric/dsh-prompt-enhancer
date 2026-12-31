@@ -58,9 +58,13 @@ export function apply(ctx: Context, config: PluginRuntimeConfig): void {
   onSettingsChanged();
 
   ctx.inject(["llm"], (llmCtx) => {
-    // rc.5 没有覆盖连接变化的官方代次：只绑定实例，不签发起草目标。
-    const release = registerLlm(llmCtx.llm, host);
-    llmCtx.on("llm/adapters-updated", () => host.draft?.invalidate());
+    // rc.5 无官方连接地址代次：按用户决定用 adapterRev + llm/adapters-updated 解锁显式选定目标。
+    let adapterRev = 1;
+    const release = registerLlm(llmCtx.llm, host, () => adapterRev);
+    llmCtx.on("llm/adapters-updated", () => {
+      adapterRev += 1;
+      host.draft?.invalidate();
+    });
     return release;
   });
 

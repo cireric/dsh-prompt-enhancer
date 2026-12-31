@@ -504,8 +504,12 @@ export async function draftTurnCore(
     (text, attemptTrace) => {
       const accepted = acceptDraftTurnCandidate(text, request);
       if (!accepted.ok) {
-        attemptTrace("validation-end", { code: accepted.code });
-        return { failure: attemptFailure(accepted.code, `${accepted.diagnostic.stage}:${accepted.diagnostic.reason}`) };
+        const diagCode = accepted.diagnostic.detailCode ?? accepted.diagnostic.reason;
+        const detail = accepted.diagnostic.detailCode
+          ? `${accepted.diagnostic.stage}:${diagCode} (${accepted.diagnostic.message})`
+          : `${accepted.diagnostic.stage}:${diagCode}`;
+        attemptTrace("validation-end", { code: accepted.code, reason: diagCode });
+        return { failure: attemptFailure(accepted.code, detail) };
       }
       attemptTrace("validation-end", { result: accepted.value.kind });
       const value: DraftTurnResult = accepted.warnings.length

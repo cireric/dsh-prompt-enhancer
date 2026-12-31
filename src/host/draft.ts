@@ -112,18 +112,88 @@ export function parseDraftResult(text: string, canClarify: boolean): PromptDraft
 const invalid = Symbol("invalid-input");
 const fixedSources = new Set(["idea", "executor"]);
 const overLimit = Symbol("input-limit");
+
+class ParseFailure {
+  readonly detailCode: ParseDetailCode;
+  constructor(detailCode: ParseDetailCode) {
+    this.detailCode = detailCode;
+  }
+}
+
+type ParseDetailCode =
+  | "brief-fields"
+  | "brief-limit"
+  | "brief-goal"
+  | "brief-stage"
+  | "brief-deliverable"
+  | "brief-items"
+  | "brief-item-fields"
+  | "brief-item-kind"
+  | "brief-source-id"
+  | "brief-quote"
+  | "root-fields"
+  | "kind-invalid"
+  | "kind-disallowed"
+  | "body-empty"
+  | "assumptions-invalid"
+  | "missing-inputs-invalid"
+  | "to-verify-invalid"
+  | "reason-empty"
+  | "questions-count"
+  | "question-fields"
+  | "question-type"
+  | "question-options"
+  | "question-recommendation"
+  | "question-duplicate"
+  | "question-repeated";
+
+const PARSE_DETAIL_MESSAGES: Record<ParseDetailCode, string> = {
+  "brief-fields": "brief 只能包含 goal、stage、deliverable、items 四个字段。",
+  "brief-limit": "brief 超出 8192 字节上限，请精简。",
+  "brief-goal": "brief.goal 必须是非空字符串。",
+  "brief-stage": "brief.stage 只能是 explore、decide、plan、execute 之一。",
+  "brief-deliverable": "brief.deliverable 必须是非空字符串。",
+  "brief-items": "brief.items 必须是数组。",
+  "brief-item-fields": "brief.items 条目只能包含 text、kind、sourceIds 及可选 quote。",
+  "brief-item-kind": "brief.items[].kind 必须是合法枚举，禁止 confirmed。",
+  "brief-source-id": "sourceIds 须为非空去重数组且只含本次有效来源 ID（如 \"idea\"、\"executor\" 或条目 id，不能写成 \"input.idea\"）。",
+  "brief-quote": "kind 为 quote 时必须提供非空逐字 quote；非 quote 无引文时请省略 quote。",
+  "root-fields": "输出对象包含了当前 kind 不允许的字段（如多出的 body/understanding/questions 等）。",
+  "kind-invalid": "kind 只能是 draft、clarify 或 reviewed。",
+  "kind-disallowed": "当前操作模式不允许返回该 kind。",
+  "body-empty": "draft.body 必须是非空字符串。",
+  "assumptions-invalid": "draft.assumptions 必须是非空字符串数组（无则用 []）。",
+  "missing-inputs-invalid": "draft.missingInputs 若提供必须是非空字符串数组（无则用 [] 或省略）。",
+  "to-verify-invalid": "draft.toVerify 若提供必须是非空字符串数组（无则用 [] 或省略）。",
+  "reason-empty": "reviewed.reason 必须是非空字符串。",
+  "questions-count": "clarify.questions 必须是 1 到 2 个问题。",
+  "question-fields": "问题对象只能包含 type、question、impact 及选择题所需的 options/recommendation。",
+  "question-type": "question.type 只能是 single、multiple 或 text。",
+  "question-options": "选择题 options 须为 2 到 4 个互异非空字符串；text 题须省略 options。",
+  "question-recommendation": "recommendation.option 须在 options 内且含非空 reason；无推荐或 text 题请省略。",
+  "question-duplicate": "clarify.questions 中不得出现重复问题文本。",
+  "question-repeated": "clarify.questions 不得原样重问已回答的问题。",
+};
+
+function failParse(code: ParseDetailCode, fromModel: boolean): never {
+  throw fromModel ? new ParseFailure(code) : invalid;
+}
 function bounded(value: unknown, max: number) {
   const content = text(value);
   if (content.length > max) throw overLimit;
   return content;
 }
-function fields(value: unknown, keys: string) {
+function fields(value: unknown, keys: string, detail?: ParseDetailCode) {
   const allowed = keys.split(" ");
-  if (!isRecord(value) || Object.keys(value).some(key => !allowed.includes(key))) throw invalid;
+  if (!isRecord(value) || Object.keys(value).some(key => !allowed.includes(key))) {
+    failParse(detail ?? "root-fields", detail !== undefined);
+  }
   return value;
 }
-function text(value: unknown): string {
-  if (typeof value !== "string" || !value.trim()) throw invalid;
+function text(value: unknown, detail?: ParseDetailCode): string {
+  if (typeof value !== "string" || !value.trim()) {
+    failParse(detail ?? "root-fields", detail !== undefined);
+  }
   return value;
 }
 function oneOf<const T extends string>(value: unknown, ...values: T[]): T {
@@ -131,17 +201,26 @@ function oneOf<const T extends string>(value: unknown, ...values: T[]): T {
   if (!match) throw invalid;
   return match;
 }
-function list(value: unknown, min = 0, max = Infinity): unknown[] {
-  if (!Array.isArray(value) || value.length < min || value.length > max) throw invalid;
+function oneOfDetailed<const T extends string>(value: unknown, detail: ParseDetailCode, ...values: T[]): T {
+  const match = values.find(item => value === item);
+  if (!match) throw new ParseFailure(detail);
+  return match;
+}
+function list(value: unknown, min = 0, max = Infinity, detail?: ParseDetailCode): unknown[] {
+  if (!Array.isArray(value) || value.length < min || value.length > max) {
+    failParse(detail ?? "root-fields", detail !== undefined);
+  }
   return value;
 }
-function distinct(values: string[]) {
-  if (new Set(values.map(value => value.trim())).size !== values.length) throw invalid;
+function distinct(values: string[], detail?: ParseDetailCode) {
+  if (new Set(values.map(value => value.trim())).size !== values.length) {
+    failParse(detail ?? "root-fields", detail !== undefined);
+  }
   return values;
 }
-function identifier(value: unknown) {
-  const id = text(value);
-  if (id.trim() !== id) throw invalid;
+function identifier(value: unknown, detail?: ParseDetailCode) {
+  const id = text(value, detail);
+  if (id.trim() !== id) failParse(detail ?? "root-fields", detail !== undefined);
   return id;
 }
 function register(ids: Set<string>, value: unknown) {
@@ -151,18 +230,36 @@ function register(ids: Set<string>, value: unknown) {
   ids.add(id);
   return id;
 }
-function readBrief(value: unknown, ids: Set<string>): DraftBrief {
-  const b = fields(value, "goal stage deliverable items");
-  if (draftJsonBytes(b) > limits.briefBytes) throw overLimit;
+function readBrief(value: unknown, ids: Set<string>, fromModel = false): DraftBrief {
+  const d = (code: ParseDetailCode) => (fromModel ? code : undefined);
+  const b = fields(value, "goal stage deliverable items", d("brief-fields"));
+  if (draftJsonBytes(b) > limits.briefBytes) {
+    if (fromModel) throw new ParseFailure("brief-limit");
+    throw overLimit;
+  }
+  const stage = fromModel
+    ? oneOfDetailed(b.stage, "brief-stage", "explore", "decide", "plan", "execute")
+    : oneOf(b.stage, "explore", "decide", "plan", "execute");
   return {
-    goal: text(b.goal), stage: oneOf(b.stage, "explore", "decide", "plan", "execute"), deliverable: text(b.deliverable),
-    items: list(b.items).map(entry => {
-      const item = fields(entry, "text kind sourceIds quote");
-      const kind = oneOf(item.kind, "quote", "preference", "inference", "suggestion", "assumption", "pending", "rejection-proposal");
-      const sourceIds = distinct(list(item.sourceIds, 1).map(identifier));
-      if (sourceIds.some(id => !ids.has(id))) throw invalid;
-      return { kind, text: text(item.text), sourceIds,
-        ...(kind === "quote" || item.quote !== undefined ? { quote: text(item.quote) } : {}) };
+    goal: text(b.goal, d("brief-goal")),
+    stage,
+    deliverable: text(b.deliverable, d("brief-deliverable")),
+    items: list(b.items, 0, Infinity, d("brief-items")).map(entry => {
+      const item = fields(entry, "text kind sourceIds quote", d("brief-item-fields"));
+      const kind = fromModel
+        ? oneOfDetailed(item.kind, "brief-item-kind", "quote", "preference", "inference", "suggestion", "assumption", "pending", "rejection-proposal")
+        : oneOf(item.kind, "quote", "preference", "inference", "suggestion", "assumption", "pending", "rejection-proposal");
+      const sourceIds = distinct(list(item.sourceIds, 1, Infinity, d("brief-source-id")).map(v => identifier(v, d("brief-source-id"))), d("brief-source-id"));
+      if (sourceIds.some(id => !ids.has(id))) failParse("brief-source-id", fromModel);
+      const omitQuote = fromModel && kind !== "quote"
+        && (item.quote === null || (typeof item.quote === "string" && !item.quote.trim()));
+      const hasQuote = !omitQuote && (kind === "quote" || item.quote !== undefined);
+      return {
+        kind,
+        text: text(item.text, d("brief-item-fields")),
+        sourceIds,
+        ...(hasQuote ? { quote: text(item.quote, d("brief-quote")) } : {}),
+      };
     }),
   };
 }
@@ -221,7 +318,7 @@ function readTurnInput(value: unknown, ids: Set<string>): DraftTurnInput {
   return input;
 }
 function options(value: unknown) {
-  return distinct(list(value, 2, 4).map(text));
+  return distinct(list(value, 2, 4).map(v => text(v)));
 }
 function readAnswer(value: unknown, ids: Set<string>, adopted = false): DraftAnswer {
   const a = fields(value, "id question type options selected text" + (adopted ? " origin" : ""));
@@ -233,7 +330,7 @@ function readAnswer(value: unknown, ids: Set<string>, adopted = false): DraftAns
     return { id, question, type, text: bounded(a.text, limits.answer) };
   }
   const choices = options(a.options);
-  const selected = distinct(list(a.selected, 0, type === "single" ? 1 : choices.length).map(text));
+  const selected = distinct(list(a.selected, 0, type === "single" ? 1 : choices.length).map(v => text(v)));
   if (selected.some(option => !choices.includes(option)) || !selected.length && a.text === undefined) throw invalid;
   const content = a.text === undefined ? "" : bounded(a.text, adopted ? limits.answer - selected.reduce((n, s) => n + s.length, 0) : limits.answer);
   if (selected.reduce((size, option) => size + option.length, content.length) > limits.answer) throw overLimit;
@@ -312,22 +409,23 @@ export function readDraftTurn(value: unknown) {
 }
 
 function readTurnQuestion(value: unknown): DraftTurnQuestion {
-  const q = fields(value, "type question impact options recommendation");
-  const type = oneOf(q.type, "single", "multiple", "text");
-  const common = { question: text(q.question), impact: text(q.impact) };
+  const q = fields(value, "type question impact options recommendation", "question-fields");
+  const type = oneOfDetailed(q.type, "question-type", "single", "multiple", "text");
+  const common = { question: text(q.question, "question-fields"), impact: text(q.impact, "question-fields") };
   if (type === "text") {
-    if (q.options !== undefined || q.recommendation !== undefined) throw invalid;
+    if (q.options !== undefined && q.options !== null) throw new ParseFailure("question-options");
+    if (q.recommendation !== undefined && q.recommendation !== null) throw new ParseFailure("question-recommendation");
     return { ...common, type };
   }
-  const choices = options(q.options);
-  if (q.recommendation === undefined) return { ...common, type, options: choices };
-  const rec = fields(q.recommendation, "option reason");
-  const option = text(rec.option);
-  if (!choices.includes(option)) throw invalid;
-  return { ...common, type, options: choices, recommendation: { option, reason: text(rec.reason) } };
+  const choices = distinct(list(q.options, 2, 4, "question-options").map(v => text(v, "question-options")), "question-options");
+  if (q.recommendation === undefined || q.recommendation === null) return { ...common, type, options: choices };
+  const rec = fields(q.recommendation, "option reason", "question-recommendation");
+  const option = text(rec.option, "question-recommendation");
+  if (!choices.includes(option)) throw new ParseFailure("question-recommendation");
+  return { ...common, type, options: choices, recommendation: { option, reason: text(rec.reason, "question-recommendation") } };
 }
 function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
-  if (!isRecord(value)) throw invalid;
+  if (!isRecord(value)) throw new ParseFailure("root-fields");
   const { input, action, mode } = request;
   const ids = new Set(["idea"]);
   if (input.executor) ids.add("executor");
@@ -338,29 +436,34 @@ function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
   if (action === "correct") ids.add(request.correction.id);
   const answers = action === "answer" ? request.turn.answers : [];
   for (const answer of answers) ids.add(answer.id);
-  const brief = readBrief(value.brief, ids);
-  const kind = oneOf(value.kind, "draft", "clarify", "reviewed");
+  const brief = readBrief(value.brief, ids, true);
+  const kind = oneOfDetailed(value.kind, "kind-invalid", "draft", "clarify", "reviewed");
   if (kind === "draft") {
-    if (action === "correct" || action === "explore") throw invalid;
-    fields(value, "kind brief body assumptions missingInputs toVerify");
-    return { kind, brief, body: text(value.body), assumptions: list(value.assumptions).map(text),
-      ...(value.missingInputs === undefined ? {} : { missingInputs: list(value.missingInputs).map(text) }),
-      ...(value.toVerify === undefined ? {} : { toVerify: list(value.toVerify).map(text) }) };
+    if (action === "correct" || action === "explore") throw new ParseFailure("kind-disallowed");
+    fields(value, "kind brief body assumptions missingInputs toVerify", "root-fields");
+    return {
+      kind,
+      brief,
+      body: text(value.body, "body-empty"),
+      assumptions: list(value.assumptions, 0, Infinity, "assumptions-invalid").map(v => text(v, "assumptions-invalid")),
+      ...(value.missingInputs === undefined || value.missingInputs === null ? {} : { missingInputs: list(value.missingInputs, 0, Infinity, "missing-inputs-invalid").map(v => text(v, "missing-inputs-invalid")) }),
+      ...(value.toVerify === undefined || value.toVerify === null ? {} : { toVerify: list(value.toVerify, 0, Infinity, "to-verify-invalid").map(v => text(v, "to-verify-invalid")) }),
+    };
   }
-  if (mode !== "smart") throw invalid;
+  if (mode !== "smart") throw new ParseFailure("kind-disallowed");
   if (kind === "reviewed") {
-    if (action === "start" || action === "revise") throw invalid;
-    fields(value, "kind brief reason");
-    return { kind, brief, reason: text(value.reason) };
+    if (action === "start" || action === "revise") throw new ParseFailure("kind-disallowed");
+    fields(value, "kind brief reason", "root-fields");
+    return { kind, brief, reason: text(value.reason, "reason-empty") };
   }
-  fields(value, "kind brief questions");
-  const questions = list(value.questions, 1, 2).map(readTurnQuestion);
+  fields(value, "kind brief questions", "root-fields");
+  const questions = list(value.questions, 1, 2, "questions-count").map(readTurnQuestion);
   const signature = (q: { question: string; type: string; options?: string[] }) =>
     JSON.stringify([q.question.trim(), q.type, q.options ?? null]);
   const answered = new Set(answers.map(signature));
   for (const e of input.evidence ?? []) if (e.origin === "answer") answered.add(signature(e));
-  distinct(questions.map(q => q.question.trim()));
-  if (questions.some(q => answered.has(signature(q)))) throw invalid;
+  distinct(questions.map(q => q.question.trim()), "question-duplicate");
+  if (questions.some(q => answered.has(signature(q)))) throw new ParseFailure("question-repeated");
   return { kind, brief, questions };
 }
 
@@ -385,7 +488,7 @@ export function parseDraftTurnResult(raw: string, request: DraftTurnRequest) {
     if (!parsed.ok) throw invalid;
     return { ok: true, value: candidate(parsed.value, request) } as const;
   } catch (error) {
-    if (error !== invalid && error !== overLimit) throw error;
+    if (error !== invalid && error !== overLimit && !(error instanceof ParseFailure)) throw error;
     return { ok: false, code: "schema-mismatch" } as const;
   }
 }
@@ -409,6 +512,7 @@ export type DraftAcceptanceReason =
 
 export interface DraftAcceptanceDiagnostic {
   readonly reason: DraftAcceptanceReason;
+  readonly detailCode?: string;
   readonly stage: DraftAcceptanceStage;
   readonly sourceId?: string;
   readonly message: string;
@@ -866,11 +970,27 @@ export function acceptDraftTurnCandidate(raw: string, request: DraftTurnRequest)
   if (!jsonRead.ok) {
     return reject("invalid-json", "parse");
   }
-  const parsed = parseDraftTurnResult(raw, request);
-  if (!parsed.ok) {
-    return reject("schema-mismatch", "parse");
+  let value: DraftTurnResult;
+  try {
+    value = candidate(jsonRead.value, request);
+  } catch (error) {
+    if (error instanceof ParseFailure) {
+      return {
+        ok: false,
+        code: "schema-mismatch",
+        diagnostic: {
+          reason: "schema-mismatch",
+          detailCode: error.detailCode,
+          stage: "parse",
+          message: PARSE_DETAIL_MESSAGES[error.detailCode],
+        },
+      };
+    }
+    if (error === invalid || error === overLimit) {
+      return reject("schema-mismatch", "parse");
+    }
+    throw error;
   }
-  const value = parsed.value;
   const warnings: ConstraintWarning[] = [];
   const index = buildSourceIndex(request);
   const constraints = deriveEffectiveConstraints(request);

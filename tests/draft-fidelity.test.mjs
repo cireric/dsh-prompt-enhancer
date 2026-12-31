@@ -561,3 +561,70 @@ test("评审回归：反馈替换命令不误拦、材料引文不洗白、无�
   };
   assert.equal(checkEffectiveHardConstraints("运行 npm run test，不提关键字。", codeSet).ok, false);
 });
+
+test("模型输出可选字段 null/空串兼容与细粒度静态 parse 诊断（零原文泄露）", () => {
+  const smartReq = { action: "start", mode: "smart", target, input: { idea: "帮我规划周报" } };
+
+  // 非 quote 项的 quote: "" / quote: null 归一化省略
+  const nonQuoteClean = acceptDraftTurnCandidate(makeDraft("生成周报。", {
+    brief: {
+      ...baseBrief,
+      items: [
+        { kind: "inference", text: "按周总结进展", sourceIds: ["idea"], quote: "" },
+        { kind: "suggestion", text: "可附下周计划", sourceIds: ["idea"], quote: null },
+      ],
+    },
+    missingInputs: null,
+    toVerify: null,
+  }), smartReq);
+  assert.equal(nonQuoteClean.ok, true);
+  assert.equal("quote" in nonQuoteClean.value.brief.items[0], false);
+  assert.equal("quote" in nonQuoteClean.value.brief.items[1], false);
+  assert.equal(nonQuoteClean.value.missingInputs, undefined);
+  assert.equal(nonQuoteClean.value.toVerify, undefined);
+
+  // kind === "quote" 仍严格拒绝 "" / null，并给出静态 detailCode: "brief-quote"
+  for (const badQuote of ["", null]) {
+    const rejected = acceptDraftTurnCandidate(makeDraft("生成周报。", {
+      brief: { ...baseBrief, items: [{ kind: "quote", text: "周报", sourceIds: ["idea"], quote: badQuote }] },
+    }), smartReq);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.diagnostic.stage, "parse");
+    assert.equal(rejected.diagnostic.detailCode, "brief-quote");
+  }
+
+  // clarify: choice 题 recommendation: null 与 text 题 options: null / recommendation: null 兼容
+  const clarifyOk = acceptDraftTurnCandidate(JSON.stringify({
+    kind: "clarify",
+    brief: baseBrief,
+    questions: [
+      { type: "single", question: "受众是谁？", impact: "决定语气", options: ["团队", "老板"], recommendation: null },
+      { type: "text", question: "重点成果？", impact: "决定篇幅", options: null, recommendation: null },
+    ],
+  }), smartReq);
+  assert.equal(clarifyOk.ok, true);
+  assert.equal("recommendation" in clarifyOk.value.questions[0], false);
+  assert.equal("options" in clarifyOk.value.questions[1], false);
+
+  // text 题 options: [] 与 draft assumptions: null 仍硬拒
+  const textEmptyOpts = acceptDraftTurnCandidate(JSON.stringify({
+    kind: "clarify",
+    brief: baseBrief,
+    questions: [{ type: "text", question: "重点？", impact: "篇幅", options: [] }],
+  }), smartReq);
+  assert.equal(textEmptyOpts.ok, false);
+  assert.equal(textEmptyOpts.diagnostic.detailCode, "question-options");
+
+  const nullAssumptions = acceptDraftTurnCandidate(makeDraft("正文", { assumptions: null }), smartReq);
+  assert.equal(nullAssumptions.ok, false);
+  assert.equal(nullAssumptions.diagnostic.detailCode, "assumptions-invalid");
+
+  // 错误来源 ID 返回静态 brief-source-id，且绝不回显非法值
+  const badSource = acceptDraftTurnCandidate(makeDraft("正文", {
+    brief: { ...baseBrief, items: [{ kind: "inference", text: "目标", sourceIds: ["BOGUS_SRC_999"] }] },
+  }), smartReq);
+  assert.equal(badSource.ok, false);
+  assert.equal(badSource.diagnostic.stage, "parse");
+  assert.equal(badSource.diagnostic.detailCode, "brief-source-id");
+  assert.equal(badSource.diagnostic.message.includes("BOGUS_SRC_999"), false);
+});

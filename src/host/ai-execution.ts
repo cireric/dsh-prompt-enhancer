@@ -485,7 +485,11 @@ export function createCandidateExecution(deps: AiExecutionDeps): CandidateExecut
       const budget = options.budget ?? startAiBudget(preset.totalMs);
       const { restricted } = policy;
       const trace: ReviewTrace | undefined = restricted && options.trace ? (event, fields) => {
-        const safe = Object.entries(fields ?? {}).filter(([key, value]) => typeof value === "number" || key === "code" || key === "result");
+        const safe = Object.entries(fields ?? {}).filter(([key, value]) =>
+          typeof value === "number"
+          || key === "code"
+          || key === "result"
+          || (key === "reason" && typeof value === "string" && safeFailureCode(value) === value));
         options.trace?.(event, Object.fromEntries(safe));
       } : options.trace;
       const signal = options.signal;
