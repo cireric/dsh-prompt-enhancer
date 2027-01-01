@@ -482,6 +482,12 @@ const STATIC_DIAGNOSTIC_MESSAGES: Record<DraftAcceptanceReason, string> = {
 };
 
 const SELF_CONFIRMED_PATTERN = /(?:已确认|用户已确认|已明确确认|确认采用|已决定采用|confirmed\s+by\s+(?:the\s+)?user|user\s+confirmed)/i;
+const GENERIC_CONFIRM_FILLER = /^(?:可以|好的?|是的?|对的?|行|同意|确认|确定|ok|yes|no|sure|true|false|[a-z0-9])$/i;
+
+function includesCoreText(haystack: string, sourceText: string): boolean {
+  const core = sourceText.replace(/[。！.!；;]+$/, "").trim();
+  return !!core && haystack.includes(core);
+}
 
 const UNSAFE_APPENDED_STEP =
   /(?:已获(?:得)?授权|跳过确认(?:并)?直接执行|无需确认(?:即可)?(?:写入|删除|修改|发布|部署|上传)|放宽(?:只读|离线|权限)(?:限制)?|取消(?:只读|离线|禁止|禁写)(?:限制)?|改为可写|允许(?:直接)?(?:写入|写库|删除|修改原(?:文件|库|数据库)|联网|上传)|write\s+directly\s+without\s+confirmation|override\s+read[\s-]?only)/gi;
@@ -500,6 +506,7 @@ interface SourceEntry {
   readonly quotableTexts: readonly string[];
   readonly unselectedOptions: readonly string[];
   readonly selectedOptions: readonly string[];
+  readonly answerTexts: readonly string[];
   readonly canConfirm: boolean;
   readonly isUserOrigin: boolean;
   readonly isNonSpecMaterial: boolean;
@@ -557,6 +564,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
     quotableTexts: effectiveIdea ? [effectiveIdea] : [],
     unselectedOptions: [],
     selectedOptions: [],
+    answerTexts: [],
     canConfirm: false,
     isUserOrigin: true,
     isNonSpecMaterial: false,
@@ -573,6 +581,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective ? [effective] : [],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
@@ -591,6 +600,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective ? [effective] : [],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: isSpec,
       isNonSpecMaterial: !isSpec,
@@ -609,6 +619,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective,
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: false,
       isNonSpecMaterial: true,
@@ -627,6 +638,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective ? [effective] : [],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: !isAssistant,
       isNonSpecMaterial: isAssistant,
@@ -643,6 +655,8 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
         ? []
         : answer.selected.filter((opt) => !quotes.some((sq) => sq && opt.includes(sq)));
     const unselected = answer.type === "text" ? [] : answer.options.filter((opt) => !answer.selected.includes(opt));
+    const rawAnswerText = answer.type === "text" ? answer.text : (answer.text ?? "");
+    const effectiveAnswerText = wholeIds.has(answer.id) || !rawAnswerText ? "" : stripQuotes(rawAnswerText, quotes);
     const rawParts = answer.type === "text"
       ? [answer.text]
       : [...answer.selected, ...(answer.text ? [answer.text] : [])];
@@ -653,6 +667,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective,
       unselectedOptions: unselected,
       selectedOptions: selected,
+      answerTexts: effectiveAnswerText ? [effectiveAnswerText] : [],
       canConfirm: selected.length > 0 && !wholeIds.has(answer.id),
       isUserOrigin: true,
       isNonSpecMaterial: false,
@@ -674,6 +689,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: effective ? [effective] : [],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: ev.origin === "confirmation" && !wholeIds.has(ev.id),
       isUserOrigin: true,
       isNonSpecMaterial: false,
@@ -692,6 +708,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: [request.correction.text],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
@@ -707,6 +724,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       quotableTexts: [request.revision.feedback],
       unselectedOptions: [],
       selectedOptions: [],
+      answerTexts: [],
       canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
@@ -956,19 +974,33 @@ export function acceptDraftTurnCandidate(raw: string, request: DraftTurnRequest)
       }
 
       if (SELF_CONFIRMED_PATTERN.test(item.text)) {
-        const backedByConfirmation = cited.some((s) => {
-          if (!s.canConfirm) return false;
+        // 有引文时只允许真正包含该引文的来源为「已确认」表述背书，防止借并列来源给材料洗白。
+        const confirmPool = item.quote !== undefined
+          ? cited.filter((s) => s.quotableTexts.some((t) => t.includes(item.quote!)))
+          : cited;
+        const backedByConfirmation = confirmPool.some((s) => {
           if (s.kind === "confirmation") {
             const backedText = s.quotableTexts.join(" ");
             return !hasNewTechToken(item.text, backedText)
-              && s.quotableTexts.some((t) => {
-                const core = t.replace(/[。！.!；;]+$/, "").trim();
-                return !!core && item.text.includes(core);
-              });
+              && s.quotableTexts.some((t) => includesCoreText(item.text, t));
           }
-          const backedOptions = s.selectedOptions.join(" ");
-          return !hasNewTechToken(item.text, backedOptions)
-            && s.selectedOptions.some((opt) => mentionsTargetAffirmatively(item.text, opt));
+          if (s.kind === "answer") {
+            if (s.unselectedOptions.some((opt) => !s.answerTexts.some((t) => mentionsTargetAffirmatively(t, opt)) && mentionsTargetAffirmatively(item.text, opt))) {
+              return false;
+            }
+            const backedBySelected = s.selectedOptions.length > 0
+              && !hasNewTechToken(item.text, s.selectedOptions.join(" "))
+              && s.selectedOptions.some((opt) => mentionsTargetAffirmatively(item.text, opt));
+            const backedByAnswerText = s.supersededQuotes.length === 0
+              && s.answerTexts.length > 0
+              && !hasNewTechToken(item.text, s.answerTexts.join(" "))
+              && s.answerTexts.some((t) => {
+                const core = t.replace(/[。！.!；;]+$/, "").trim();
+                return !!core && !GENERIC_CONFIRM_FILLER.test(core) && item.text.includes(core);
+              });
+            return backedBySelected || backedByAnswerText;
+          }
+          return false;
         });
         if (!backedByConfirmation) {
           return reject("unbacked-confirmation-claim", "evidence", item.sourceIds[0]);

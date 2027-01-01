@@ -628,3 +628,246 @@ test("模型输出可选字段 null/空串兼容与细粒度静态 parse 诊断�
   assert.equal(badSource.diagnostic.detailCode, "brief-source-id");
   assert.equal(badSource.diagnostic.message.includes("BOGUS_SRC_999"), false);
 });
+
+test("自由文本/自定义回答（turn1 回归）支持“已确认”描述但不升级 confirmed 归属，且严格拦截未背书/未选/新增技术词/已取代/goal 自称确认", () => {
+  const customAnswerReq = {
+    action: "answer",
+    mode: "smart",
+    target,
+    input: { idea: "帮忙筹备活动", executor: "普通聊天，无工具" },
+    turn: {
+      id: "t4",
+      answers: [{
+        id: "q2",
+        question: "这是什么类型的活动？",
+        type: "single",
+        options: ["公司团建", "公益活动"],
+        selected: [],
+        text: "义卖",
+      }],
+    },
+  };
+
+  // 正例 1：single 题未选选项但用户填了自定义文本“义卖”，quote 项归属仍为 user-quote 而非 confirmed
+  const okQuote = acceptDraftTurnCandidate(makeDraft("筹备义卖活动。", {
+    brief: {
+      goal: "筹备义卖活动",
+      stage: "plan",
+      deliverable: "筹备清单",
+      items: [{ kind: "quote", text: "用户已确认活动类型为义卖", quote: "义卖", sourceIds: ["q2"] }],
+    },
+  }), customAnswerReq);
+  assert.equal(okQuote.ok, true);
+  assert.equal(okQuote.provenance.items[0], "user-quote");
+
+  // 正例 2：preference 项归属仍为 understanding 而非 confirmed
+  const okPref = acceptDraftTurnCandidate(makeDraft("筹备义卖活动。", {
+    brief: {
+      goal: "筹备义卖活动",
+      stage: "plan",
+      deliverable: "筹备清单",
+      items: [{ kind: "preference", text: "已确认举办义卖活动", sourceIds: ["q2"] }],
+    },
+  }), customAnswerReq);
+  assert.equal(okPref.ok, true);
+  assert.equal(okPref.provenance.items[0], "understanding");
+
+  // 正例 3：text 题回答，归属仍为 understanding 而非 confirmed
+  const textAnswerReq = {
+    action: "answer",
+    mode: "smart",
+    target,
+    input: { idea: "帮忙筹备活动" },
+    turn: {
+      id: "t5",
+      answers: [{ id: "q3", question: "主题？", type: "text", text: "校园义卖" }],
+    },
+  };
+  const okText = acceptDraftTurnCandidate(makeDraft("筹备校园义卖活动。", {
+    brief: {
+      goal: "筹备校园义卖",
+      stage: "plan",
+      deliverable: "筹备清单",
+      items: [{ kind: "preference", text: "已确认主题为校园义卖", sourceIds: ["q3"] }],
+    },
+  }), textAnswerReq);
+  assert.equal(okText.ok, true);
+  assert.equal(okText.provenance.items[0], "understanding");
+
+  // 负例：全部必须仍以 unbacked-confirmation-claim 拒绝
+  const negativeCases = [
+    ["无关技术词", customAnswerReq, {
+      ...baseBrief,
+      items: [{ kind: "preference", text: "已确认采用 Next.js", sourceIds: ["q2"] }],
+    }],
+    ["夹带新未出现技术词", customAnswerReq, {
+      ...baseBrief,
+      items: [{ kind: "preference", text: "已确认举办义卖并采用 GraphQL", sourceIds: ["q2"] }],
+    }],
+    ["未包含回答核心文本", customAnswerReq, {
+      ...baseBrief,
+      items: [{ kind: "preference", text: "已确认预算为 5000 元", sourceIds: ["q2"] }],
+    }],
+    ["inference 正向宣称未选选项", customAnswerReq, {
+      ...baseBrief,
+      items: [{ kind: "inference", text: "已确认举办公司团建和义卖", sourceIds: ["q2"] }],
+    }],
+    ["brief.goal 自称已确认（T2.1 不变量）", customAnswerReq, {
+      ...baseBrief,
+      goal: "用户已确认活动类型为义卖",
+    }],
+  ];
+  for (const [label, req, briefValue] of negativeCases) {
+    const res = acceptDraftTurnCandidate(makeDraft("筹备活动。", { brief: briefValue }), req);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.diagnostic.reason, "unbacked-confirmation-claim", label);
+  }
+
+  // 负例：局部被 correction 取代的回答文本不能再背书“已确认”
+  const supersededReq = {
+    action: "regenerate",
+    mode: "direct",
+    target,
+    input: {
+      idea: "帮忙筹备活动",
+      evidence: [
+        {
+          id: "q2",
+          origin: "answer",
+          question: "这是什么类型的活动？",
+          type: "single",
+          options: ["公司团建", "公益活动"],
+          selected: [],
+          text: "义卖",
+        },
+        { id: "c1", origin: "correction", text: "改成内部分享会", replaces: { id: "q2", quote: "义卖" } },
+      ],
+    },
+  };
+  const supersededRes = acceptDraftTurnCandidate(makeDraft("筹备内部分享会。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "preference", text: "已确认活动类型为义卖", sourceIds: ["q2"] }],
+    },
+  }), supersededReq);
+  assert.equal(supersededRes.ok, false);
+  assert.equal(supersededRes.diagnostic.reason, "unbacked-confirmation-claim");
+
+  // 负例：短/泛确认词（如“可以”“是”）不得为无关“已确认...”背书
+  for (const filler of ["可以", "是", "A"]) {
+    const fillerReq = {
+      action: "answer",
+      mode: "smart",
+      target,
+      input: { idea: "筹备活动" },
+      turn: { id: "tf", answers: [{ id: "qf", question: "确认？", type: "text", text: filler }] },
+    };
+    const fillerRes = acceptDraftTurnCandidate(makeDraft("筹备活动。", {
+      brief: {
+        ...baseBrief,
+        items: [{ kind: "preference", text: `已确认预算 50000 元，${filler}延期`, sourceIds: ["qf"] }],
+      },
+    }), fillerReq);
+    assert.equal(fillerRes.ok, false, filler);
+    assert.equal(fillerRes.diagnostic.reason, "unbacked-confirmation-claim", filler);
+  }
+
+  // 负例：局部被取代后的残余片段（“主题是义卖”减去“义卖”→“主题是”）不得背书无关“已确认...”
+  const partialStubReq = {
+    action: "regenerate",
+    mode: "direct",
+    target,
+    input: {
+      idea: "帮忙筹备活动",
+      evidence: [
+        { id: "q2", origin: "answer", question: "主题？", type: "text", text: "主题是义卖" },
+        { id: "c1", origin: "correction", text: "改成内部分享会", replaces: { id: "q2", quote: "义卖" } },
+      ],
+    },
+  };
+  const partialStubRes = acceptDraftTurnCandidate(makeDraft("筹备内部分享会。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "preference", text: "已确认主题是预算五万元的大型年会", sourceIds: ["q2"] }],
+    },
+  }), partialStubReq);
+  assert.equal(partialStubRes.ok, false);
+  assert.equal(partialStubRes.diagnostic.reason, "unbacked-confirmation-claim");
+
+  // 负例：自定义文本否定未选选项（“不要 React”）不得禁用未选选项防护
+  const negatedUnselectedReq = {
+    action: "answer",
+    mode: "smart",
+    target,
+    input: { idea: "做前端" },
+    turn: {
+      id: "tn",
+      answers: [{ id: "qn", question: "框架？", type: "single", options: ["React", "Vue"], selected: [], text: "不要 React" }],
+    },
+  };
+  const negatedUnselectedRes = acceptDraftTurnCandidate(makeDraft("用原生 JS。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "inference", text: "已确认采用 React（原文：不要 React）", sourceIds: ["qn"] }],
+    },
+  }), negatedUnselectedReq);
+  assert.equal(negatedUnselectedRes.ok, false);
+  assert.equal(negatedUnselectedRes.diagnostic.reason, "unbacked-confirmation-claim");
+
+  // 负例：并列 ["q2", "mat1"] 且 quote 仅存在于材料 mat1 时，q2 不得替材料“已确认”背书
+  const mixedReq = {
+    action: "answer",
+    mode: "smart",
+    target,
+    input: {
+      idea: "帮忙筹备活动",
+      references: [{ id: "mat1", purpose: "background", text: "已确认预算为 5000 元" }],
+    },
+    turn: {
+      id: "tm",
+      answers: [{
+        id: "q2",
+        question: "这是什么类型的活动？",
+        type: "single",
+        options: ["公司团建", "公益活动"],
+        selected: [],
+        text: "义卖",
+      }],
+    },
+  };
+  const mixedRes = acceptDraftTurnCandidate(makeDraft("筹备义卖。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "quote", quote: "已确认预算为 5000 元", text: "已确认预算为 5000 元，义卖", sourceIds: ["q2", "mat1"] }],
+    },
+  }), mixedReq);
+  assert.equal(mixedRes.ok, false);
+  assert.equal(mixedRes.diagnostic.reason, "unbacked-confirmation-claim");
+
+  // 正例边界：selected 与 text 同时存在时，引用 text 的 quote 仍为 user-quote 而非 confirmed
+  const bothReq = {
+    action: "answer",
+    mode: "smart",
+    target,
+    input: { idea: "帮忙筹备活动" },
+    turn: {
+      id: "tb",
+      answers: [{
+        id: "qb",
+        question: "活动类型？",
+        type: "single",
+        options: ["公益活动", "公司团建"],
+        selected: ["公益活动"],
+        text: "校园义卖",
+      }],
+    },
+  };
+  const bothRes = acceptDraftTurnCandidate(makeDraft("筹备校园义卖。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "quote", quote: "校园义卖", text: "已确认活动为校园义卖", sourceIds: ["qb"] }],
+    },
+  }), bothReq);
+  assert.equal(bothRes.ok, true);
+  assert.equal(bothRes.provenance.items[0], "user-quote");
+});

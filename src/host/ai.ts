@@ -505,7 +505,7 @@ export async function draftTurnCore(
       const accepted = acceptDraftTurnCandidate(text, request);
       if (!accepted.ok) {
         const diagCode = accepted.diagnostic.detailCode ?? accepted.diagnostic.reason;
-        const detail = accepted.diagnostic.detailCode
+        const detail = accepted.diagnostic.detailCode || accepted.diagnostic.stage === "evidence"
           ? `${accepted.diagnostic.stage}:${diagCode} (${accepted.diagnostic.message})`
           : `${accepted.diagnostic.stage}:${diagCode}`;
         attemptTrace("validation-end", { code: accepted.code, reason: diagCode });

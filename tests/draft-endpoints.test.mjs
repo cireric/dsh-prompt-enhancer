@@ -183,12 +183,20 @@ test("buildDraftSystemPrompt 按 T5.3 七段顺序组装，且只列出当前 (a
     assert.ok(outputSection.includes('不要写成 "input.idea"'), `${req.action}+${req.mode} 应警示勿写 "input.idea"`);
     assert.ok(outputSection.includes('不要写 "" 或 null'), `${req.action}+${req.mode} 应警示省略空/null quote`);
     assert.ok(outputSection.includes("严格只含 4 个字段"), `${req.action}+${req.mode} 应约束 brief 严格 4 字段`);
-    assert.ok(outputSection.includes("0–4 条"), `${req.action}+${req.mode} 应约束 brief.items 精简`);
+    assert.ok(outputSection.includes("items 默认 []"), `${req.action}+${req.mode} 应指示出稿时 brief.items 默认 []`);
+    assert.ok(outputSection.includes("1–2 条"), `${req.action}+${req.mode} 应限制出稿时 brief.items 仅在必要时写 1–2 条`);
+    assert.ok(outputSection.includes("已确认"), `${req.action}+${req.mode} 应提醒 goal/deliverable 勿写已确认`);
     if (allowed.includes("draft")) {
       assert.ok(outputSection.includes("逐字取自 body"), `${req.action}+${req.mode} 应要求假设/待补/待核实逐字取自 body 防止重复追加`);
     }
+    const analysisSection = prompt.slice(positions[2], positions[3]);
+    assert.ok(analysisSection.includes("合理默认值"), `${req.action}+${req.mode} 应强化合理默认值正向补全`);
+    assert.ok(analysisSection.includes("判定口径"), `${req.action}+${req.mode} 应强化判定口径正向补全`);
     const bodyPolicy = prompt.slice(positions[3], positions[4]);
     assert.ok(bodyPolicy.includes("不是给人工看的操作手册"), `${req.action}+${req.mode} 应明确工作流/角色产出可执行 AI 提示词`);
+    assert.ok(bodyPolicy.includes("必须使用 input.idea 的主要语言"), `${req.action}+${req.mode} 应锁定默认输出语言随 input.idea`);
+    assert.ok(bodyPolicy.includes("不得写成“设计流程文档”的元任务"), `${req.action}+${req.mode} 应防工作流退化为设计流程元任务`);
+    assert.ok(bodyPolicy.includes("简单明确任务保持精炼短小"), `${req.action}+${req.mode} 应约束简单任务篇幅`);
     assert.ok(bodyPolicy.includes("Markdown 小节"), `${req.action}+${req.mode} 应指导复杂任务使用清晰 Markdown 小节`);
     if (req.action === "start" && req.mode === "smart") {
       assert.ok(prompt.slice(positions[5], positions[6]).includes("不要把本应由用户决定的分支全部推给下游提示词"), "start+smart 应平衡触发关键歧义追问");
@@ -675,6 +683,44 @@ test("draftTurnCore parse 失败时在 trace 记录安全静态 reason 并在第
   assert.equal(rejectedTrace.reason, "brief-source-id");
   assert.equal(JSON.stringify(events).includes("PRIVATE_"), false);
   assert.equal(JSON.stringify(events).includes("BOGUS_SRC_999"), false);
+});
+
+test("draftTurnCore evidence 失败时在 retryDiagnosis 携带静态中文说明（零原文泄露）", async (t) => {
+  const { host } = makeHost();
+  const seenInputs = [];
+  const badRaw = JSON.stringify({
+    kind: "draft",
+    brief: { ...brief, goal: "用户已确认用 PRIVATE_TECH 做博客" },
+    body: "PRIVATE_BODY",
+    assumptions: [],
+  });
+  const goodRaw = JSON.stringify({
+    kind: "draft",
+    brief: { ...brief, goal: "起草博客方案" },
+    body: "已修正摘要表述。",
+    assumptions: [],
+  });
+  const binding = bindDraft({
+    stream(options) {
+      seenInputs.push(JSON.parse(options.messages[0].content[0].text));
+      return fakeStream([seenInputs.length === 1 ? badRaw : goodRaw, stop])();
+    },
+  }, host);
+  t.after(binding.release);
+  const valid = host.draft.target();
+  const call = host.draft.authorize(valid, "non-revocable");
+  const outcome = await ai.draftTurnCore(
+    { action: "start", mode: "smart", target: valid, input: { idea: "PRIVATE_IDEA" } },
+    host.config,
+    undefined,
+    undefined,
+    call,
+  );
+  assert.equal(outcome.ok, true);
+  assert.equal(seenInputs.length, 2);
+  assert.ok(seenInputs[1].retryDiagnosis.includes("evidence:unbacked-confirmation-claim"));
+  assert.ok(seenInputs[1].retryDiagnosis.includes("摘要声称某项内容已获用户确认，但缺乏有效用户确认来源。"));
+  assert.equal(seenInputs[1].retryDiagnosis.includes("PRIVATE_"), false, "重试诊断不得回显私有内容");
 });
 
 test("09 POST /ai/draft/turn 中 assistant 聊天消息自称确认不得提升为用户确认或硬约束", async (t) => {
