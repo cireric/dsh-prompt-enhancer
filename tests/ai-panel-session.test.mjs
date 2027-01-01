@@ -9,7 +9,7 @@ import {
 } from "../src/client/utils/ai-panel-session.ts";
 import { startCheck, beginCheckRevision } from "../src/client/utils/check-revision.ts";
 import {
-  createDraftSession, createDraftWorkspace, editDraftWorkspace,
+  createDraftWorkspace, editDraftWorkspace,
   prepareDraftTurn, commitDraftTurn, cancelDraftTurn, recordDraftCheck,
 } from "../src/client/utils/draft-session.ts";
 import { createTemplateRefinement } from "../src/client/utils/template-refine-session.ts";
@@ -18,6 +18,15 @@ const report = { findings: [] };
 const revision = { body: "改稿", pending: [] };
 const template = createTemplateRefinement("原文", { title: "t", tags: [], summary: "", body: "正文", suggestions: [] });
 const baseline = { draft: "草稿", draftRev: 1 };
+
+function makeDraftWs(body = "草稿") {
+  const target = { provider: "demo", model: "chat", bindingVersion: "v1" };
+  const brief = { goal: "目标", stage: "execute", deliverable: "提示词", items: [] };
+  let ws = createDraftWorkspace({ instanceId: "i1", chatId: "chat-a", entryGeneration: 1 }, "", { target });
+  ws = editDraftWorkspace(ws, { type: "idea", value: "需求" });
+  const p = prepareDraftTurn(ws, { action: "start", mode: "direct" });
+  return commitDraftTurn(p.session, p.guard, { kind: "draft", brief, body, assumptions: [] }).session;
+}
 
 function run(...intents) {
   return intents.reduce(reducePanel, initialPanelState());
@@ -32,16 +41,16 @@ test("初始关闭，打开进入菜单", () => {
   assert.equal(selectPanelView(menu).showMenu, true);
 });
 
-test("新请求清上一轮结果，但保留起草会话", () => {
-  const draft = createDraftSession("草稿");
+test("新请求清上一轮结果，但保留起草工作区", () => {
+  const ws = makeDraftWs("草稿");
   const state = run(
     { type: "open" },
-    { type: "draftStarted", session: draft },
+    { type: "draftWorkspaceOpen", workspace: ws },
     { type: "polishDone", text: "旧结果" },
     { type: "requestStart", mode: "polish", source: "composer", snapshot: "草稿", keepVars: true },
   );
   assert.equal(state.result, null, "上一轮的润色结果必须清掉");
-  assert.equal(state.draft?.session, draft, "起草会话不随新请求清空");
+  assert.strictEqual(state.draftWorkspace, ws, "起草工作区不随新请求清空");
   assert.equal(state.request.keepVars, true);
   const view = selectPanelView(state);
   assert.equal(view.kind, "working");
@@ -96,11 +105,11 @@ test("检查报告 → 改稿 → 待确认：视图不用压缩字符串区分"
   assert.equal(view.failureActions, undefined);
 });
 
-test("起草来源的取消回到起草表单，不回到菜单", () => {
-  const draft = createDraftSession("草稿");
+test("起草来源的取消回到起草工作区，不回到菜单", () => {
+  const ws = makeDraftWs("草稿");
   const state = run(
     { type: "open" },
-    { type: "draftStarted", session: draft },
+    { type: "draftWorkspaceOpen", workspace: ws },
     { type: "requestStart", mode: "check", source: "draft", snapshot: "草稿", keepVars: false },
     { type: "requestCancel" },
   );
@@ -123,12 +132,13 @@ test("失败进入错误屏，菜单可见且保留重试入口", () => {
 });
 
 test("起草检查报告归属 draft-check，可返回起草", () => {
-  const draft = createDraftSession("草稿");
-  let state = run(
+  const ws = makeDraftWs("草稿");
+  const checkedWs = recordDraftCheck(ws, { generationId: ws.result.generationId, body: ws.body }, report);
+  const state = run(
     { type: "open" },
-    { type: "draftStarted", session: draft },
+    { type: "draftWorkspaceOpen", workspace: ws },
     { type: "requestStart", mode: "check", source: "draft", snapshot: "草稿", keepVars: false },
-    { type: "draftChecked", edit: { type: "checked", snapshot: { body: "草稿", generatedFrom: {} }, report } },
+    { type: "draftWorkspaceChecked", workspace: checkedWs },
   );
   const view = selectPanelView(state);
   assert.equal(view.kind, "report");
@@ -138,7 +148,7 @@ test("起草检查报告归属 draft-check，可返回起草", () => {
 
 test("生成可取消并计时；首次存库与写回重试只显示进度", () => {
   const start = { type: "requestStart", mode: "template", source: "draft", snapshot: "原文", keepVars: false };
-  let state = run({ type: "draftStarted", session: createDraftSession("原文") }, start);
+  let state = run({ type: "draftWorkspaceOpen", workspace: makeDraftWs("原文") }, start);
   function expectView(kind, action, waiting) {
     const view = selectPanelView(state);
     assert.equal(view.kind, kind);
@@ -193,10 +203,10 @@ test("存库：saving 可见，saveFailed 保留可编辑稿，saved 切标题",
 });
 
 test("关闭清空全部业务切片", () => {
-  const draft = createDraftSession("草稿");
+  const ws = makeDraftWs("草稿");
   const state = run(
     { type: "open" },
-    { type: "draftStarted", session: draft },
+    { type: "draftWorkspaceOpen", workspace: ws },
     { type: "requestStart", mode: "template", source: "draft", snapshot: "草稿", keepVars: true },
     { type: "templateCreated", session: template },
     { type: "saveSettled", result: { kind: "saved", prompt: {}, evicted: false } },
@@ -250,18 +260,18 @@ test("保存中不算 settled（浮层外点击不得关闭正在写的库）", 
 });
 
 test("起草生成会清掉上一轮错误，放弃起草回到菜单", () => {
-  const draft = createDraftSession("草稿");
+  const ws = makeDraftWs("草稿");
   let state = run(
     { type: "open" },
-    { type: "draftStarted", session: draft },
+    { type: "draftWorkspaceOpen", workspace: ws },
     { type: "error", errorKey: "ai.timeout" },
     { type: "draftGenerating" },
   );
   assert.equal(state.request?.errorKey, null, "生成开始即清错误");
   assert.equal(selectPanelView(state).busyKey, "ai.draft.generating");
-  state = reducePanel(state, { type: "draftAbandoned" });
+  state = reducePanel(state, { type: "draftWorkspaceClear" });
   assert.equal(selectPanelView(state).kind, "menu");
-  assert.equal(state.draft, null);
+  assert.equal(state.draftWorkspace, null);
 });
 
 test("checkAbandoned 丢弃报告回到菜单", () => {
@@ -380,14 +390,15 @@ test("多轮起草工作区投影：单一状态所有者、视图互斥、关�
   assertUniqueView(selectPanelView(state), "draft", "stopped");
   assert.equal(selectPanelView(state).draftView.reason, "无新进展");
 
-  // 进入旧 draftStarted 会清除 draftWorkspace（避免双草稿并存），draftReport 与 template 视图下 draftView 为 undefined
-  state = reducePanel(state, { type: "draftStarted", session: createDraftSession("草稿") });
-  assert.equal(state.draftWorkspace, null);
-  assert.equal(selectPanelView(state).draftView, undefined);
-  state = reducePanel(state, { type: "draftChecked", edit: { type: "checked", snapshot: { body: "草稿", generatedFrom: {} }, report } });
+  // draftReport 与 template 视图下 draftView 为 undefined
+  const checkedWsA = recordDraftCheck(wsB, { generationId: wsB.result.generationId, body: wsB.body }, report);
+  state = reducePanel(state, { type: "draftWorkspaceOpen", workspace: wsB });
+  state = reducePanel(state, { type: "draftWorkspaceChecked", workspace: checkedWsA });
   assertUniqueView(selectPanelView(state), "report");
+  assert.equal(selectPanelView(state).draftView, undefined);
   state = reducePanel(state, { type: "templateCreated", session: template });
   assertUniqueView(selectPanelView(state), "template");
+  assert.equal(selectPanelView(state).draftView, undefined);
 
   // 显式清理工作区
   state = reducePanel(state, { type: "draftWorkspaceClear" });

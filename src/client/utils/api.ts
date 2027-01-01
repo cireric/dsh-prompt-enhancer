@@ -12,9 +12,6 @@ import {
   type PromptCheckResult,
   type PromptCheckRevision,
   type PromptCheckRevisionRequest,
-  type PromptDraftContext,
-  type PromptDraftRequest,
-  type PromptDraftResult,
   type PromptDraftSearchResult,
   type PromptInput,
   type PromptPayload,
@@ -110,8 +107,8 @@ export const api = {
       timeoutMs: AI_TIMEOUT_MS,
       signal,
     }),
-  checkPrompt: (body: string, signal?: AbortSignal, draftContext?: PromptDraftContext) =>
-    request<PromptCheckResult>({ method: "POST", path: "/ai/check", body: { body, draftContext }, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
+  checkPrompt: (body: string, signal?: AbortSignal) =>
+    request<PromptCheckResult>({ method: "POST", path: "/ai/check", body: { body }, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   reviseCheckedPrompt: (payload: PromptCheckRevisionRequest, signal?: AbortSignal) =>
     request<PromptCheckRevision>({ method: "POST", path: "/ai/check/revise", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   getDraftTarget: (signal?: AbortSignal) =>
@@ -129,8 +126,6 @@ export const api = {
     request<PromptCheckResult>({ method: "POST", path: "/ai/draft/check", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   draftRefine: (payload: DraftRefineRequest, signal?: AbortSignal) =>
     request<AiRefineResult>({ method: "POST", path: "/ai/draft/refine", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
-  draftPrompt: (payload: PromptDraftRequest, signal?: AbortSignal) =>
-    request<PromptDraftResult>({ method: "POST", path: "/ai/draft", body: payload, timeoutMs: STRUCTURED_AI_TIMEOUT_MS, signal }),
   searchDraft: (query: string, signal?: AbortSignal) =>
     request<PromptDraftSearchResult>({ method: "POST", path: "/ai/draft/search", body: { query }, timeoutMs: AI_PROBE_TIMEOUT_MS, signal }),
   refinePrompt: (body: string, signal?: AbortSignal) =>

@@ -115,12 +115,15 @@ test("检查、起草和增强的客户端超时晚于宿主总预算", async (t
   const { STRUCTURED_AI_TOTAL_BUDGET_MS } = await import("../src/host/ai-budget.ts");
   const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
   const s = stubFetch(() => jsonRes({ ok: true, data: {} }));
+  const target = { provider: "A", model: "chat", bindingVersion: "v1" };
   try {
     await api.checkPrompt("草稿");
-    await api.draftPrompt({ idea: "草稿" });
+    await api.draftTurn({ action: "start", mode: "direct", target, input: { idea: "草稿" } });
+    await api.draftCheck({ target, body: "草稿", basis: { idea: "草稿" } });
+    await api.draftRefine({ target, body: "草稿" });
     await api.refinePrompt("草稿");
     const deadlines = timeout.mock.calls.map(({ arguments: [ms] }) => ms);
-    assert.deepEqual(deadlines, [225_000, 225_000, 225_000]);
+    assert.deepEqual(deadlines, [225_000, 225_000, 225_000, 225_000, 225_000]);
     assert.ok(deadlines.every((ms) => ms > STRUCTURED_AI_TOTAL_BUDGET_MS));
   } finally {
     s.restore();
@@ -335,7 +338,7 @@ const ROUTES = [
   { route: "POST /ai/polish", client: "polishPrompt", call: (a) => a.polishPrompt("草稿", { keepVariables: true }), method: "POST", url: "/api/prompt-enhancer/ai/polish", body: { body: "草稿", keepVariables: true, withSummary: false }, data: { polished: "x" } },
   { route: "POST /ai/check", client: "checkPrompt", call: (a) => a.checkPrompt("草稿"), method: "POST", url: "/api/prompt-enhancer/ai/check", body: { body: "草稿" }, data: { findings: [] } },
   { route: "POST /ai/check/revise", client: "reviseCheckedPrompt", call: (a) => a.reviseCheckedPrompt({ body: "草稿", findings: [{ quote: "草稿", issue: "缺范围", suggestion: "限定范围" }] }), method: "POST", url: "/api/prompt-enhancer/ai/check/revise", body: { body: "草稿", findings: [{ quote: "草稿", issue: "缺范围", suggestion: "限定范围" }] }, data: { body: "新稿", pending: [] } },
-  { route: "POST /ai/draft", client: "draftPrompt", call: (a) => a.draftPrompt({ idea: "查构建慢的原因", answers: [] }), method: "POST", url: "/api/prompt-enhancer/ai/draft", body: { idea: "查构建慢的原因", answers: [] }, data: { kind: "draft", body: "定位构建瓶颈。", assumptions: [] } },
+  { route: "POST /ai/draft", client: null },
   { route: "GET /ai/draft/target", client: "getDraftTarget", call: (a) => a.getDraftTarget(), method: "GET", url: "/api/prompt-enhancer/ai/draft/target", data: { status: "not-configured" } },
   { route: "POST /ai/draft/turn", client: "draftTurn", call: (a) => a.draftTurn({ action: "start", mode: "direct", target: { provider: "A", model: "chat", bindingVersion: "v1" }, input: { idea: "查构建慢的原因" } }), method: "POST", url: "/api/prompt-enhancer/ai/draft/turn", body: { action: "start", mode: "direct", target: { provider: "A", model: "chat", bindingVersion: "v1" }, input: { idea: "查构建慢的原因" } }, data: { kind: "draft", brief: { goal: "g", stage: "execute", deliverable: "d", items: [] }, body: "定位构建瓶颈。", assumptions: [] } },
   { route: "POST /ai/draft/check", client: "draftCheck", call: (a) => a.draftCheck({ target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文", basis: { idea: "查构建慢的原因" } }), method: "POST", url: "/api/prompt-enhancer/ai/draft/check", body: { target: { provider: "A", model: "chat", bindingVersion: "v1" }, body: "正文", basis: { idea: "查构建慢的原因" } }, data: { findings: [] } },
@@ -370,6 +373,7 @@ const ROUTES = [
  */
 const EXEMPT_ROUTES = [
   { route: "PUT /meta/:key", why: "已由 P4 的 setMeta 覆盖（保留即可）", coveredBy: "setMeta" },
+  { route: "POST /ai/draft", why: "旧单轮起草接口已退役，宿主恒返回 409 version-incompatible，新客户端改用 POST /ai/draft/turn" },
 ];
 
 /** 有客户端方法的路由（行为断言的输入）。 */
@@ -399,7 +403,7 @@ test("路由覆盖：覆盖账本与产物路由清单**双向对齐**（R19；�
   const exemptWithoutClient = EXEMPT_ROUTES.filter((e) => e.coveredBy === undefined).map((e) => e.route);
   // 顺序无关：两边只是同一批路由的两种枚举顺序，比集合而不是比序列。
   assert.deepEqual([...gaps].sort(), [...exemptWithoutClient].sort(), "未覆盖的路由必须逐条列在豁免清单里");
-  assert.equal(EXEMPT_ROUTES.length, 1, "只保留已由 setMeta 覆盖的说明，不豁免任何路由");
+  assert.equal(EXEMPT_ROUTES.length, 2, "仅保留 PUT /meta/:key 说明与已退役的 POST /ai/draft");
   for (const e of EXEMPT_ROUTES) assert.ok(e.why.trim() !== "", e.route + " 的豁免理由不得为空");
   const noted = EXEMPT_ROUTES.filter((e) => e.coveredBy !== undefined);
   assert.equal(noted.length, 1, "只有 PUT /meta/:key 是「已覆盖但保留说明」");
@@ -455,7 +459,7 @@ test("api 表面：P6 的 12 个新方法都在，P4/P5 的 11 个不动", () =>
   ]) {
     assert.equal(typeof api[name], "function", name + " 应保留（P4/P5）");
   }
-  assert.equal(COVERED.length, 35, "35 条路由均有客户端方法");
+  assert.equal(COVERED.length, 34, "34 条活跃路由均有客户端方法（POST /ai/draft 已退役仅保留 409 门禁）");
 });
 
 // P6-4 裁定：导入不自动淘汰，「确认」与否决定落库还是只预览——客户端只是信封封装，

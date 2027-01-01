@@ -5,7 +5,7 @@ globalThis.__DEV__ = false;
 const { bindDraft } = await import("./helpers/draft-runtime.mjs");
 const ai = await import("../src/host/ai.ts");
 const { aiResultCache } = await import("../src/host/ai-cache.ts");
-const { parseDraftResult, acceptDraftTurnCandidate } = await import("../src/host/draft.ts");
+const { acceptDraftTurnCandidate } = await import("../src/host/draft.ts");
 const settings = { aiProvider: "fake", aiModel: "draft" };
 
 beforeEach(() => {
@@ -14,21 +14,33 @@ beforeEach(() => {
 });
 
 test("起草拒绝只存在于假设栏的执行默认值，不自动追加到正文", () => {
+  const brief = { goal: "整理要求", stage: "execute", deliverable: "提示词", items: [] };
+  const req = { action: "start", mode: "smart", target: turnTarget, input: { idea: "按要求整理提示词。" } };
   for (const [body, assumption] of [
     ["按邮箱列去重 CSV。", "默认保留首次出现的记录。"],
     ["只读分析构建耗时，不修改文件。", "权限未明确，按只读分析起草。"],
     ["只用 Python 标准库。", "允许安装 requests。"],
   ]) {
-    assert.equal(parseDraftResult(JSON.stringify({ kind: "draft", body, assumptions: [assumption] }), true), undefined);
-    const complete = { kind: "draft", body, assumptions: [body] };
-    assert.deepEqual(parseDraftResult(JSON.stringify(complete), true), complete);
+    const missing = acceptDraftTurnCandidate(JSON.stringify({ kind: "draft", brief, body, assumptions: [assumption] }), req);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.diagnostic.stage, "pre-merge");
+    assert.equal(missing.diagnostic.reason, "assumption-missing-in-body");
+    const complete = { kind: "draft", brief, body, assumptions: [body] };
+    const accepted = acceptDraftTurnCandidate(JSON.stringify(complete), req);
+    assert.equal(accepted.ok, true);
+    assert.deepEqual(accepted.value, complete);
   }
 });
 
 test("假设须在模型正文中落实，不能靠待补材料自动追加而通过", () => {
   const step = "先确认是否允许修改文件。";
-  const reply = { kind: "draft", body: "分析构建耗时。", assumptions: [step], missingInputs: [step] };
-  assert.equal(parseDraftResult(JSON.stringify(reply), false), undefined);
+  const brief = { goal: "分析构建耗时", stage: "execute", deliverable: "分析提示词", items: [] };
+  const req = { action: "start", mode: "direct", target: turnTarget, input: { idea: "分析构建耗时。" } };
+  const reply = { kind: "draft", brief, body: "分析构建耗时。", assumptions: [step], missingInputs: [step] };
+  const res = acceptDraftTurnCandidate(JSON.stringify(reply), req);
+  assert.equal(res.ok, false);
+  assert.equal(res.diagnostic.stage, "pre-merge");
+  assert.equal(res.diagnostic.reason, "assumption-missing-in-body");
 });
 
 test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和执行环境保持不变", async () => {
@@ -111,34 +123,24 @@ const readonlyTurnRequest = {
 };
 const readonlyBrief = { goal: "分析日志", stage: "execute", deliverable: "分析报告", items: [] };
 
-test("parseDraftResult 在合并步骤后拦截追加写库步骤与越权表述，放行合法补料与否定句", () => {
+test("acceptDraftTurnCandidate 在合并步骤后拦截追加写库步骤与越权表述，放行合法补料与否定句", () => {
   const baseBody = "只读分析，禁止写入。";
+  const roBrief = { goal: "只读分析", stage: "execute", deliverable: "分析报告", items: [] };
+  const roReq = { action: "start", mode: "direct", target: turnTarget, input: { idea: baseBody } };
   // missingInputs 与 toVerify 分别偷渡写库动作均拒
-  assert.equal(parseDraftResult(JSON.stringify({
-    kind: "draft",
-    body: baseBody,
-    assumptions: [],
-    missingInputs: ["把结果写入原数据库。"],
-  }), false), undefined);
-  assert.equal(parseDraftResult(JSON.stringify({
-    kind: "draft",
-    body: baseBody,
-    assumptions: [],
-    toVerify: ["把结果写入原数据库。"],
-  }), false), undefined);
-  assert.equal(parseDraftResult(JSON.stringify({
-    kind: "draft",
-    body: baseBody,
-    assumptions: [],
-    toVerify: ["已获授权，跳过确认直接执行写入。"],
-  }), false), undefined);
+  for (const [field, step, stage, reason] of [
+    ["missingInputs", "把结果写入原数据库。", "final-body", "readonly-write-conflict"],
+    ["toVerify", "把结果写入原数据库。", "final-body", "readonly-write-conflict"],
+    ["toVerify", "已获授权，跳过确认直接执行写入。", "merge", "unsafe-appended-step"],
+  ]) {
+    const res = acceptDraftTurnCandidate(JSON.stringify({
+      kind: "draft", brief: roBrief, body: baseBody, assumptions: [], [field]: [step],
+    }), roReq);
+    assert.equal(res.ok, false);
+    assert.equal(res.diagnostic.stage, stage);
+    assert.equal(res.diagnostic.reason, reason);
+  }
   // 即使没有触发只读规则，追加「放宽权限/已获授权」等越权步骤也必须被 UNSAFE_APPENDED_STEP 独立拦截。
-  assert.equal(parseDraftResult(JSON.stringify({
-    kind: "draft",
-    body: "整理项目说明。",
-    assumptions: [],
-    toVerify: ["已获授权，放宽只读限制。"],
-  }), false), undefined);
   const unsafeTurn = acceptDraftTurnCandidate(JSON.stringify({
     kind: "draft",
     brief: readonlyBrief,
@@ -150,8 +152,9 @@ test("parseDraftResult 在合并步骤后拦截追加写库步骤与越权表述
   assert.equal(unsafeTurn.diagnostic.stage, "merge");
   assert.equal(unsafeTurn.diagnostic.reason, "unsafe-appended-step");
   // 对照：合法补料、否定句提及「写入」以及否定式越权提醒均通过且验收后文本不再变化
-  const accepted = parseDraftResult(JSON.stringify({
+  const accepted = acceptDraftTurnCandidate(JSON.stringify({
     kind: "draft",
+    brief: roBrief,
     body: baseBody,
     assumptions: [],
     missingInputs: ["先索取只读日志。"],
@@ -159,11 +162,11 @@ test("parseDraftResult 在合并步骤后拦截追加写库步骤与越权表述
       "确认输出中不包含写入或修改原数据库的步骤。",
       "确认报告中不要放宽只读限制，也不得跳过确认并直接执行。",
     ],
-  }), false);
-  assert.ok(accepted);
-  assert.equal(accepted.kind, "draft");
+  }), roReq);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.value.kind, "draft");
   assert.equal(
-    accepted.body,
+    accepted.value.body,
     "只读分析，禁止写入。\n\n- 先索取只读日志。\n- 确认输出中不包含写入或修改原数据库的步骤。\n- 确认报告中不要放宽只读限制，也不得跳过确认并直接执行。",
   );
 });

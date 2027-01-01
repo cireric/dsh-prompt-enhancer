@@ -632,29 +632,42 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       && isVisible()
       && panel.draftWorkspace?.sessionId === sessionId;
 
+    function applyTargetTransition(latest: DraftWorkspaceSession, next: DraftWorkspaceSession): boolean {
+      const revokedChat = next !== latest && (
+        (latest.auth.chatFragments.length > 0 && next.auth.chatFragments.length === 0)
+        || (!latest.briefTainted && next.briefTainted)
+      );
+      if (next !== latest && activeRequest !== undefined) {
+        if (!settleRevokedSession({ session: next, shouldAbortInFlight: true })) return false;
+      } else if (!persistWorkspace(next)) {
+        return false;
+      }
+      if (next.auth.version !== latest.auth.version && chatPreview.kind === "ready") {
+        chatPreview = { kind: "closed" };
+      }
+      if (revokedChat) chatRevokedNotice = true;
+      return true;
+    }
+
     try {
       const result = await deps.getDraftTarget(controller.signal);
       if (!stillCurrent()) return;
       const latest = panel.draftWorkspace!;
       probeController = undefined;
       if (result.status === "ready") {
-        const prevVersion = latest.auth.version;
         const next = authorizeDraftTarget(latest, result.target);
-        if (!persistWorkspace(next)) return;
-        if (next.auth.version !== prevVersion && chatPreview.kind === "ready") {
-          chatPreview = { kind: "closed" };
-        }
+        if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "ready", target: { ...result.target } };
-        if (next.step === "result" && needsBodyReauthorization(next)) {
+        if (needsBodyReauthorization(next)) {
           reauthReview = { kind: "pending" };
         }
       } else if (result.status === "not-configured") {
-        if (!persistWorkspace(clearDraftTarget(latest))) return;
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
+        const next = clearDraftTarget(latest);
+        if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "not-configured" };
       } else {
-        if (!persistWorkspace(clearDraftTarget(latest))) return;
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
+        const next = clearDraftTarget(latest);
+        if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "unavailable", reason: result.reason };
       }
       emit();
@@ -662,7 +675,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       if (!stillCurrent()) return;
       probeController = undefined;
       const latest = panel.draftWorkspace!;
-      if (!persistWorkspace(clearDraftTarget(latest))) return;
+      const next = clearDraftTarget(latest);
+      if (!applyTargetTransition(latest, next)) return;
       if (err instanceof ApiError && (err.status === 404 || err.code === "version-incompatible")) {
         targetProbe = { kind: "incompatible" };
       } else {
@@ -867,6 +881,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const next = confirmWorkspaceOverwrite(ws);
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
+    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
     panel = reducePanel(panel, { type: "clearError" });
     emit();
     return true;
@@ -1016,6 +1031,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (next === ws) return false;
     resetComposerApply();
     if (!persistWorkspace(next)) return false;
+    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
     panel = reducePanel(panel, { type: "clearError" });
     emit();
     return true;
@@ -1028,6 +1044,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (next === ws) return false;
     resetComposerApply();
     if (!persistWorkspace(next)) return false;
+    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
     panel = reducePanel(panel, { type: "clearError" });
     emit();
     return true;

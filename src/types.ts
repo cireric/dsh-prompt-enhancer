@@ -60,25 +60,6 @@ export interface PromptCheckRevision {
   pending: string[];
 }
 
-export interface PromptDraftQuestion {
-  question: string;
-  options: string[];
-}
-
-export interface PromptDraftContext {
-  idea: string;
-  executor?: string;
-  /** Absent on the first request. Present to generate after the clarification round. */
-  answers?: Array<{ question: string; answer: string }>;
-  references?: string;
-  sources?: PromptDraftSource[];
-  feedbackHistory?: string[];
-}
-
-export interface PromptDraftRequest extends PromptDraftContext {
-  revision?: { body: string; feedback: string };
-}
-
 export const DRAFT_FEEDBACK_MAX_LENGTH = 2000;
 
 export interface DraftTarget { provider: string; model: string; bindingVersion: string }
@@ -115,7 +96,7 @@ export type DraftAnswer = { id: string; question: string; text?: string } & (
   | { type: "text"; text: string }
   | { type: "single" | "multiple"; options: string[]; selected: string[] }
 );
-type DraftRevision = NonNullable<PromptDraftRequest["revision"]> & { id: string };
+type DraftRevision = { id: string; body: string; feedback: string };
 export type DraftTurnRequest = { target: DraftTarget; input: DraftTurnInput } & (
   | { action: "start"; mode: "smart" | "direct" }
   | { action: "regenerate"; mode: "direct" }
@@ -150,10 +131,6 @@ export interface PromptDraftSource {
 export type PromptDraftSearchResult =
   | { status: "found"; sources: PromptDraftSource[] }
   | { status: "unavailable" | "empty" | "failed" };
-
-export type PromptDraftResult =
-  | { kind: "clarify"; questions: PromptDraftQuestion[] }
-  | { kind: "draft"; body: string; understanding?: string; assumptions: string[]; missingInputs?: string[]; toVerify?: string[] };
 
 /** 一条提示词。 */
 export interface Prompt {

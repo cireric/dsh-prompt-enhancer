@@ -16,14 +16,13 @@ import {
   editCheckSession, type CheckEdit, type CheckSession,
 } from "./check-revision.ts";
 import {
-  editDraftSession, projectDraftWorkspaceView,
-  type DraftEdit, type DraftSession, type DraftWorkspaceSession, type DraftWorkspaceView,
+  projectDraftWorkspaceView,
+  type DraftWorkspaceSession, type DraftWorkspaceView,
 } from "./draft-session.ts";
 import {
   editTemplateRefinement, type TemplateRefineEdit, type TemplateRefineSession,
 } from "./template-refine-session.ts";
 import type { TemplateSaveResult } from "./template-save.ts";
-import type { DraftReplacement } from "./composer-application.ts";
 import {
   retryRoundTrip, roundTripOutcome,
   type RoundTrip, type RoundTripActions, type RoundTripSource,
@@ -67,7 +66,6 @@ export interface PanelState {
   } | null;
   readonly result: { readonly polished: string; readonly showOriginal: boolean } | null;
   readonly check: { readonly session: CheckSession; readonly owner: unknown } | null;
-  readonly draft: { readonly session: DraftSession; readonly replacement: DraftReplacement | null } | null;
   readonly draftWorkspace: DraftWorkspaceSession | null;
   readonly template: TemplateRefineSession | null;
   readonly save: TemplateSaveResult | undefined;
@@ -94,13 +92,7 @@ export type PanelIntent =
   | { readonly type: "checkEdited"; readonly edit: CheckEdit }
   | { readonly type: "templateCreated"; readonly session: TemplateRefineSession }
   | { readonly type: "templateEdited"; readonly edit: TemplateRefineEdit }
-  | { readonly type: "draftStarted"; readonly session: DraftSession }
-  | { readonly type: "draftEdited"; readonly edit: DraftEdit }
-  | { readonly type: "draftReplaced"; readonly session: DraftSession }
-  | { readonly type: "draftAbandoned" }
   | { readonly type: "draftReport" }
-  | { readonly type: "draftChecked"; readonly edit: Extract<DraftEdit, { type: "checked" }> }
-  | { readonly type: "draftReplacement"; readonly replacement: DraftReplacement | null }
   | { readonly type: "draftGenerating" }
   | { readonly type: "draftSearching" }
   | { readonly type: "draftSettled" }
@@ -129,7 +121,6 @@ export function initialPanelState(): PanelState {
     request: null,
     result: null,
     check: null,
-    draft: null,
     draftWorkspace: null,
     template: null,
     save: undefined,
@@ -167,7 +158,6 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         request: { trip, original: intent.mode === "polish" ? intent.snapshot : "", keepVars: intent.keepVars, errorKey: null },
         result: null,
         check: intent.check ?? null,
-        draft: state.draft,
         draftWorkspace: state.draftWorkspace,
         template: null,
         save: undefined,
@@ -224,52 +214,9 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         ? { ...state, template: editTemplateRefinement(state.template, intent.edit) }
         : state;
 
-    case "draftStarted":
-      return {
-        ...state,
-        panel: { phase: "draft", copy: null, fillTarget: null, draftChanged: false },
-        request: null,
-        result: null,
-        check: null,
-        draft: { session: intent.session, replacement: null },
-        draftWorkspace: null,
-        template: null,
-        save: undefined,
-      };
-
-    case "draftEdited":
-      return state.draft
-        ? { ...state, draft: { ...state.draft, session: editDraftSession(state.draft.session, intent.edit) } }
-        : state;
-
-    case "draftReplaced":
-      return state.draft
-        ? { ...state, draft: { ...state.draft, session: intent.session } }
-        : state;
-
-    case "draftAbandoned":
-      return {
-        ...withPhase(state, "menu"),
-        request: state.request ? { ...state.request, errorKey: null } : null,
-        draft: null,
-      };
-
     case "draftReport":
-      return state.draft?.session.checked || state.draftWorkspace?.checked
+      return state.draftWorkspace?.checked
         ? withPhase(state, "draftReport")
-        : state;
-
-    case "draftChecked":
-      return state.draft
-        ? {
-            ...withPhase(state, "draftReport"),
-            draft: { ...state.draft, session: editDraftSession(state.draft.session, intent.edit) },
-          }
-        : state;
-
-    case "draftReplacement":
-      return state.draft
-        ? { ...state, draft: { ...state.draft, replacement: intent.replacement } }
         : state;
 
     case "draftGenerating":
@@ -286,7 +233,7 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       };
 
     case "draftSettled":
-      return state.draft || state.draftWorkspace ? withPhase(state, "draft") : state;
+      return state.draftWorkspace ? withPhase(state, "draft") : state;
 
     case "draftWorkspaceOpen":
       return {
@@ -295,7 +242,6 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         request: null,
         result: null,
         check: null,
-        draft: null,
         draftWorkspace: intent.workspace,
         template: null,
         save: undefined,
@@ -329,7 +275,6 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         request: null,
         result: null,
         check: null,
-        draft: null,
         draftWorkspace: intent.workspace,
         template: null,
         save: undefined,
@@ -387,7 +332,6 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         ...state,
         panel: { ...state.panel, phase: "draft", copy: null, fillTarget: null, draftChanged: false },
         request: state.request ? { ...state.request, errorKey: null } : null,
-        draft: state.draft ? { ...state.draft, replacement: null } : null,
         template: null,
         save: undefined,
       };

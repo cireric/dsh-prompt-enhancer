@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   applyCheckRevision,
   applyDraftToComposer,
-  confirmDraftApplication,
   evaluateDraftWriteReadback,
   requestComposerApplication,
   snapshotComposerInput,
@@ -28,19 +27,6 @@ test("直接增强打开试填，提交时重读 Composer，显式保留的占�
   assert.deepEqual(requestComposerApplication(source, "试填期间改了 Composer", submit(filled)), { kind: "blocked" });
   assert.deepEqual(requestComposerApplication(source, source.original, submit(filled)),
     { kind: "apply", text: "检查 src，输出 {{格式}}。" });
-});
-
-test("从空 Composer 起草后增强，试填稿的覆盖基线仍是进入起草时的正文", () => {
-  const source = { kind: "template", original: "交给增强的起草稿", draftComposer: "" };
-  const template = "检查 {{范围}}。";
-  assert.deepEqual(requestComposerApplication(source, "", tryFill(template)), { kind: "fill" });
-  const filled = submit(fillTemplate(template, { 范围: "src" }));
-  assert.deepEqual(requestComposerApplication(source, "", filled), { kind: "apply", text: "检查 src。" });
-  const first = requestComposerApplication(source, source.original, filled);
-  assert.deepEqual(first, { kind: "confirm", current: source.original, proposed: "检查 src。" });
-  const second = confirmDraftApplication(first, "确认期间再次修改");
-  assert.deepEqual(second, { kind: "confirm", current: "确认期间再次修改", proposed: "检查 src。" });
-  assert.deepEqual(confirmDraftApplication(second, second.current), { kind: "apply", text: "检查 src。" });
 });
 
 const baseline = { draft: "检查原文", draftRev: 1 };

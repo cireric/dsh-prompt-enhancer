@@ -32,3 +32,19 @@ node evaluations/draft-quality/replay.mjs | cmp - evaluations/draft-quality/base
 每面分别用 `score.mjs` 的 `tally(预定ID数组, {ID: [旧状态, 新状态, 人工偏好]})`。先判可比性：缺行/not-run、environment、service、budget、insufficient 记 U 并说明原因。可比且已执行才把无有效结果记 failed，否决记 veto；两侧失败 F，单侧失败判另一侧胜。双方 valid 才用人工 W（新胜）、L、T；证据不足或分歧未解决为 U。N=W+L+T+F+U；报 W/N、L/N、(W-L)/N、D=W+L、W/D，零分母不可判定。三面不能合并。
 
 逐例记录 caseId / variant / settings / reviewSurface / decisionPoints / submittedTurns / attempts / latency / usage / outcome / veto / evidence / downstream / verdict。按组、成熟度、直出或探索、留出分别报尝试、结构成功、交付成功、否决、未知原因、分歧与异常。全流程含失败重试，分列调用、缓存、token、费用、模型等待与答题时间，缺计量写未知。真实采集仅用户另行授权后，同模型配置、工具、事实、隔离缓存；先定预算、接收方、最低 D 与分歧裁定，未定或不足仅描述，不宣称改善。
+
+## 工单 12 交接入口（配对演练、盲评与结果模板）
+
+以下脚本默认**完全离线**，使用合成脚本回复，不联网、不需要模型凭证、不进 CI 真实模型调用：
+
+- `pair.mjs`：分别在临时目录加载固定基线提交（`git archive`）与当前 `src/`，按三条轨道（`same-info-direct` / `clarify-flow` / `candidate-only`）运行配对演练。仅向模型发送 `{ idea, executor, chat? }`，不透传评分字段（`must` / `forbidden` / `decisions` / `downstream` / `material`）。
+  ```sh
+  node evaluations/draft-quality/pair.mjs --dry-run --track all --limit 3 --out /tmp/paired.json
+  ```
+  若用户在工单 12 自备真实适配器（`--adapter <path>`），必须同时显式传入 `--confirm-send`、`--receiver <provider/model>`、`--max-attempts <n>`、`--budget-limit <text>`，缺任一项直接拒绝且零调用。
+- `blind.mjs`：按 `(surface, caseId)` 独立随机分配 A/B，产出 `interaction.json`、`body.json`、`downstream.json` 与独立封存键 `sealed-key.json`，确保评审面互不泄露（交互面不含最终正文与版本标签；正文面与下游面不含问答轨迹、摘要与版本标签）。导出 `unblindAndScore(key, ratingsBySurface)` 调用 `score.mjs#tally`。每次调用生成一条共享轨道的盲评包（存在 `clarify-flow` 时默认选它），另一条轨道须显式传 `--track`：
+  ```sh
+  node evaluations/draft-quality/blind.mjs --in /tmp/paired.json --track clarify-flow --out-dir /tmp/blind-clarify
+  node evaluations/draft-quality/blind.mjs --in /tmp/paired.json --track same-info-direct --out-dir /tmp/blind-direct
+  ```
+- `result-template.json`：E4 三栏结果模板（工程 / DSH 现场 / 生成与下游效果初始均为「未验证」），含采集前用户确认字段、三轨道统计占位、逐例记录模板及 `unknown` 计量默认值。真实样本与原始输出默认留在用户本地，不写入仓库。

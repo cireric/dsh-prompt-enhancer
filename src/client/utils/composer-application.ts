@@ -12,27 +12,15 @@ import { needsValues } from "./template.ts";
 
 export type ComposerApplicationSource =
   | { kind: "polish"; original: string }
-  | { kind: "template"; original: string; draftComposer?: string }
-  | { kind: "draft"; composer: string };
+  | { kind: "template"; original: string };
 
-export type DraftReplacement = { kind: "confirm"; current: string; proposed: string };
-type DraftApplication = DraftReplacement | { kind: "apply"; text: string };
-export type ComposerApplication = DraftApplication | { kind: "blocked" } | { kind: "fill" };
+export type ComposerApplication = { kind: "apply"; text: string } | { kind: "blocked" } | { kind: "fill" };
 
 export function requestComposerApplication(
   source: ComposerApplicationSource, current: string, { kind, text }: { kind: "try" | "submit"; text: string },
 ): ComposerApplication {
-  if (kind === "try" && source.kind !== "draft" && needsValues(text)) return { kind: "fill" };
-
-  if (source.kind !== "draft" && (source.kind !== "template" || source.draftComposer === undefined)) {
-    return current === source.original ? { kind: "apply", text } : { kind: "blocked" };
-  }
-  const baseline = source.kind === "draft" ? source.composer : source.draftComposer;
-  return current === baseline ? { kind: "apply", text } : { kind: "confirm", current, proposed: text };
-}
-
-export function confirmDraftApplication(replacement: DraftReplacement, current: string): DraftApplication {
-  return current === replacement.current ? { kind: "apply", text: replacement.proposed } : { ...replacement, current };
+  if (kind === "try" && needsValues(text)) return { kind: "fill" };
+  return current === source.original ? { kind: "apply", text } : { kind: "blocked" };
 }
 
 type CheckActions = Pick<InputActions, "setDraft"> & Partial<Pick<InputActions, "captureInsertion">>;

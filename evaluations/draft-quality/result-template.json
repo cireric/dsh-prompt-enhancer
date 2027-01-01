@@ -1,0 +1,52 @@
+{
+  "schema": "draft-quality-result-v1",
+  "status": {
+    "engineering": "未验证",
+    "dshLive": "未验证",
+    "qualityAndDownstream": "未验证"
+  },
+  "preRunConfirmation": {
+    "confirmedByUser": false,
+    "receiver": "",
+    "modelConfig": "",
+    "budgetLimit": "",
+    "stopRule": "",
+    "minEffectivePreferences": null,
+    "disagreementPolicy": ""
+  },
+  "tracks": {
+    "same-info-direct": {
+      "interaction": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} },
+      "body": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} },
+      "downstream": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} }
+    },
+    "clarify-flow": {
+      "interaction": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} },
+      "body": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} },
+      "downstream": { "N": 0, "W": 0, "L": 0, "T": 0, "F": 0, "U": 0, "D": 0, "improvement": "不可判定", "regression": "不可判定", "net": "不可判定", "preference": "不可判定", "unknown": {} }
+    },
+    "candidate-only": {
+      "note": "新版专属多轮场景单报达标数，不并入配对胜率。",
+      "passed": 0,
+      "total": 0,
+      "unverified": 0
+    }
+  },
+  "recordTemplate": {
+    "caseId": "",
+    "variant": "",
+    "settings": { "provider": "", "model": "", "mode": "", "cacheIsolated": true },
+    "reviewSurface": "interaction | body | downstream",
+    "decisionPoints": { "expected": 0, "missed": 0, "unnecessaryQuestions": 0 },
+    "submittedTurns": 0,
+    "attempts": 0,
+    "latency": { "modelMs": "unknown", "userMs": "unknown" },
+    "usage": { "inputTokens": "unknown", "outputTokens": "unknown", "cost": "unknown" },
+    "outcome": "not-run",
+    "veto": [],
+    "evidence": "",
+    "downstream": "not-run",
+    "verdict": "未验证"
+  },
+  "records": []
+}
