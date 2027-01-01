@@ -1,6 +1,6 @@
 {
   "name": "dsh-prompt-enhancer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH 提示词增强插件：提示词管理、AI 优化、沉淀与复用（精简版）",
   "private": true,
   "type": "module",
