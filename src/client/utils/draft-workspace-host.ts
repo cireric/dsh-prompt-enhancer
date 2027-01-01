@@ -493,9 +493,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (token && !opts.silent) emit();
   }
 
-  function hideWorkspace(opts: { restoreFocus?: boolean } = {}): void {
+  function hideWorkspaceInternal(opts: { restoreFocus?: boolean; forceDuringSave?: boolean } = {}): void {
     // D52: 存库和写回重试期间不伪装可取消或关闭。
-    if (panel.panel.phase === "saving") return;
+    if (!opts.forceDuringSave && panel.panel.phase === "saving") return;
     const hadVisible = isVisible();
     const focusCb = returnFocus;
     returnFocus = undefined;
@@ -510,6 +510,10 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (opts.restoreFocus !== false && hadVisible && focusCb) {
       focusCb();
     }
+  }
+
+  function hideWorkspace(opts: { restoreFocus?: boolean } = {}): void {
+    hideWorkspaceInternal({ restoreFocus: opts.restoreFocus, forceDuringSave: false });
   }
 
   const offManager = deps.subscribeManagerOpen((open) => {
@@ -568,7 +572,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     resetComposerApply();
     if (!sameChat) {
       resetChatOverlayState();
-      if (isVisible()) hideWorkspace({ restoreFocus: false });
+      if (isVisible()) hideWorkspaceInternal({ restoreFocus: false, forceDuringSave: true });
     } else if (sameChat && entryGeneration !== boundEntryGeneration) {
       chatPreview = { kind: "closed" };
       if (activeRequest?.chatId === normalized) cancelActiveRequest();
@@ -597,7 +601,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     resetComposerApply();
     boundEntry = undefined;
     if (isVisible() && panel.draftWorkspace?.scope.chatId === normalized) {
-      hideWorkspace({ restoreFocus: false });
+      hideWorkspaceInternal({ restoreFocus: false, forceDuringSave: true });
     }
     boundChatId = undefined;
     boundEntryGeneration = 0;
@@ -658,17 +662,17 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         const next = authorizeDraftTarget(latest, result.target);
         if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "ready", target: { ...result.target } };
-        if (needsBodyReauthorization(next)) {
-          reauthReview = { kind: "pending" };
-        }
+        reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
       } else if (result.status === "not-configured") {
         const next = clearDraftTarget(latest);
         if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "not-configured" };
+        reauthReview = { kind: "idle" };
       } else {
         const next = clearDraftTarget(latest);
         if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "unavailable", reason: result.reason };
+        reauthReview = { kind: "idle" };
       }
       emit();
     } catch (err) {
@@ -677,6 +681,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       const latest = panel.draftWorkspace!;
       const next = clearDraftTarget(latest);
       if (!applyTargetTransition(latest, next)) return;
+      reauthReview = { kind: "idle" };
       if (err instanceof ApiError && (err.status === 404 || err.code === "version-incompatible")) {
         targetProbe = { kind: "incompatible" };
       } else {
@@ -1269,6 +1274,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       ...base,
       isAlive: () => (isCallerAlive?.() ?? true)
         && currentInstanceId === instanceId
+        && isVisible()
+        && panel.panel.phase === "saving"
         && panel.draftWorkspace?.sessionId === sessionId,
     };
   }
@@ -1291,7 +1298,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         body: finalTemplate.body,
         variables: finalTemplate.variables,
       }, saveDeps);
-      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId) return;
+      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId || panel.panel.phase !== "saving") return;
       panel = reducePanel(panel, { type: "saveSettled", result: result.kind === "cancelled" ? undefined : result });
       emit();
     });
@@ -1308,7 +1315,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       panel = reducePanel(panel, { type: "saveStart" });
       emit();
       const result = await retryTemplateWriteBack(pending, saveDeps);
-      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId) return;
+      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId || panel.panel.phase !== "saving") return;
       panel = reducePanel(panel, { type: "saveSettled", result });
       emit();
     });

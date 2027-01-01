@@ -5,6 +5,7 @@ import { DRAFT_FEEDBACK_MAX_LENGTH, type DraftAnswer, type DraftBrief, type Draf
   type DraftCheckRequest, type DraftRefineRequest } from "../types.ts";
 import {
   checkEffectiveHardConstraints,
+  deriveSelfConstraints,
   extractRejectedTarget,
   findAffirmativeMatch,
   isClauseNegated,
@@ -1068,6 +1069,16 @@ export function acceptDraftTurnCandidate(raw: string, request: DraftTurnRequest)
   if (!finalCheck.ok) {
     const first = finalCheck.violations[0]!;
     return reject(first.rule, "final-body", first.sourceId);
+  }
+  if (steps.length > 0) {
+    const selfConstraints = deriveSelfConstraints(rawBody);
+    if (selfConstraints.constraints.length > 0) {
+      const selfCheck = checkEffectiveHardConstraints(steps.join("\n"), selfConstraints);
+      if (!selfCheck.ok) {
+        const first = selfCheck.violations[0]!;
+        return reject(first.rule, "final-body", first.sourceId);
+      }
+    }
   }
 
   return {

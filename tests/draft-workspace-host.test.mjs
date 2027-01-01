@@ -1750,3 +1750,70 @@ test("09 预览恢复回归：晚注入或首次 binding 瞬态失败后点击�
   assert.deepEqual(mismatch.host.refreshChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
   mismatch.host.dispose();
 });
+
+test("审查回归 P2-3：probeTarget 非就绪/失败清空过期 reauthReview；saving 期切聊立即隐藏且落定不复活旧浮层", async () => {
+  let targetOutcome = { kind: "ready" };
+  let saveDeferred;
+  const host = createDraftWorkspaceHost({
+    getDraftTarget: async () => {
+      if (targetOutcome.kind === "throw") throw new Error("network down");
+      if (targetOutcome.kind === "not-configured") return { status: "not-configured" };
+      if (targetOutcome.kind === "unavailable") return { status: "unavailable", reason: "route" };
+      return { status: "ready", target: TARGET_1 };
+    },
+    draftTurn: async () => makeDraftResult("草稿正文"),
+    draftRefine: async () => ({ title: "T", tags: ["tag"], summary: "S", body: "T body", suggestions: [] }),
+    searchDraft: async () => ({ status: "empty" }),
+    saveTemplateDeps: {
+      create: () => saveDeferred.promise,
+      update: async () => { throw new Error("unused"); },
+      seed: async () => {},
+      notify: () => {},
+    },
+    confirm: async () => true,
+    writeClipboard: async () => {},
+    closeManager: () => {},
+    subscribeManagerOpen: () => () => {},
+    isManagerOpen: () => false,
+  });
+
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, {
+    readState: () => ({ draft: "", draftRev: 1, phase: "idle" }),
+    actions: { setDraft: () => {} },
+  });
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "需求" });
+  await host.probeTarget();
+  await host.submitTurn({ action: "start", mode: "direct" });
+
+  // not-configured / unavailable / error 均应清理 pending reauthReview
+  for (const outcome of ["not-configured", "unavailable", "throw"]) {
+    host.openReauthReview({ kind: "check" });
+    assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+    targetOutcome = { kind: outcome };
+    await host.probeTarget();
+    assert.deepEqual(host.getSnapshot().reauthReview, { kind: "idle" }, outcome);
+  }
+
+  // saving 期间切换到聊天 B：立即隐藏旧浮层，后台存库完成后不复活到聊天 B
+  targetOutcome = { kind: "ready" };
+  await host.probeTarget();
+  assert.equal(await host.runDraftRefine(), true);
+  saveDeferred = Promise.withResolvers();
+  const savePromise = host.saveDraftTemplate();
+  assert.equal(host.getSnapshot().panel.panel.phase, "saving");
+
+  host.bindEntry("chat-b", 2, {
+    readState: () => ({ draft: "B", draftRev: 1, phase: "idle" }),
+    actions: { setDraft: () => {} },
+  });
+  assert.equal(host.getSnapshot().panel.panel.phase, "closed");
+  assert.equal(host.getSnapshot().view.kind, "closed");
+
+  saveDeferred.resolve({ kind: "cancelled" });
+  await savePromise;
+  assert.equal(host.getSnapshot().panel.panel.phase, "closed");
+  assert.equal(host.getSnapshot().view.kind, "closed");
+
+  host.dispose();
+});

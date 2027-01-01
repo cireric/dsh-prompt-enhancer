@@ -184,6 +184,14 @@ export function findAffirmativeMatch(text: string, pattern: RegExp): string | un
   return undefined;
 }
 
+export function findReadonlyWriteConflictMatch(ruleText: string, body: string): string | undefined {
+  return READONLY_TRIGGER.test(ruleText) ? findAffirmativeMatch(body, WRITE_ACTION_PATTERN) : undefined;
+}
+
+export function findOfflineNetworkConflictMatch(ruleText: string, body: string): string | undefined {
+  return OFFLINE_TRIGGER.test(ruleText) ? findAffirmativeMatch(body, NETWORK_ACTION_PATTERN) : undefined;
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

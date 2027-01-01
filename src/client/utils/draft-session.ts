@@ -7,6 +7,8 @@ import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { MAX_REQUEST_BODY_BYTES } from "../../backup-transfer.ts";
 import {
   checkEffectiveHardConstraints,
+  findOfflineNetworkConflictMatch,
+  findReadonlyWriteConflictMatch,
   type ConstraintCheckResult,
   type EffectiveConstraintSet,
   type EffectiveHardConstraint,
@@ -77,6 +79,7 @@ export interface EvidenceRecord {
   readonly derivedFromSourceIds?: readonly string[];
   readonly supersededBy?: string;
   readonly reviewReason?: string;
+  readonly appliedToTarget?: boolean;
 }
 
 export interface DraftReviewItem {
@@ -201,6 +204,7 @@ export interface DraftWorkspaceSession {
   readonly idea: string;
   readonly effectiveIdea: string;
   readonly executor: string;
+  readonly effectiveExecutor?: string;
   readonly references: readonly DraftReferenceRecord[];
   readonly sources: readonly DraftSourceRecord[];
   readonly query: string;
@@ -362,8 +366,9 @@ function evidenceToWire(record: EvidenceRecord): DraftEvidence | undefined {
   if (record.status !== "active") return undefined;
   if (record.origin === "answer") {
     if (!record.question || !record.answerType) return undefined;
+    const text = record.effectiveText ?? record.text;
     if (record.answerType === "text") {
-      return { id: record.id, origin: "answer", question: record.question, type: "text", text: record.text };
+      return { id: record.id, origin: "answer", question: record.question, type: "text", text };
     }
     if (!record.options) return undefined;
     return {
@@ -373,7 +378,7 @@ function evidenceToWire(record: EvidenceRecord): DraftEvidence | undefined {
       type: record.answerType,
       options: [...record.options],
       selected: [...(record.selected ?? [])],
-      ...(record.text ? { text: record.text } : {}),
+      ...(text ? { text } : {}),
     };
   }
   if (record.origin === "correction") {
@@ -381,7 +386,7 @@ function evidenceToWire(record: EvidenceRecord): DraftEvidence | undefined {
       id: record.id,
       origin: "correction",
       text: record.effectiveText ?? record.text,
-      ...(record.replaces ? { replaces: record.replaces } : {}),
+      ...(record.replaces && !record.appliedToTarget ? { replaces: record.replaces } : {}),
     };
   }
   return {
@@ -389,6 +394,10 @@ function evidenceToWire(record: EvidenceRecord): DraftEvidence | undefined {
     origin: record.origin,
     text: record.effectiveText ?? record.text,
   };
+}
+
+export function effectiveExecutorOf(session: Pick<DraftWorkspaceSession, "executor" | "effectiveExecutor">): string {
+  return session.effectiveExecutor ?? session.executor;
 }
 
 function answerToEvidence(answer: DraftAnswer, extra: Partial<EvidenceRecord> = {}): EvidenceRecord {
@@ -505,7 +514,7 @@ export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWo
     case "idea":
       return { ...session, idea: edit.value, effectiveIdea: edit.value, revision: rev };
     case "executor":
-      return { ...session, executor: edit.value, revision: rev };
+      return { ...session, executor: edit.value, effectiveExecutor: undefined, revision: rev };
     case "fillExample":
       if (!canFillWorkspaceExample(session)) return session;
       return { ...session, idea: edit.value, effectiveIdea: edit.value, revision: rev };
@@ -628,43 +637,37 @@ function isHardConstraint(record: EvidenceRecord): boolean {
     || record.origin === "confirmation";
 }
 
-function isClauseNegated(text: string, index: number): boolean {
-  const before = text.slice(Math.max(0, index - 16), index);
-  const clause = before.split(/[。！？；;\n,，、]/).pop() ?? "";
-  // Explicit multi-char negation cues, or bare 不/无 only when not inside compounds like 不符合/不同/无论/无视.
-  return /(禁止|不得|不要|不可|不能|切勿|严禁|避免|不允许|无需|无须)/.test(clause)
-    || /(?:^|[^一-龥])[不无](?![符合同论视妨断管错仅止])/.test(clause)
-    || /[不无](?:进行|执行|开启|自动|直接|擅自|允许|需要|再|去|会|将|能|可|得|要)(?:[^，,。！？；;\n]{0,4})$/.test(clause);
-}
-
-function scanAffirmative(text: string, pattern: RegExp): string | undefined {
-  const regex = new RegExp(pattern.source, "g");
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    if (!isClauseNegated(text, match.index)) return match[0];
-  }
-  return undefined;
-}
-
 export function inspectDraftConflicts(session: DraftWorkspaceSession, text = session.body): DraftConflictReport {
   const hardConflicts: DraftConflict[] = [];
+  const seenConflicts = new Set<string>();
   const reviewNeeded: DraftReviewFlag[] = [];
   const normalized = text.trim();
+  const effective = deriveWorkspaceEffectiveConstraints(session);
 
+  for (const constraint of effective.constraints) {
+    const roMatch = findReadonlyWriteConflictMatch(constraint.text, normalized);
+    if (roMatch) {
+      const key = `readonly-write-conflict:${roMatch}`;
+      if (!seenConflicts.has(key)) {
+        seenConflicts.add(key);
+        hardConflicts.push({ kind: "readonly-write-conflict", sourceId: constraint.id, match: roMatch });
+      }
+    }
+    const offMatch = findOfflineNetworkConflictMatch(constraint.text, normalized);
+    if (offMatch) {
+      const key = `offline-sync-conflict:${offMatch}`;
+      if (!seenConflicts.has(key)) {
+        seenConflicts.add(key);
+        hardConflicts.push({ kind: "offline-sync-conflict", sourceId: constraint.id, match: offMatch });
+      }
+    }
+  }
   for (const ev of session.evidence) {
     if (ev.status !== "active" || !isHardConstraint(ev)) continue;
     const ruleText = (ev.effectiveText ?? ev.text).trim();
     const corePhrase = ruleText.replace(/[。！.!；;]+$/, "");
     if (corePhrase && !normalized.includes(corePhrase)) {
       reviewNeeded.push({ kind: "hard-requirement-deleted", sourceId: ev.id, text: ruleText });
-    }
-    if (/(只读|禁止写入|不得写入|不可写入|不可修改|禁止修改)/.test(ruleText)) {
-      const hit = scanAffirmative(normalized, /(写入|写库|删除|修改|覆写|落盘)/);
-      if (hit) hardConflicts.push({ kind: "readonly-write-conflict", sourceId: ev.id, match: hit });
-    }
-    if (/(离线|仅本地|禁止联网|禁止云端|不联网)/.test(ruleText)) {
-      const hit = scanAffirmative(normalized, /(云端同步|实时同步|上传到云|上传|联网|外发)/);
-      if (hit) hardConflicts.push({ kind: "offline-sync-conflict", sourceId: ev.id, match: hit });
     }
   }
   return { hardConflicts, reviewNeeded };
@@ -715,7 +718,7 @@ function detectManualChoiceReplacements(
 
 function sourceTextById(session: DraftWorkspaceSession, id: string): string | undefined {
   if (id === "idea") return session.effectiveIdea;
-  if (id === "executor") return session.executor || undefined;
+  if (id === "executor") return effectiveExecutorOf(session) || undefined;
   const ev = session.evidence.find((item) => item.id === id && item.status === "active");
   if (ev) {
     if (ev.origin === "answer" && ev.selected?.length) {
@@ -732,6 +735,26 @@ function sourceTextById(session: DraftWorkspaceSession, id: string): string | un
   return undefined;
 }
 
+function targetsSource(
+  ev: EvidenceRecord,
+  targetId: string,
+  byId: ReadonlyMap<string, EvidenceRecord>,
+): boolean {
+  if (ev.status !== "active" || ev.origin !== "correction") return false;
+  const visited = new Set<string>();
+  let current: EvidenceRecord | undefined = ev;
+  while (current?.replaces) {
+    const nextId = current.replaces.id;
+    if (nextId === targetId) return true;
+    if (visited.has(nextId)) return false;
+    visited.add(nextId);
+    const parent = byId.get(nextId);
+    if (!parent || parent.origin !== "correction") return false;
+    current = parent;
+  }
+  return false;
+}
+
 function applyCorrectionUpdate(
   session: DraftWorkspaceSession,
   correction: DraftCorrection,
@@ -739,6 +762,7 @@ function applyCorrectionUpdate(
 ): {
   evidence: EvidenceRecord[];
   effectiveIdea: string;
+  effectiveExecutor: string | undefined;
   reviewItems: DraftReviewItem[];
 } {
   const targetId = correction.replaces.id;
@@ -750,25 +774,48 @@ function applyCorrectionUpdate(
     }
   }
 
+  const byId = new Map<string, EvidenceRecord>(session.evidence.map((ev) => [ev.id, ev]));
   let effectiveIdea = session.effectiveIdea;
+  let effectiveExecutor = session.effectiveExecutor;
   const reviewItems = [...session.reviewItems];
   let ambiguous = false;
+  let appliedToTarget = false;
+  const supersedePriorWhole = new Set<string>();
+  const supersedePriorQuote = quote === undefined ? undefined : quote.trim();
 
   if (targetId === "idea" && quote !== undefined) {
     const occ = countOccurrences(effectiveIdea, quote);
     if (occ === 1) {
       effectiveIdea = effectiveIdea.replace(quote, correction.text);
+      appliedToTarget = true;
     } else if (occ >= 2) {
       ambiguous = true;
       reviewItems.push({ sourceId: "idea", reason: "ambiguous-quote", quote });
     }
   } else if (targetId === "idea" && quote === undefined) {
     effectiveIdea = correction.text;
+    appliedToTarget = true;
+    supersedePriorWhole.add("idea");
+  } else if (targetId === "executor" && quote !== undefined) {
+    const currentExec = effectiveExecutorOf(session);
+    const occ = countOccurrences(currentExec, quote);
+    if (occ === 1) {
+      effectiveExecutor = currentExec.replace(quote, correction.text);
+      appliedToTarget = true;
+    } else if (occ >= 2) {
+      ambiguous = true;
+      reviewItems.push({ sourceId: "executor", reason: "ambiguous-quote", quote });
+    }
+  } else if (targetId === "executor" && quote === undefined) {
+    effectiveExecutor = correction.text;
+    appliedToTarget = true;
+    supersedePriorWhole.add("executor");
   }
 
   const evidence: EvidenceRecord[] = session.evidence.map((ev) => {
     if (ev.id === targetId && ev.status === "active") {
       if (quote === undefined) {
+        supersedePriorWhole.add(targetId);
         return { ...ev, status: "superseded", supersededBy: correction.id };
       }
       if (ev.origin === "answer" && ev.selected?.includes(quote)) {
@@ -782,13 +829,16 @@ function applyCorrectionUpdate(
         }
         const nextText = textOcc === 1 ? rawText.replace(quote, correction.text) : rawText;
         if (remaining.length === 0 && !nextText.trim()) {
+          supersedePriorWhole.add(targetId);
           return { ...ev, status: "superseded", supersededBy: correction.id };
         }
+        appliedToTarget = true;
         return { ...ev, selected: remaining, ...(textOcc === 1 ? { effectiveText: nextText } : {}) };
       }
       const sourceText = ev.effectiveText ?? ev.text;
       const occ = countOccurrences(sourceText, quote);
       if (occ === 1) {
+        appliedToTarget = true;
         return { ...ev, effectiveText: sourceText.replace(quote, correction.text) };
       }
       if (occ >= 2) {
@@ -797,6 +847,14 @@ function applyCorrectionUpdate(
         return { ...ev, status: "needs-review", reviewReason: "ambiguous-quote" };
       }
       return ev;
+    }
+    if (ev.status === "active" && ev.origin === "correction" && targetsSource(ev, targetId, byId)) {
+      if (quote === undefined && (supersedePriorWhole.has(targetId) || !ambiguous)) {
+        return { ...ev, status: "superseded", supersededBy: correction.id };
+      }
+      if (appliedToTarget && supersedePriorQuote !== undefined && (ev.effectiveText ?? ev.text).trim() === supersedePriorQuote) {
+        return { ...ev, status: "superseded", supersededBy: correction.id };
+      }
     }
     if (ev.status === "active" && ev.origin !== "rejection" && !ev.tightenedRestriction) {
       const dependent = ev.dependsOn?.includes(targetId) || pendingReferenced.has(ev.id);
@@ -814,6 +872,7 @@ function applyCorrectionUpdate(
       status: "active",
       text: correction.text,
       replaces: correction.replaces,
+      ...(appliedToTarget ? { appliedToTarget: true } : {}),
     });
   } else {
     evidence.push({
@@ -826,7 +885,7 @@ function applyCorrectionUpdate(
     });
   }
 
-  return { evidence, effectiveIdea, reviewItems };
+  return { evidence, effectiveIdea, effectiveExecutor, reviewItems };
 }
 
 export function viewOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
@@ -960,7 +1019,7 @@ export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTu
 
   const allowedIds = new Set<string>(["idea"]);
   const input: DraftTurnInput = { idea: session.effectiveIdea };
-  const trimmedExecutor = session.executor.trim();
+  const trimmedExecutor = effectiveExecutorOf(session).trim();
   if (trimmedExecutor) {
     if (trimmedExecutor.length > DRAFT_LIMITS.executor) return { ok: false, code: "input-limit" };
     input.executor = trimmedExecutor;
@@ -1063,6 +1122,14 @@ export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTu
     }
     if (isBlank(intent.correction.text) || intent.correction.text.length > DRAFT_LIMITS.answer) {
       return { ok: false, code: intent.correction.text.length > DRAFT_LIMITS.answer ? "input-limit" : "invalid-input" };
+    }
+    if (replaces.id === "executor") {
+      const resultingExec = replaces.quote === undefined
+        ? intent.correction.text
+        : countOccurrences(sourceText, replaces.quote) === 1
+          ? sourceText.replace(replaces.quote, intent.correction.text)
+          : sourceText;
+      if (resultingExec.trim().length > DRAFT_LIMITS.executor) return { ok: false, code: "input-limit" };
     }
     const corrId = alloc("c");
     if (dynamicCount + 1 + (session.pendingRevision ? 1 : 0) > DRAFT_LIMITS.evidence) return { ok: false, code: "input-limit" };
@@ -1265,17 +1332,13 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
     if (result.kind === "clarify") {
       return {
         ok: true,
-        session: toQuestionsState(base, request, result.brief, result.questions, seq, {
-          roundCount: 0,
-          committedTurnIds: [],
-          lastCommittedTurnId: undefined,
-        }),
+        session: toQuestionsState(base, request, result.brief, result.questions, seq),
       };
     }
     if (result.kind === "draft") {
       seq += 1;
       const record = buildResultRecord(`gen${seq}`, result, base.requirementsRevision, requestTaint, request.target);
-      return { ok: true, session: toResultState(base, request, record, seq, { roundCount: 0, committedTurnIds: [] }) };
+      return { ok: true, session: toResultState(base, request, record, seq) };
     }
     return { ok: false, code: "schema-mismatch" };
   }
@@ -1357,7 +1420,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
         };
       }
       let finalEvidence = newEvidence;
-      let undo: DraftUndoSnapshot | undefined = base.undo;
+      let undo: DraftUndoSnapshot | undefined = base.exploreGroup ? undefined : base.undo;
       if (base.pendingRevision) {
         const pending = base.pendingRevision;
         for (const rep of pending.manualReplacements ?? []) {
@@ -1475,6 +1538,7 @@ export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftComm
     const patch = {
       evidence: updated.evidence,
       effectiveIdea: updated.effectiveIdea,
+      effectiveExecutor: updated.effectiveExecutor,
       reviewItems: updated.reviewItems,
       requirementsRevision: base.requirementsRevision + 1,
     };
@@ -1656,7 +1720,7 @@ export function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSes
 
 export function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.pendingOverwrite) return session;
-  const { candidate, from } = session.pendingOverwrite;
+  const { candidate } = session.pendingOverwrite;
   const briefSourceIds = [...new Set([...collectBriefSourceIds(candidate.brief), ...candidate.taintedSourceIds])];
   const revoked = new Set(session.auth.revokedSourceIds);
   const briefTainted = !candidate.basisValid || briefSourceIds.some((id) => revoked.has(id));
@@ -1678,7 +1742,7 @@ export function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): Draft
     briefSourceIds,
     briefTainted,
     feedback: "",
-    ...(from === "regenerate" ? { undo: undefined } : {}),
+    undo: undefined,
     viewingOldDraft: false,
     viewingOldDraftFrom: undefined,
     revision: bumpRevision(session),
@@ -1827,7 +1891,7 @@ export function deriveWorkspaceEffectiveConstraints(
   const wholeSuperseded = new Set<string>();
   const quotesById = new Map<string, string[]>();
   for (const ev of session.evidence) {
-    if (ev.status !== "active" || ev.origin !== "correction" || !ev.replaces) continue;
+    if (ev.status !== "active" || ev.origin !== "correction" || !ev.replaces || ev.appliedToTarget) continue;
     if (ev.replaces.quote === undefined) {
       wholeSuperseded.add(ev.replaces.id);
       continue;
@@ -1842,8 +1906,9 @@ export function deriveWorkspaceEffectiveConstraints(
   if (!wholeSuperseded.has("idea") && session.effectiveIdea.trim()) {
     constraints.push({ id: "idea", origin: "idea", text: session.effectiveIdea, preserveLiterals: true });
   }
-  if (!wholeSuperseded.has("executor") && session.executor.trim()) {
-    const execText = stripUniqueQuotes(session.executor.trim(), quotesById.get("executor"));
+  const currentExecutor = effectiveExecutorOf(session);
+  if (!wholeSuperseded.has("executor") && currentExecutor.trim()) {
+    const execText = stripUniqueQuotes(currentExecutor.trim(), quotesById.get("executor"));
     if (execText) constraints.push({ id: "executor", origin: "executor", text: execText, preserveLiterals: false });
   }
   for (const ref of session.references) {
@@ -2238,7 +2303,7 @@ export function projectDraftCheckPayload(session: DraftWorkspaceSession): DraftC
 
   const allowedIds = new Set<string>(["idea"]);
   const basis: DraftCheckRequest["basis"] = { idea: session.effectiveIdea };
-  const trimmedExecutor = session.executor.trim();
+  const trimmedExecutor = effectiveExecutorOf(session).trim();
   if (trimmedExecutor) {
     if (trimmedExecutor.length > DRAFT_LIMITS.executor) return { ok: false, code: "input-limit" };
     basis.executor = trimmedExecutor;
@@ -2311,6 +2376,7 @@ function deduplicatedForBudget(session: DraftWorkspaceSession): unknown {
   return {
     ...session,
     ...(session.effectiveIdea === session.idea ? { effectiveIdea: undefined } : {}),
+    ...(session.effectiveExecutor === session.executor ? { effectiveExecutor: undefined } : {}),
     ...(session.composerBaseline === session.idea ? { composerBaseline: undefined } : {}),
     ...(session.result && session.body === session.result.modelBody ? { body: undefined } : {}),
     ...(session.result && session.brief === session.result.brief ? { brief: undefined } : {}),

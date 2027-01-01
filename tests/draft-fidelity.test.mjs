@@ -871,3 +871,27 @@ test("自由文本/自定义回答（turn1 回归）支持“已确认”描述�
   assert.equal(bothRes.ok, true);
   assert.equal(bothRes.provenance.items[0], "user-quote");
 });
+
+test("审查回归 P2-1：Stage 5 仅用 deriveSelfConstraints(rawBody) 校验追加 steps，拦截自相矛盾且不误杀合法正文", () => {
+  const req = makeStart({ idea: "帮我分析销售数据" });
+
+  // 负例：rawBody 声明只读，追加的 toVerify 步骤却写入数据库
+  const conflictRes = acceptDraftTurnCandidate(
+    makeDraft("默认权限不明按只读处理，禁止写入原数据库。请先分析销售数据。", {
+      toVerify: ["把分析结果写入数据库"],
+    }),
+    req,
+  );
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.diagnostic.stage, "final-body");
+  assert.equal(conflictRes.diagnostic.reason, "readonly-write-conflict");
+
+  // 正例：rawBody 含只读声明与需确认的修改说明，追加无害步骤不被误杀
+  const benignRes = acceptDraftTurnCandidate(
+    makeDraft("默认权限不明按只读处理；如需修改配置，须先获得用户明确授权后再修改配置。", {
+      toVerify: ["先向用户索取样本文件"],
+    }),
+    req,
+  );
+  assert.equal(benignRes.ok, true);
+});

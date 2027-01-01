@@ -13,7 +13,7 @@ import {
   subscribeUiConversation,
   type UiConversationService,
 } from "./conversation-targets.ts";
-import type { DraftReferenceRecord, DraftWorkspaceSession } from "./draft-session.ts";
+import { effectiveExecutorOf, type DraftReferenceRecord, type DraftWorkspaceSession } from "./draft-session.ts";
 
 export type ChatUnavailableReason =
   | "no-service"
@@ -380,7 +380,7 @@ export function projectSendScopeSummary(ws: DraftWorkspaceSession): SendScopeSum
     receiver: ws.auth.target,
     body: ws.body,
     idea: ws.effectiveIdea,
-    executor: ws.executor,
+    executor: effectiveExecutorOf(ws),
     referencesCount: ws.references.length,
     sourcesCount: ws.sources.length,
     chatFragmentsCount: ws.auth.chatFragments.length,

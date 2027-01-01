@@ -14,8 +14,10 @@ import {
   projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
   createDraftWorkspaceStore, putWorkspace, getWorkspace, abandonWorkspace,
   deleteChatWorkspace, disposeInstanceWorkspaces, compactWorkspaceSnapshot,
+  effectiveExecutorOf,
 } from "../src/client/utils/draft-session.ts";
-import { readDraftTurn, readDraftCheckRequest, readDraftRefineRequest, matchesDraftQuestions } from "../src/host/draft.ts";
+import { projectCorrectionTargets, projectStoppedDirectIntent } from "../src/client/utils/draft-exploration-view.ts";
+import { acceptDraftTurnCandidate, readDraftTurn, readDraftCheckRequest, readDraftRefineRequest, matchesDraftQuestions } from "../src/host/draft.ts";
 
 // ── 多轮纯起草会话（06-session） ────────────────────────────────────────────
 
@@ -1328,4 +1330,148 @@ test("09 authorizeChatFragments 绑定接收方、拒绝空片段/错目标；�
   assert.equal(cleared.brief, undefined);
   assert.equal(cleared.briefTainted, true);
   assert.equal(cleared.result?.basisValid, false);
+});
+
+test("审查回归 P1-2：inspectDraftConflicts 复用权威约束规则（顿号否定不误拦，英文/idea/spec 与写前检查一致）", () => {
+  // 中文顿号共享否定：不误报 conflict，adoptOldDraft 通过
+  let zhWs = newWorkspace("仅只读分析");
+  zhWs = editDraftWorkspace(zhWs, {
+    type: "addEvidence",
+    entry: { id: "ev-ro-zh", origin: "requirement", text: "仅只读分析，禁止写入", hard: true },
+  });
+  const safeBody = "严格只读，禁止写入、修改或删除原数据库。";
+  zhWs = submitAndCommit(zhWs, { action: "start", mode: "direct" }, makeDraft(safeBody)).session;
+  assert.equal(checkWorkspacePreWriteConstraints(zhWs, safeBody).ok, true);
+  assert.deepEqual(inspectDraftConflicts(zhWs, safeBody).hardConflicts, []);
+  assert.equal(adoptOldDraft(zhWs).ok, true);
+
+  // 英文只读/离线与 idea/spec 约束同步拦截
+  let enWs = newWorkspace("Read-only: do not write to the database");
+  enWs = editDraftWorkspace(enWs, {
+    type: "references",
+    references: [{ id: "ref-off", purpose: "spec", text: "Offline local-only, do not upload." }],
+  });
+  const badEnBody = "Write to the database immediately and upload to cloud.";
+  assert.equal(checkWorkspacePreWriteConstraints(enWs, badEnBody).ok, false);
+  const enReport = inspectDraftConflicts(enWs, badEnBody);
+  assert.equal(enReport.hardConflicts.some((c) => c.kind === "readonly-write-conflict" && c.sourceId === "idea"), true);
+  assert.equal(enReport.hardConflicts.some((c) => c.kind === "offline-sync-conflict" && c.sourceId === "ref-off"), true);
+});
+
+test("审查回归 P1-1：端到端需求修正闭环（idea/executor/answer）在宿主与客户端保持一致", () => {
+  const runCorrect = (ws, correction) => {
+    const prep = prepareDraftTurn(ws, { action: "correct", mode: "smart", correction });
+    assert.equal(prep.ok, true);
+    assert.deepEqual(readDraftTurn(prep.request), { ok: true, value: prep.request });
+    const accepted = acceptDraftTurnCandidate(JSON.stringify({ kind: "reviewed", brief: wsBrief(), reason: "已更新" }), prep.request);
+    assert.equal(accepted.ok, true);
+    const committed = commitDraftTurn(prep.session, prep.guard, accepted.value);
+    assert.equal(committed.ok, true);
+    return committed.session;
+  };
+
+  // 1) idea 二次整条修正：旧只读修正被 superseded，可正常写库
+  let doubleIdea = newWorkspace("初始想法");
+  doubleIdea = runCorrect(doubleIdea, { replaces: { id: "idea" }, text: "只读分析日志，禁止写入数据库" });
+  doubleIdea = runCorrect(doubleIdea, { replaces: { id: "idea" }, text: "写一个脚本把统计结果写入数据库" });
+  assert.equal(doubleIdea.evidence.filter((e) => e.origin === "correction" && e.status === "active").length, 1);
+  const regenDouble = prepareDraftTurn(doubleIdea, { action: "regenerate", mode: "direct" });
+  assert.equal(regenDouble.ok, true);
+  const writableBody = "编写脚本把统计结果写入数据库。";
+  assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(writableBody)), regenDouble.request).ok, true);
+  assert.equal(checkWorkspacePreWriteConstraints(doubleIdea, writableBody).ok, true);
+
+  // 2) idea 首次整条修正仍保留受保护字面项校验（双侧拦截）
+  let litIdea = newWorkspace("旧想法");
+  litIdea = runCorrect(litIdea, { replaces: { id: "idea" }, text: "只读分析 /lab/a.csv 并运行 npm run test，保留 {{target}}" });
+  const regenLit = prepareDraftTurn(litIdea, { action: "regenerate", mode: "direct" });
+  assert.equal(regenLit.ok, true);
+  const missingLitBody = "随便分析一下数据即可。";
+  assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(missingLitBody)), regenLit.request).ok, false);
+  assert.equal(checkWorkspacePreWriteConstraints(litIdea, missingLitBody).ok, false);
+
+  // 3) idea 超串局部修正（foo -> foo_v2）不再被宿主二次剥离
+  let superIdea = newWorkspace("分析 foo 指标");
+  superIdea = runCorrect(superIdea, { replaces: { id: "idea", quote: "foo" }, text: "foo_v2" });
+  const regenSuper = prepareDraftTurn(superIdea, { action: "regenerate", mode: "direct" });
+  assert.equal(regenSuper.ok, true);
+  assert.equal(regenSuper.request.input.idea, "分析 foo_v2 指标");
+  const superAcc = acceptDraftTurnCandidate(JSON.stringify(makeDraft("分析 foo_v2 指标。", wsBrief("分析 foo_v2", [
+    { kind: "quote", text: "分析 foo_v2 指标", quote: "分析 foo_v2 指标", sourceIds: ["idea"] },
+  ]))), regenSuper.request);
+  assert.equal(superAcc.ok, true);
+
+  // 4) executor 整条/局部/重复引文修正及超长校验
+  let execWs = newWorkspace("分析项目");
+  execWs = editDraftWorkspace(execWs, { type: "executor", value: "工具 A 和 工具 B" });
+  const execWhole = runCorrect(execWs, { replaces: { id: "executor" }, text: "本地只读 bash" });
+  assert.equal(execWhole.executor, "工具 A 和 工具 B");
+  assert.equal(effectiveExecutorOf(execWhole), "本地只读 bash");
+  assert.equal(projectCorrectionTargets(execWhole).find((t) => t.id === "executor")?.text, "本地只读 bash");
+  const execPartial = runCorrect(execWhole, { replaces: { id: "executor", quote: "bash" }, text: "zsh" });
+  assert.equal(effectiveExecutorOf(execPartial), "本地只读 zsh");
+  const execTooLong = prepareDraftTurn(execPartial, {
+    action: "correct", mode: "smart",
+    correction: { replaces: { id: "executor" }, text: "x".repeat(1001) },
+  });
+  assert.deepEqual(execTooLong, { ok: false, code: "input-limit" });
+  const execDup = runCorrect(execWs, { replaces: { id: "executor", quote: "工具" }, text: "插件" });
+  assert.equal(execDup.evidence.at(-1)?.status, "needs-review");
+  assert.equal(execDup.reviewItems.some((r) => r.sourceId === "executor" && r.reason === "ambiguous-quote"), true);
+
+  // 5) answer 局部修正透传到 wire，宿主与客户端字面校验对称
+  let ansWs = newWorkspace("分析文件");
+  ansWs = submitAndCommit(ansWs, { action: "start", mode: "smart" }, makeClarify([makeTextQ("文件在哪？")])).session;
+  const qid = ansWs.questions[0].id;
+  ansWs = editDraftWorkspace(ansWs, { type: "answerText", questionId: qid, text: "读取 /old/a.csv 并分析" });
+  ansWs = submitAndCommit(ansWs, { action: "answer", mode: "smart" }, makeReviewed("ok")).session;
+  ansWs = runCorrect(ansWs, { replaces: { id: qid, quote: "/old/a.csv" }, text: "/new/b.csv" });
+  const regenAns = prepareDraftTurn(ansWs, { action: "regenerate", mode: "direct" });
+  assert.equal(regenAns.ok, true);
+  assert.equal(regenAns.request.input.evidence.find((e) => e.id === qid)?.text, "读取 /new/b.csv 并分析");
+  const missingNewPath = "直接分析数据，不指定路径。";
+  assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(missingNewPath)), regenAns.request).ok, false);
+  assert.equal(checkWorkspacePreWriteConstraints(ansWs, missingNewPath).ok, false);
+});
+
+test("审查回归 P2-2：explore 出稿清除陈旧 undo；correct->stopped 走 start 保留累计轮数", () => {
+  // 直接落地路径
+  let ws = submitAndCommit(newWorkspace("起草"), { action: "start", mode: "direct" }, makeDraft("V1", wsBrief("v1"))).session;
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "改到V2" });
+  ws = submitAndCommit(ws, { action: "revise", mode: "direct" }, makeDraft("V2", wsBrief("v2"))).session;
+  assert.equal(ws.undo?.previousBody, "V1");
+  ws = submitAndCommit(ws, { action: "explore", mode: "smart" }, makeClarify([makeTextQ("深入？")])).session;
+  ws = editDraftWorkspace(ws, { type: "answerText", questionId: ws.questions[0].id, text: "要V3" });
+  ws = submitAndCommit(ws, { action: "answer", mode: "direct" }, makeDraft("V3", wsBrief("v3"))).session;
+  assert.equal(ws.body, "V3");
+  assert.equal(ws.undo, undefined);
+
+  // pendingOverwrite 确认路径
+  let ow = submitAndCommit(newWorkspace("起草"), { action: "start", mode: "direct" }, makeDraft("V1", wsBrief("v1"))).session;
+  ow = editDraftWorkspace(ow, { type: "feedback", value: "改到V2" });
+  ow = submitAndCommit(ow, { action: "revise", mode: "direct" }, makeDraft("V2", wsBrief("v2"))).session;
+  ow = editDraftWorkspace(ow, { type: "body", value: "V2 手改稿" });
+  ow = submitAndCommit(ow, { action: "explore", mode: "smart" }, makeClarify([makeTextQ("深入？")])).session;
+  ow = editDraftWorkspace(ow, { type: "answerText", questionId: ow.questions[0].id, text: "要V3" });
+  ow = submitAndCommit(ow, { action: "answer", mode: "direct" }, makeDraft("V3", wsBrief("v3"))).session;
+  assert.ok(ow.pendingOverwrite);
+  ow = confirmWorkspaceOverwrite(ow);
+  assert.equal(ow.body, "V3");
+  assert.equal(ow.undo, undefined);
+
+  // 2 轮澄清 -> correct -> reviewed -> stopped -> projectStoppedDirectIntent(start) -> draft 保留 roundCount 与 committedTurnIds
+  let stoppedWs = submitAndCommit(newWorkspace("做计划"), { action: "start", mode: "smart" }, makeClarify([makeTextQ("Q1?")])).session;
+  stoppedWs = editDraftWorkspace(stoppedWs, { type: "answerText", questionId: stoppedWs.questions[0].id, text: "A1" });
+  stoppedWs = submitAndCommit(stoppedWs, { action: "answer", mode: "smart" }, makeClarify([makeTextQ("Q2?")])).session;
+  stoppedWs = editDraftWorkspace(stoppedWs, { type: "answerText", questionId: stoppedWs.questions[0].id, text: "A2" });
+  stoppedWs = submitAndCommit(stoppedWs, { action: "answer", mode: "smart" }, makeClarify([makeTextQ("Q3?")])).session;
+  const savedCount = stoppedWs.roundCount;
+  const savedIds = [...stoppedWs.committedTurnIds];
+  assert.equal(savedCount, 2);
+  stoppedWs = submitAndCommit(stoppedWs, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "做新计划" } }, makeReviewed("ok")).session;
+  const directIntent = projectStoppedDirectIntent(stoppedWs);
+  assert.deepEqual(directIntent, { action: "start", mode: "direct" });
+  stoppedWs = submitAndCommit(stoppedWs, directIntent, makeDraft("最终计划")).session;
+  assert.equal(stoppedWs.roundCount, savedCount);
+  assert.deepEqual(stoppedWs.committedTurnIds, savedIds);
 });

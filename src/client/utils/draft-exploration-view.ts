@@ -7,6 +7,7 @@
 import type { ConstraintWarning } from "../../draft-constraints.ts";
 import type { DraftBrief, DraftCorrection } from "../../types.ts";
 import {
+  effectiveExecutorOf,
   inspectDraftConflicts,
   needsBodyReauthorization,
   type DraftConflictReport,
@@ -365,8 +366,9 @@ export function projectCorrectionTargets(ws: DraftWorkspaceSession): readonly Co
   if (ws.effectiveIdea.trim()) {
     targets.push({ id: "idea", kind: "idea", label: ws.effectiveIdea, text: ws.effectiveIdea, selected: [] });
   }
-  if (ws.executor.trim()) {
-    targets.push({ id: "executor", kind: "executor", label: ws.executor, text: ws.executor, selected: [] });
+  const exec = effectiveExecutorOf(ws);
+  if (exec.trim()) {
+    targets.push({ id: "executor", kind: "executor", label: exec, text: exec, selected: [] });
   }
   for (const ev of ws.evidence) {
     if (!isEditableEvidence(ev)) continue;
