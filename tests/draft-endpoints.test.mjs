@@ -182,6 +182,17 @@ test("buildDraftSystemPrompt 按 T5.3 七段顺序组装，且只列出当前 (a
     assert.ok(outputSection.includes('"executor"'), `${req.action}+${req.mode} 应明确固定来源 ID "executor"`);
     assert.ok(outputSection.includes('不要写成 "input.idea"'), `${req.action}+${req.mode} 应警示勿写 "input.idea"`);
     assert.ok(outputSection.includes('不要写 "" 或 null'), `${req.action}+${req.mode} 应警示省略空/null quote`);
+    assert.ok(outputSection.includes("严格只含 4 个字段"), `${req.action}+${req.mode} 应约束 brief 严格 4 字段`);
+    assert.ok(outputSection.includes("0–4 条"), `${req.action}+${req.mode} 应约束 brief.items 精简`);
+    if (allowed.includes("draft")) {
+      assert.ok(outputSection.includes("逐字取自 body"), `${req.action}+${req.mode} 应要求假设/待补/待核实逐字取自 body 防止重复追加`);
+    }
+    const bodyPolicy = prompt.slice(positions[3], positions[4]);
+    assert.ok(bodyPolicy.includes("不是给人工看的操作手册"), `${req.action}+${req.mode} 应明确工作流/角色产出可执行 AI 提示词`);
+    assert.ok(bodyPolicy.includes("Markdown 小节"), `${req.action}+${req.mode} 应指导复杂任务使用清晰 Markdown 小节`);
+    if (req.action === "start" && req.mode === "smart") {
+      assert.ok(prompt.slice(positions[5], positions[6]).includes("不要把本应由用户决定的分支全部推给下游提示词"), "start+smart 应平衡触发关键歧义追问");
+    }
   }
 });
 
