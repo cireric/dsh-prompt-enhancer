@@ -358,7 +358,7 @@ function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
       kind,
       brief,
       body: text(value.body, "body-empty"),
-      assumptions: list(value.assumptions, 0, Infinity, "assumptions-invalid").map(v => text(v, "assumptions-invalid")),
+      assumptions: list(value.assumptions, 0, Infinity, "assumptions-invalid").map(v => text(v, "assumptions-invalid").trim()),
       ...(value.missingInputs === undefined || value.missingInputs === null ? {} : { missingInputs: list(value.missingInputs, 0, Infinity, "missing-inputs-invalid").map(v => text(v, "missing-inputs-invalid")) }),
       ...(value.toVerify === undefined || value.toVerify === null ? {} : { toVerify: list(value.toVerify, 0, Infinity, "to-verify-invalid").map(v => text(v, "to-verify-invalid")) }),
     };

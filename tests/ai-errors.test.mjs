@@ -99,3 +99,36 @@ test("failureDiagnosis：含失败类型、失败细节与「严格输出 JSON�
   assert.ok(text.includes("缺 body 字段"));
   assert.ok(text.includes("JSON"), "诊断必须告诉模型上一次为什么失败、这次该怎么做");
 });
+
+test("failureDiagnosis 与 withDiagnosticRetry：提供 retryHint 时替换误导性通用文案且不泄露到 AiFailureResult", async () => {
+  const failure = errors.attemptFailure(
+    "schema-mismatch",
+    "pre-merge:assumption-missing-in-body",
+    "请逐字复制 body 原句或改用 []",
+  );
+  const text = errors.failureDiagnosis(failure, "json");
+  assert.ok(text.includes("schema-mismatch"));
+  assert.ok(text.includes("pre-merge:assumption-missing-in-body"));
+  assert.ok(text.includes("请逐字复制 body 原句或改用 []"));
+  assert.ok(text.includes("本次请严格输出一个 JSON 对象"));
+  assert.equal(text.includes("空回复、非 JSON 文本或 JSON 缺字段"), false);
+
+  const result = await errors.withDiagnosticRetry(() => Promise.resolve({ ok: false, failure }));
+  assert.deepEqual(result, {
+    ok: false,
+    code: "schema-mismatch",
+    detail: "pre-merge:assumption-missing-in-body",
+  });
+  assert.equal("retryHint" in result, false);
+
+  // retryHint 归一化：空白省略、换行折叠、240 字符上限
+  assert.equal("retryHint" in errors.attemptFailure("schema-mismatch", "x", "   \n  "), false);
+  const longHint = errors.attemptFailure("schema-mismatch", "x", "a\nb " + "z".repeat(300)).retryHint;
+  assert.equal(longHint.includes("\n"), false);
+  assert.equal(longHint.length, 240);
+  const blankDirect = errors.failureDiagnosis({ code: "schema-mismatch", retryHint: "   " }, "json");
+  assert.equal(blankDirect.includes("- 修正建议："), false);
+  const textWithHint = errors.failureDiagnosis(failure, "text");
+  assert.ok(textWithHint.includes("请逐字复制 body 原句或改用 []"));
+  assert.ok(textWithHint.includes("本次请直接输出正文本身"));
+});

@@ -25,6 +25,8 @@ export interface AiFailure {
   code: AiErrorCode;
   /** 开发诊断细节（单行）；仅进日志与 dev 信封，**不得**变成面向用户的文案。 */
   detail?: string;
+  /** 仅注入重试请求的自纠提示，不进入对外 AiFailureResult。 */
+  retryHint?: string;
 }
 
 /** 单次候选调用的结果：拿到文本，或带回失败形态。 */
@@ -40,8 +42,13 @@ export type AiFailureResult = { ok: false; code: AiErrorCode; detail?: string };
 export type AiOutcome<T> = { ok: true; value: T } | AiFailureResult;
 
 /** 构造失败形态（detail 统一压成单行，便于日志与信封）。 */
-export function attemptFailure(code: AiErrorCode, detail: string): AiFailure {
-  return { code, detail: detail.replace(/\s+/g, " ").slice(0, 200) };
+export function attemptFailure(code: AiErrorCode, detail: string, retryHint?: string): AiFailure {
+  const hint = retryHint?.replace(/\s+/g, " ").trim().slice(0, 240);
+  return {
+    code,
+    detail: detail.replace(/\s+/g, " ").slice(0, 200),
+    ...(hint ? { retryHint: hint } : {}),
+  };
 }
 
 /**
@@ -58,9 +65,21 @@ export type DiagnosisExpectation = "json" | "text";
 
 /**
  * 失败诊断块（加入**重试请求**，方便模型自纠）。
- * 只依赖 code、detail 与期望输出形态，不引用任何宿主文案。
+ * 只依赖 code、detail、可选 retryHint 与期望输出形态，不引用任何宿主文案。
  */
 export function failureDiagnosis(failure: AiFailure, expectation: DiagnosisExpectation = "json"): string {
+  const hint = failure.retryHint?.trim();
+  if (hint) {
+    return [
+      "上一次尝试失败了，本次请修正：",
+      "- 失败类型：" + failure.code,
+      ...(failure.detail ? ["- 失败细节：" + failure.detail] : []),
+      "- 修正建议：" + hint,
+      expectation === "json"
+        ? "- 本次请严格输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释或多余文字。"
+        : "- 本次请直接输出正文本身——纯文本，不要任何包装、不要 Markdown 代码块、不要任何解释或多余文字。",
+    ].join("\n");
+  }
   return [
     "上一次尝试失败了，本次请修正：",
     "- 失败类型：" + failure.code,

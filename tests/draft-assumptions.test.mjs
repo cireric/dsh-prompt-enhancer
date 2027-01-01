@@ -88,6 +88,9 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
   assert.deepEqual(JSON.parse(calls[0].messages[0].content[0].text), modelInput);
   const { retryDiagnosis, ...retried } = JSON.parse(calls[1].messages[0].content[0].text);
   assert.match(retryDiagnosis, /schema-mismatch/);
+  assert.ok(retryDiagnosis.includes("关键假设未逐字出现在正文中"));
+  assert.ok(retryDiagnosis.includes("逐字") && retryDiagnosis.includes("[]"));
+  assert.equal(retryDiagnosis.includes("空回复、非 JSON"), false);
   assert.deepEqual(retried, modelInput);
 });
 
@@ -265,4 +268,26 @@ test("最终验收通过后正文不再改变（幂等）", () => {
   }), readonlyTurnRequest);
   assert.equal(second.ok, true);
   assert.equal(second.value.body, first.value.body);
+});
+
+test("acceptDraftTurnCandidate 对 assumptions 条目做首尾空白裁剪后核对逐字包含，改写仍拒绝", () => {
+  const brief = { goal: "整理要求", stage: "execute", deliverable: "提示词", items: [] };
+  const req = { action: "start", mode: "direct", target: turnTarget, input: { idea: "按要求整理" } };
+  const padded = acceptDraftTurnCandidate(JSON.stringify({
+    kind: "draft",
+    brief,
+    body: "只读分析日志，不修改文件。",
+    assumptions: ["  只读分析日志，不修改文件。  "],
+  }), req);
+  assert.equal(padded.ok, true);
+  assert.deepEqual(padded.value.assumptions, ["只读分析日志，不修改文件。"]);
+
+  const paraphrased = acceptDraftTurnCandidate(JSON.stringify({
+    kind: "draft",
+    brief,
+    body: "只读分析日志，不修改文件。",
+    assumptions: ["  仅阅读日志，不得改动文件。  "],
+  }), req);
+  assert.equal(paraphrased.ok, false);
+  assert.equal(paraphrased.diagnostic.reason, "assumption-missing-in-body");
 });

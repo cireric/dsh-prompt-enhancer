@@ -185,9 +185,12 @@ test("buildDraftSystemPrompt 按 T5.3 七段顺序组装，且只列出当前 (a
     assert.ok(outputSection.includes("严格只含 4 个字段"), `${req.action}+${req.mode} 应约束 brief 严格 4 字段`);
     assert.ok(outputSection.includes("items 默认 []"), `${req.action}+${req.mode} 应指示出稿时 brief.items 默认 []`);
     assert.ok(outputSection.includes("1–2 条"), `${req.action}+${req.mode} 应限制出稿时 brief.items 仅在必要时写 1–2 条`);
+    assert.ok(outputSection.includes("禁止 confirmed"), `${req.action}+${req.mode} 应在 kind 枚举旁提醒禁止 confirmed`);
+    assert.ok(outputSection.includes("勿写 turn.id"), `${req.action}+${req.mode} 应提醒 sourceIds 勿写 turn.id`);
     assert.ok(outputSection.includes("已确认"), `${req.action}+${req.mode} 应提醒 goal/deliverable 勿写已确认`);
     if (allowed.includes("draft")) {
       assert.ok(outputSection.includes("逐字取自 body"), `${req.action}+${req.mode} 应要求假设/待补/待核实逐字取自 body 防止重复追加`);
+      assert.ok(outputSection.includes("无把握时 assumptions 优先用 []"), `${req.action}+${req.mode} 应引导非思考模式避免无把握填 assumptions`);
     }
     const analysisSection = prompt.slice(positions[2], positions[3]);
     assert.ok(analysisSection.includes("合理默认值"), `${req.action}+${req.mode} 应强化合理默认值正向补全`);
@@ -196,6 +199,7 @@ test("buildDraftSystemPrompt 按 T5.3 七段顺序组装，且只列出当前 (a
     assert.ok(bodyPolicy.includes("不是给人工看的操作手册"), `${req.action}+${req.mode} 应明确工作流/角色产出可执行 AI 提示词`);
     assert.ok(bodyPolicy.includes("必须使用 input.idea 的主要语言"), `${req.action}+${req.mode} 应锁定默认输出语言随 input.idea`);
     assert.ok(bodyPolicy.includes("不得写成“设计流程文档”的元任务"), `${req.action}+${req.mode} 应防工作流退化为设计流程元任务`);
+    assert.ok(bodyPolicy.includes("制定 SOP"), `${req.action}+${req.mode} 应防工作流退化为制定 SOP`);
     assert.ok(bodyPolicy.includes("简单明确任务保持精炼短小"), `${req.action}+${req.mode} 应约束简单任务篇幅`);
     assert.ok(bodyPolicy.includes("Markdown 小节"), `${req.action}+${req.mode} 应指导复杂任务使用清晰 Markdown 小节`);
     if (req.action === "start" && req.mode === "smart") {

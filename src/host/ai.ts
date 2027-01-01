@@ -505,11 +505,17 @@ export async function draftTurnCore(
       const accepted = acceptDraftTurnCandidate(text, request);
       if (!accepted.ok) {
         const diagCode = accepted.diagnostic.detailCode ?? accepted.diagnostic.reason;
-        const detail = accepted.diagnostic.detailCode || accepted.diagnostic.stage === "evidence"
+        const hasMessageInDetail = Boolean(accepted.diagnostic.detailCode || accepted.diagnostic.stage === "evidence");
+        const detail = hasMessageInDetail
           ? `${accepted.diagnostic.stage}:${diagCode} (${accepted.diagnostic.message})`
           : `${accepted.diagnostic.stage}:${diagCode}`;
+        const retryHint = accepted.diagnostic.reason === "assumption-missing-in-body"
+          ? "关键假设未逐字出现在正文中：请确保 assumptions 中每一条都是 body 中的精确逐字原句（直接复制，勿改写），或无关键假设时改用 []。"
+          : hasMessageInDetail
+            ? undefined
+            : accepted.diagnostic.message;
         attemptTrace("validation-end", { code: accepted.code, reason: diagCode });
-        return { failure: attemptFailure(accepted.code, detail) };
+        return { failure: attemptFailure(accepted.code, detail, retryHint) };
       }
       attemptTrace("validation-end", { result: accepted.value.kind });
       const value: DraftTurnResult = accepted.warnings.length
