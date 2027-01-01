@@ -52,8 +52,11 @@ node evaluations/draft-quality/replay.mjs | cmp - evaluations/draft-quality/base
       --max-total-calls <m> \
       --budget-limit <text> \
       --track all \
+      --split dev \
+      --ids seed1,seed2,fork1 \
       --out /tmp/paired-real.json
     ```
+    可选 `--split <all|dev|holdout>`（默认 `all`）与 `--ids <id1,id2,...>` 用于分层抽样；`--split dev` 遇到留出集 ID、`--split holdout` 遇到开发集 ID 或未知 ID 均直接报错拒绝（防止留出集误启封）。
     **硬闸门**：`--dry-run` 与 `--adapter` 不可同时传入；缺 `--confirm-send`、`--receiver`、`--max-attempts`、`--budget-limit` 任一项时在加载适配器模块前即拒绝退出（零调用）。`--max-attempts` 限制单例尝试数，`--max-total-calls` 与可解析金额的 `--budget-limit`（如 `$5`、`¥20`、`5.5 USD`）达到上限即中止后续调用并将未跑项记 `outcome: 'budget'`（0 次调用）；若在数字型 `--budget-limit` 下某次调用未返回有效非负 `usage.cost`，立即置 `budgetStopped = true`（`stopReason: 'cost-unknown'`）阻止后续计费调用。缺失或非有限 `usage` / `latency` 字段一律传播为 `'unknown'`，不填 `0`。基线与候选两端在每次运行前均清空各自 `aiResultCache` 与路由缓存（`cacheIsolated: true`）。`candidate-only` 自动覆盖 3/6 轮检查点继续与收尾，但暂不自动化出稿后的重答/反馈/撤销路径（`turn3`/`turn4` 需人工或自定义适配器补充）。
   - **适配器 ESM 接口**（默认导出对象或具名导出）：
     - 必填：`callModel({ provider, model, system, messages, maxTokens, temperature, reasoning, signal }) => Promise<{ text: string, usage?: { inputTokens?: number, outputTokens?: number, cost?: number } }>`

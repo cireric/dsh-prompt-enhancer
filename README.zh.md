@@ -42,7 +42,7 @@ node "${DSH_HOME:-$HOME/.dsh}/profiles/node_modules/@deepseek-ai/dsh/lib/bin.js"
 - 变量填窗关闭或卸载时，进行中的输入值会丢失，与词库已记住的模板填值无关。
 - JSON 备份包含词库中未删除的提示词和标签，不含回收站、记住的模板填值或已导出的技能文件。确认导入会替换本地同 ID 条目，包括回收站中的同 ID 项；本机技能归属会保留，被替换且已有归属的条目会标记为待重导。
 - 插件数据位于 `$DSH_HOME/prompt-enhancer/`：词库 SQLite 数据库为 `db/prompts.db`，AI 请求诊断日志写入 `log/review-YYYY-MM-DD.jsonl`。
-- **起草数据流与已知限制**：起草及其检查/增强接口均设 `Cache-Control: no-store`，不读写通用结果缓存，不跨提供方自动回退，诊断日志不写入提示词正文、模型输出或错误信息；临时起草会话仅存浏览器当前页面内存，不写入 SQLite。在 `dsh-v0.3.0-rc.5` 下，因 `setDraft` 无官方可归因回执，写入后保持 `unconfirmed` 保稿核对而不自动清稿；同名 Adapter 静默换址无更新事件（见架构 D64）；`uiConversation` 快照投影不证明历史完整性/最终性；新旧前后端混用发布仍受架构 T6 阻塞（旧 `/ai/draft` 与带 `draftContext` 的 `/ai/check` 返回 `409 version-incompatible`）。
+- **起草数据流与已知限制**：起草及其检查/增强接口均设 `Cache-Control: no-store`，不读写通用结果缓存，不跨提供方自动回退，诊断日志不写入提示词正文、模型输出或错误信息；临时起草会话仅存浏览器当前页面内存，不写入 SQLite。在 `dsh-v0.3.0-rc.5` 下，因 `setDraft` 无官方可归因回执，写入后保持 `unconfirmed` 保稿核对而不自动清稿；同名 Adapter 静默换址无更新事件（见架构 D64）；`uiConversation` 快照投影不证明历史完整性/最终性；插件升级后须重启 `dsh web` 并刷新全部已开标签页，不支持新旧页面与后端混用（已退役的 `/ai/draft` 与带 `draftContext` 的 `/ai/check` 仍返回 `409 version-incompatible`）。
 - **回退方式**：如需回退，先停止使用起草与聊天引用，恢复上一套配套源码与 `lib/index.js`、`lib/client.js` 后重启 `dsh web` 并刷新浏览器。无需迁移 SQLite 数据库或改动 `$DSH_HOME/profiles/`。回退到旧版本后不保留新版隐私与接收边界保证。
 
 ## 开发

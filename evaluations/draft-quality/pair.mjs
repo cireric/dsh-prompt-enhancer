@@ -11,6 +11,7 @@ import { cases } from './cases.mjs';
 
 export const BASELINE_COMMIT = '860d7602e5045af6fcbb78f10c92ddb664213fae';
 export const TRACKS = ['same-info-direct', 'clarify-flow', 'candidate-only'];
+export const SPLITS = ['all', 'dev', 'holdout'];
 
 const RECEIVER_RE = /^[^/\s]+\/\S+$/;
 
@@ -60,15 +61,38 @@ export function initialInputFor(card) {
   };
 }
 
-export function selectTrackCases(track = 'all', limit) {
+export function selectTrackCases(track = 'all', limit, { split = 'all', ids } = {}) {
+  assert.ok(SPLITS.includes(split), `Invalid --split: ${split}`);
   const chosen = track === 'all' ? TRACKS : [track];
   for (const t of chosen) assert.ok(TRACKS.includes(t), `Unknown track: ${t}`);
+
+  let pool = cases;
+  if (ids !== undefined) {
+    assert.ok(Array.isArray(ids) && ids.length > 0, 'Invalid --ids: expected non-empty list');
+    const byId = new Map(cases.map(c => [c.id, c]));
+    const unknownIds = ids.filter(id => !byId.has(id));
+    assert.equal(unknownIds.length, 0, `Unknown case id(s): ${unknownIds.join(', ')}`);
+    if (split === 'dev') {
+      const leaked = ids.filter(id => byId.get(id).holdout);
+      assert.equal(leaked.length, 0, `Refusing holdout case(s) under --split dev: ${leaked.join(', ')}`);
+    } else if (split === 'holdout') {
+      const leaked = ids.filter(id => !byId.get(id).holdout);
+      assert.equal(leaked.length, 0, `Refusing non-holdout case(s) under --split holdout: ${leaked.join(', ')}`);
+    }
+    const idSet = new Set(ids);
+    pool = cases.filter(c => idSet.has(c.id));
+  } else if (split === 'dev') {
+    pool = cases.filter(c => !c.holdout);
+  } else if (split === 'holdout') {
+    pool = cases.filter(c => c.holdout);
+  }
+
   const out = {};
   for (const t of chosen) {
     let rows;
-    if (t === 'same-info-direct') rows = cases.filter(c => c.group !== '多轮变更');
-    else if (t === 'clarify-flow') rows = cases.filter(c => c.group !== '多轮变更' && c.mode === 'smart');
-    else rows = cases.filter(c => c.group === '多轮变更');
+    if (t === 'same-info-direct') rows = pool.filter(c => c.group !== '多轮变更');
+    else if (t === 'clarify-flow') rows = pool.filter(c => c.group !== '多轮变更' && c.mode === 'smart');
+    else rows = pool.filter(c => c.group === '多轮变更');
     out[t] = limit === undefined ? rows : rows.slice(0, limit);
   }
   return out;
@@ -680,7 +704,8 @@ export async function runPairEvaluation(options = {}) {
     const { aiResultCache } = await import('../../src/host/ai-cache.ts');
     const candidateMods = [candAi, candDraft, candDs];
 
-    const selected = selectTrackCases(options.track ?? 'all', options.limit);
+    const split = options.split ?? 'all';
+    const selected = selectTrackCases(options.track ?? 'all', options.limit, { split, ids: options.ids });
     const tracks = {};
     for (const [track, rows] of Object.entries(selected)) {
       const pairs = [];
@@ -712,6 +737,8 @@ export async function runPairEvaluation(options = {}) {
       budgetLimit: budgetRaw,
       maxAttempts: options.maxAttempts,
       ...(options.maxTotalCalls != null ? { maxTotalCalls: options.maxTotalCalls } : {}),
+      ...(split !== 'all' ? { split } : {}),
+      ...(options.ids ? { ids: options.ids } : {}),
       budgetStopped: batch.budgetStopped,
       ...(batch.stopReason ? { stopReason: batch.stopReason } : {}),
       tracks,
@@ -969,7 +996,8 @@ export async function runOfflinePairDrill(options = {}) {
     const { aiResultCache } = await import('../../src/host/ai-cache.ts');
     const candidateMods = [candAi, candDraft, candDs];
 
-    const selected = selectTrackCases(options.track ?? 'all', options.limit);
+    const split = options.split ?? 'all';
+    const selected = selectTrackCases(options.track ?? 'all', options.limit, { split, ids: options.ids });
     const tracks = {};
     for (const [track, rows] of Object.entries(selected)) {
       const pairs = [];
@@ -998,6 +1026,8 @@ export async function runOfflinePairDrill(options = {}) {
       baselineCommit: BASELINE_COMMIT,
       realModel: false,
       note: 'Synthetic offline drill only. Never treat scripted outputs as model quality evidence.',
+      ...(split !== 'all' ? { split } : {}),
+      ...(options.ids ? { ids: options.ids } : {}),
       tracks,
     };
   } finally {
@@ -1010,7 +1040,7 @@ export async function runOfflinePairDrill(options = {}) {
 }
 
 export function parseCli(argv) {
-  const opts = { dryRun: false, track: 'all', confirmSend: false };
+  const opts = { dryRun: false, track: 'all', split: 'all', confirmSend: false };
   const requireValue = (flag, index) => {
     const val = argv[index];
     if (val === undefined || val === '' || val.startsWith('--')) {
@@ -1023,7 +1053,16 @@ export function parseCli(argv) {
     if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--confirm-send') opts.confirmSend = true;
     else if (arg === '--track') opts.track = requireValue(arg, ++i);
-    else if (arg === '--limit') {
+    else if (arg === '--split') {
+      const val = requireValue(arg, ++i);
+      if (!SPLITS.includes(val)) throw new Error(`Invalid --split: ${val} (expected all, dev, or holdout)`);
+      opts.split = val;
+    } else if (arg === '--ids') {
+      const raw = requireValue(arg, ++i);
+      const list = raw.split(',').map(s => s.trim()).filter(Boolean);
+      if (list.length === 0) throw new Error(`Invalid --ids: ${raw}`);
+      opts.ids = list;
+    } else if (arg === '--limit') {
       const n = Number(requireValue(arg, ++i));
       if (!Number.isInteger(n) || n < 0) throw new Error(`Invalid --limit: ${argv[i]}`);
       opts.limit = n;

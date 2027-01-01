@@ -702,3 +702,57 @@ test('blind.mjs parseCli fail-closed，ratings-template 不泄露盲态信息，
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('pair.mjs --split 与 --ids 严格筛选并阻止留出集泄露', async () => {
+  // parseCli validation
+  assert.equal(parseCli([]).split, 'all');
+  assert.equal(parseCli(['--split', 'dev']).split, 'dev');
+  assert.deepEqual(parseCli(['--ids', 'seed1, fork1']).ids, ['seed1', 'fork1']);
+  assert.throws(() => parseCli(['--split', 'invalid']), /Invalid --split/);
+  assert.throws(() => parseCli(['--split']), /Missing value for --split/);
+  assert.throws(() => parseCli(['--ids']), /Missing value for --ids/);
+  assert.throws(() => parseCli(['--ids', ' , ']), /Invalid --ids/);
+
+  // dev split has 0 holdout cases (48 dev total: 45 shared, 3 candidate-only)
+  const devAll = selectTrackCases('all', undefined, { split: 'dev' });
+  assert.equal(devAll['same-info-direct'].length, 45);
+  assert.equal(devAll['candidate-only'].length, 3);
+  for (const rows of Object.values(devAll)) {
+    assert.ok(rows.every(c => c.holdout === false));
+  }
+
+  // holdout guard: fail closed on holdout ID under --split dev and vice versa
+  assert.throws(
+    () => selectTrackCases('all', undefined, { split: 'dev', ids: ['seed1', 'seed3'] }),
+    /Refusing holdout case\(s\) under --split dev: seed3/,
+  );
+  assert.throws(
+    () => selectTrackCases('all', undefined, { split: 'holdout', ids: ['seed1'] }),
+    /Refusing non-holdout case\(s\) under --split holdout: seed1/,
+  );
+  assert.throws(
+    () => selectTrackCases('all', undefined, { split: 'all', ids: ['does-not-exist'] }),
+    /Unknown case id\(s\): does-not-exist/,
+  );
+
+  // Exact stratified 18+3 dev pilot selection covers all 10 groups with 0 holdout cases
+  const pilotIds = 'seed1,seed2,fork1,fork4,need2,need4,bound1,bound3,clear2,clear4,debug1,debug6,study2,study5,flow1,flow4,noise1,noise4,turn1,turn2,turn3'.split(',');
+  const pilot = selectTrackCases('all', undefined, { split: 'dev', ids: pilotIds });
+  assert.equal(pilot['same-info-direct'].length, 18);
+  assert.equal(pilot['clarify-flow'].length, 14);
+  assert.equal(pilot['candidate-only'].length, 3);
+  const coveredGroups = new Set([
+    ...pilot['same-info-direct'].map(c => c.group),
+    ...pilot['candidate-only'].map(c => c.group),
+  ]);
+  assert.equal(coveredGroups.size, 10);
+  for (const rows of Object.values(pilot)) {
+    assert.ok(rows.every(c => c.holdout === false));
+  }
+
+  // runOfflinePairDrill honors split and ids and records them in output
+  const drilled = await runOfflinePairDrill({ track: 'same-info-direct', split: 'dev', ids: ['seed1', 'fork1'] });
+  assert.equal(drilled.split, 'dev');
+  assert.deepEqual(drilled.ids, ['seed1', 'fork1']);
+  assert.deepEqual(drilled.tracks['same-info-direct'].map(r => r.caseId), ['seed1', 'fork1']);
+});
