@@ -34,13 +34,11 @@ import { api, ApiError, type AiRefineResult } from "./api.ts";
 import { createFromCapture } from "./capture.ts";
 import {
   applyDraftToComposer,
-  evaluateDraftWriteReadback,
   type DraftApplyRejectReason,
   type DraftApplyResult,
   type DraftComposerApproval,
   type DraftComposerInputView,
   type DraftConfirmReason,
-  type DraftWriteReceipt,
 } from "./composer-application.ts";
 import { requestConfirm, type ConfirmRequest } from "./confirm.ts";
 import type { UiConversationService } from "./conversation-targets.ts";
@@ -116,14 +114,7 @@ export type DraftTargetProbeState =
 
 export interface DraftComposerEntry {
   readonly readState: () => DraftComposerInputView;
-  /** 可选同步读回（生产 React ref 依赖重渲染，默认不传以避免写后同步读回旧快照误判 rejected）。 */
-  readonly readAfter?: () => DraftComposerInputView | undefined;
   readonly actions: Pick<InputActions, "setDraft"> & Partial<Pick<InputActions, "captureInsertion">>;
-  readonly verifyWrite?: (params: {
-    readonly before: DraftComposerSnapshot;
-    readonly text: string;
-    readonly after: DraftComposerInputView | undefined;
-  }) => DraftWriteReceipt | Promise<DraftWriteReceipt>;
 }
 
 export type DraftComposerApplyState =
@@ -143,8 +134,7 @@ export type DraftComposerApplyState =
       readonly warnings: readonly ConstraintWarning[];
     }
   | { readonly kind: "rejected"; readonly reason: DraftApplyRejectReason }
-  | { readonly kind: "unconfirmed"; readonly text: string; readonly warnings: readonly ConstraintWarning[] }
-  | { readonly kind: "verifying"; readonly text: string };
+  | { readonly kind: "unconfirmed"; readonly text: string; readonly warnings: readonly ConstraintWarning[] };
 
 type SaveTemplateDeps = Parameters<typeof saveTemplate>[1];
 
@@ -229,14 +219,6 @@ type ActiveRequestToken = {
   readonly sessionId: string;
   readonly guard?: DraftCommitGuard;
   readonly seq: number;
-};
-
-type WriteToken = {
-  readonly instanceId: string;
-  readonly chatId: string;
-  readonly entryGeneration: number;
-  readonly sessionId: string;
-  readonly writeSeq: number;
 };
 
 function normalizeChatId(chatId: string | undefined): string | undefined {
@@ -329,7 +311,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   let composerApply: DraftComposerApplyState = { kind: "idle" };
   let activeRequest: ActiveRequestToken | undefined;
   let requestSeq = 0;
-  let writeSeq = 0;
   let probeSeq = 0;
   let probeController: AbortController | undefined;
   let returnFocus: (() => void) | undefined;
@@ -416,7 +397,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function resetComposerApply(): void {
-    writeSeq += 1;
     composerApply = { kind: "idle" };
   }
 
@@ -1321,14 +1301,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     });
   }
 
-  function isWriteTokenAlive(token: WriteToken): boolean {
-    return currentInstanceId === token.instanceId
-      && boundChatId === token.chatId
-      && boundEntryGeneration === token.entryGeneration
-      && panel.draftWorkspace?.sessionId === token.sessionId
-      && writeSeq === token.writeSeq;
-  }
-
   function captureChatPreview(): DraftChatPreviewState {
     const ws = panel.draftWorkspace;
     if (!ws || !currentInstanceId || !isVisible()) return { kind: "closed" };
@@ -1561,47 +1533,29 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return true;
   }
 
-  function clearAppliedSession(token: WriteToken): void {
-    if (!isWriteTokenAlive(token)) return;
-    resetComposerApply();
-    resetChatOverlayState();
-    cancelProbe();
-    cancelActiveRequest({ silent: true });
-    clearWarningsForSession(token.sessionId);
-    store = abandonWorkspace(store, { instanceId: token.instanceId, chatId: token.chatId });
-    const focusCb = returnFocus;
-    returnFocus = undefined;
-    targetProbe = { kind: "idle" };
-    panel = reducePanel(panel, { type: "draftWorkspaceClear" });
-    panel = reducePanel(panel, { type: "draftWorkspaceHide" });
-    emit();
-    focusCb?.();
-  }
-
   function clearFillTargetForBanner(): void {
     if (panel.panel.fillTarget !== null) {
       panel = reducePanel(panel, { type: "fillTarget", value: null });
     }
   }
 
-  function runApplySync(input: {
+  function runApply(input: {
     source: "draft" | "template";
     text: string;
     filledVariables?: readonly string[];
     approval?: DraftComposerApproval;
-  }): { result: DraftApplyResult; token?: WriteToken; asyncReceipt?: Promise<DraftWriteReceipt> } {
+  }): DraftApplyResult {
     const ws = panel.draftWorkspace;
     if (!ws || !currentInstanceId || !isVisible() || activeRequest || panel.panel.phase === "saving"
-      || composerApply.kind === "verifying"
       || ws.viewingOldDraft || ws.pendingOverwrite || ws.pendingUndoConfirm) {
-      return { result: { kind: "ignored" } };
+      return { kind: "ignored" };
     }
     const entry = boundEntry;
     const liveEntryGeneration = boundEntryGeneration || ws.scope.entryGeneration;
     const currentState = entry?.readState();
     const constraints = deriveWorkspaceEffectiveConstraints(ws, input.filledVariables);
     const result = applyDraftToComposer({
-      actions: entry?.actions ?? { setDraft: () => {} },
+      ...(entry ? { actions: entry.actions } : {}),
       visible: isVisible(),
       chatId: ws.scope.chatId,
       currentChatId: boundChatId,
@@ -1613,7 +1567,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       current: currentState,
       text: input.text,
       constraints,
-      ...(entry?.readAfter ? { readAfter: entry.readAfter } : {}),
     });
 
     if (result.kind === "confirm") {
@@ -1627,7 +1580,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         warnings: result.warnings,
       };
       emit();
-      return { result };
+      return result;
     }
     if (result.kind === "blocked-constraint") {
       clearFillTargetForBanner();
@@ -1638,79 +1591,21 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         warnings: result.warnings,
       };
       emit();
-      return { result };
+      return result;
     }
     if (result.kind === "rejected") {
       clearFillTargetForBanner();
       composerApply = { kind: "rejected", reason: result.reason };
       emit();
-      return { result };
+      return result;
     }
     if (result.kind === "unconfirmed") {
       clearFillTargetForBanner();
-      const token: WriteToken = {
-        instanceId: currentInstanceId,
-        chatId: ws.scope.chatId,
-        entryGeneration: liveEntryGeneration,
-        sessionId: ws.sessionId,
-        writeSeq: ++writeSeq,
-      };
-      if (entry?.verifyWrite) {
-        const after = entry.readAfter ? entry.readAfter() : undefined;
-        const raw = entry.verifyWrite({ before: result.before, text: input.text, after });
-        if (raw && typeof (raw as Promise<DraftWriteReceipt>).then === "function") {
-          composerApply = { kind: "verifying", text: input.text };
-          emit();
-          return { result, token, asyncReceipt: raw as Promise<DraftWriteReceipt> };
-        }
-        const syncVerdict = after ? evaluateDraftWriteReadback(result.before, input.text, after, raw as DraftWriteReceipt) : "unconfirmed";
-        if (syncVerdict === "applied") {
-          clearAppliedSession(token);
-          return { result: { ...result, kind: "applied" } };
-        }
-        if (syncVerdict === "rejected") {
-          composerApply = { kind: "rejected", reason: "write-rejected" };
-          emit();
-          return { result: { kind: "rejected", reason: "write-rejected" } };
-        }
-      }
       composerApply = { kind: "unconfirmed", text: input.text, warnings: result.warnings };
       emit();
-      return { result };
+      return result;
     }
-    return { result };
-  }
-
-  function settleAsyncWrite(
-    token: WriteToken,
-    base: Extract<DraftApplyResult, { kind: "unconfirmed" }>,
-    promise: Promise<DraftWriteReceipt>,
-  ): Promise<DraftApplyResult> {
-    return promise.then(
-      (receipt) => {
-        if (!isWriteTokenAlive(token)) return { kind: "ignored" as const };
-        const after = boundEntry?.readAfter ? boundEntry.readAfter() : boundEntry?.readState();
-        const verdict = after ? evaluateDraftWriteReadback(base.before, base.text, after, receipt) : "unconfirmed";
-        if (verdict === "applied") {
-          clearAppliedSession(token);
-          return { ...base, kind: "applied" as const };
-        }
-        if (verdict === "rejected") {
-          composerApply = { kind: "rejected", reason: "write-rejected" };
-          emit();
-          return { kind: "rejected" as const, reason: "write-rejected" as const };
-        }
-        composerApply = { kind: "unconfirmed", text: base.text, warnings: base.warnings };
-        emit();
-        return base;
-      },
-      () => {
-        if (!isWriteTokenAlive(token)) return { kind: "ignored" as const };
-        composerApply = { kind: "unconfirmed", text: base.text, warnings: base.warnings };
-        emit();
-        return base;
-      },
-    );
+    return result;
   }
 
   function requestApplyToComposer(input: {
@@ -1718,25 +1613,17 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     text: string;
     filledVariables?: readonly string[];
   }): DraftApplyResult {
-    const out = runApplySync(input);
-    if (out.asyncReceipt && out.token && out.result.kind === "unconfirmed") {
-      void settleAsyncWrite(out.token, out.result, out.asyncReceipt);
-    }
-    return out.result;
+    return runApply(input);
   }
 
-  async function confirmComposerApply(): Promise<DraftApplyResult> {
+  function confirmComposerApply(): DraftApplyResult {
     if (composerApply.kind !== "confirm") return { kind: "ignored" };
     const { source, approval, filledVariables } = composerApply;
-    const out = runApplySync({ source, text: approval.text, filledVariables, approval });
-    if (out.asyncReceipt && out.token && out.result.kind === "unconfirmed") {
-      return settleAsyncWrite(out.token, out.result, out.asyncReceipt);
-    }
-    return out.result;
+    return runApply({ source, text: approval.text, filledVariables, approval });
   }
 
   function cancelComposerApply(): void {
-    if (composerApply.kind === "idle" || composerApply.kind === "verifying") return;
+    if (composerApply.kind === "idle") return;
     resetComposerApply();
     emit();
   }

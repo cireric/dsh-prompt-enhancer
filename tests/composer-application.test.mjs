@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   applyCheckRevision,
   applyDraftToComposer,
-  evaluateDraftWriteReadback,
   requestComposerApplication,
   snapshotComposerInput,
 } from "../src/client/utils/composer-application.ts";
@@ -256,7 +255,7 @@ test("T4.1 两次变化、同文异修订、内联引用、重挂与跨会话确
   assert.equal(h.getSubmits(), 0);
 });
 
-test("T4.1 锁定、不可验证版本、空正文、抛错与 02 写入归因判据", () => {
+test("T4.1 锁定、不可验证版本、空正文、抛错与缺 actions 拒写", () => {
   const locked = makeDraftComposerHarness({ draft: "原稿", draftRev: 1, phase: "sending" });
   assert.deepEqual(
     applyDraftToComposer({
@@ -343,14 +342,19 @@ test("T4.1 锁定、不可验证版本、空正文、抛错与 02 写入归因�
     { kind: "rejected", reason: "empty-body" },
   );
 
-  // evaluateDraftWriteReadback：无 receipt → unconfirmed；矛盾 → rejected；可归因成功 → applied；明确拒写 → rejected
-  const before = { chatId: "chat-a", entryGeneration: 1, draft: "原稿", draftRev: 1, occurrencesCount: 1, hasClaim: false };
-  const afterOk = { draft: "line1\nline2", draftRev: 2, occurrences: [], claim: undefined };
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", afterOk), "unconfirmed");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", { ...afterOk, occurrences: [{ occurrenceId: 1, offset: 0, length: 1, invalid: false }] }), "rejected");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", { ...afterOk, draft: "别的正文" }), "rejected");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", { ...afterOk, draftRev: 1 }), "rejected");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", afterOk, { attributable: true, accepted: true }), "applied");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", afterOk, { attributable: true, accepted: false }), "rejected");
-  assert.equal(evaluateDraftWriteReadback(before, "line1\r\nline2", afterOk, { attributable: false, accepted: true }), "unconfirmed");
+  // 缺 actions 时直接拒写 no-entry
+  assert.deepEqual(
+    applyDraftToComposer({
+      visible: true,
+      chatId: "chat-a",
+      entryGeneration: 1,
+      sessionId: "s1",
+      requirementsRevision: 1,
+      baseline: snapshotComposerInput("chat-a", 1, empty.readState()),
+      current: empty.readState(),
+      text: "新稿",
+      constraints: { constraints: [] },
+    }),
+    { kind: "rejected", reason: "no-entry" },
+  );
 });

@@ -858,7 +858,6 @@ function makeComposerEntry(initial = {}) {
   let submits = 0;
   const entry = {
     readState: () => state,
-    ...(initial.omitReadAfter ? {} : { readAfter: () => state }),
     actions: {
       setDraft: (text) => {
         writes.push(text);
@@ -878,7 +877,6 @@ function makeComposerEntry(initial = {}) {
       captureInsertion: () => ({ start: 0, end: 0, draftRev: state.draftRev }),
       submit: () => { submits += 1; },
     },
-    ...(initial.verifyWrite ? { verifyWrite: initial.verifyWrite } : {}),
   };
   return {
     entry,
@@ -1077,7 +1075,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   host.dispose();
 });
 
-test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次变化、无回执保稿、可归因清稿与迟到回执隔离", async () => {
+test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次变化、无回执保稿与切聊保留", async () => {
   const cA = makeComposerEntry({ draft: "进入原稿", draftRev: 1 });
   const cB = makeComposerEntry({ draft: "B 原稿", draftRev: 1 });
   let turnImpl = async () => makeDraftResult("只读分析 {{log}}，禁止写入。");
@@ -1118,11 +1116,11 @@ test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次
   assert.equal(cA.writes.length, 0);
 
   cA.setState({ draft: "第二次改动", draftRev: 3 });
-  const confirm2 = await host.confirmComposerApply();
+  const confirm2 = host.confirmComposerApply();
   assert.equal(confirm2.kind, "confirm");
   assert.equal(cA.writes.length, 0);
 
-  const unconfirmed = await host.confirmComposerApply();
+  const unconfirmed = host.confirmComposerApply();
   assert.equal(unconfirmed.kind, "unconfirmed");
   assert.equal(cA.writes.length, 1);
   assert.equal(cA.getSubmits(), 0);
@@ -1135,27 +1133,7 @@ test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次
   assert.equal(host.getSnapshot().composerApply.kind, "idle");
   assert.equal(cA.writes.length, 1);
 
-  // 切聊 B 保留 A，可归因异步回执在切聊后迟到 → 不清 A 或 B
-  const lateReceipt = Promise.withResolvers();
-  const cAttr = makeComposerEntry({
-    draft: "A2 原稿",
-    draftRev: 1,
-    verifyWrite: () => lateReceipt.promise,
-  });
-  host.bindEntry("chat-a", 2, cAttr.entry);
-  host.resumeWorkspace({ chatId: "chat-a", entryGeneration: 2 });
-  host.editWorkspace({ type: "body", value: "只读分析 {{log}}，禁止写入。" });
-  // 重挂后需确认
-  assert.equal(host.requestApplyToComposer({ source: "draft", text: "只读分析 {{log}}，禁止写入。" }).kind, "confirm");
-  const pendingWrite = host.confirmComposerApply();
-  assert.equal(cAttr.writes.length, 1);
-
-  // 期间切换到 B 并新建 B 草稿（刻意构造同文本高修订以验证令牌隔离，而非巧合的文本不匹配）
-  // 先验证 verifying 期间重入 Apply 被忽略，不重复调用 setDraft
-  assert.deepEqual(host.requestApplyToComposer({ source: "draft", text: "只读分析 {{log}}，禁止写入。" }), { kind: "ignored" });
-  assert.equal(cAttr.writes.length, 1);
-
-  cB.setState({ draft: "只读分析 {{log}}，禁止写入。", draftRev: 2 });
+  // 切聊 B 保留 A 的 unconfirmed 草稿
   host.bindEntry("chat-b", 3, cB.entry);
   await host.startNewWorkspace({
     chatId: "chat-b",
@@ -1163,36 +1141,13 @@ test("10 安全交付全流程：T4.1 只读拦截、共用进入基线、两次
     composerDraft: "B 原稿",
     composerSnapshot: { chatId: "chat-b", entryGeneration: 3, draft: "B 原稿", draftRev: 1, occurrencesCount: 0, hasClaim: false },
   });
-  lateReceipt.resolve({ attributable: true, accepted: true });
-  const lateOutcome = await pendingWrite;
-  assert.deepEqual(lateOutcome, { kind: "ignored" });
   assert.equal(host.getSnapshot().composerApply.kind, "idle");
-  assert.ok(host.getChatWorkspace("chat-a"), "迟到异步回执不得清旧会话");
-  assert.ok(host.getChatWorkspace("chat-b"), "迟到异步回执不得清新会话");
-
-  // 正常可归因写入成功 → 仅清当前聊天 B，不影响 A
-  const cBOk = makeComposerEntry({
-    draft: "B2",
-    draftRev: 1,
-    verifyWrite: async () => ({ attributable: true, accepted: true }),
-  });
-  host.bindEntry("chat-b", 4, cBOk.entry);
-  await host.probeTarget();
-  turnImpl = async () => makeDraftResult("B 最终稿");
-  await host.submitTurn({ action: "start", mode: "direct" });
-  const bConfirm = host.requestApplyToComposer({ source: "draft", text: "B 最终稿" });
-  assert.equal(bConfirm.kind, "confirm");
-  const bApplied = await host.confirmComposerApply();
-  assert.equal(bApplied.kind, "applied");
-  assert.equal(cBOk.writes.length, 1);
-  assert.equal(cBOk.getSubmits(), 0);
-  assert.equal(host.getChatWorkspace("chat-b"), undefined);
-  assert.ok(host.getChatWorkspace("chat-a"));
-  assert.equal(host.getSnapshot().view.kind, "closed");
+  assert.ok(host.getChatWorkspace("chat-a"), "切聊 B 不得清 A 草稿");
+  assert.ok(host.getChatWorkspace("chat-b"));
   host.dispose();
 });
 
-test("10 React ref 写后未同步重渲染（无 readAfter）返回 unconfirmed 保稿而不误判 rejected；viewingOldDraft 禁检查/增强/应用", async () => {
+test("10 React ref 写后未同步重渲染返回 unconfirmed 保稿而不误判 rejected；viewingOldDraft 禁检查/增强/应用", async () => {
   const staleRef = { draft: "旧内容", draftRev: 1, phase: "plain", occurrences: [] };
   const writes = [];
   const staleEntry = {

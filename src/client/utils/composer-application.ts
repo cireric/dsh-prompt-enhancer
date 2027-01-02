@@ -56,8 +56,6 @@ export function applyCheckRevision(
 
 // ── T4.1 起草安全交付与 02 写入归因判据 ─────────────────────────────────────
 
-const REFERENCE_PLACEHOLDER_RE = /[\uE100-\uE11D\uFFFC]/gu;
-
 export type DraftComposerInputView = Pick<InputState, "draft" | "draftRev" | "phase"> &
   Partial<Pick<InputState, "occurrences" | "claim">>;
 
@@ -82,28 +80,17 @@ export type DraftApplyRejectReason =
   | "unverifiable-version"
   | "rev-mismatch"
   | "locked"
-  | "write-threw"
-  | "write-rejected";
-
-export interface DraftWriteReceipt {
-  readonly attributable: boolean;
-  readonly accepted: boolean;
-}
+  | "write-threw";
 
 export type DraftApplyResult =
   | { readonly kind: "ignored" }
   | { readonly kind: "blocked-constraint"; readonly violations: readonly ConstraintViolation[]; readonly warnings: readonly ConstraintWarning[] }
   | { readonly kind: "confirm"; readonly reasons: readonly DraftConfirmReason[]; readonly approval: DraftComposerApproval; readonly warnings: readonly ConstraintWarning[] }
   | { readonly kind: "rejected"; readonly reason: DraftApplyRejectReason }
-  | { readonly kind: "unconfirmed"; readonly before: DraftComposerSnapshot; readonly text: string; readonly warnings: readonly ConstraintWarning[] }
-  | { readonly kind: "applied"; readonly before: DraftComposerSnapshot; readonly text: string; readonly warnings: readonly ConstraintWarning[] };
+  | { readonly kind: "unconfirmed"; readonly text: string; readonly warnings: readonly ConstraintWarning[] };
 
 function isLockedPhase(phase: InputState["phase"]): boolean {
   return phase === "adjudicating" || phase === "submitting" || phase === "sending";
-}
-
-function normalizeDraftText(text: string): string {
-  return text.replace(REFERENCE_PLACEHOLDER_RE, "").replace(/\r\n?/gu, "\n");
 }
 
 export function snapshotComposerInput(
@@ -121,34 +108,8 @@ export function snapshotComposerInput(
   };
 }
 
-/**
- * 02 写入结果判据：rc.5 `InputActions.setDraft` 返回 void 且无官方写入回执。
- * 无可归因回执时只返回 `unconfirmed`（保稿不自动清稿）；读回与预期矛盾则判 `rejected`。
- */
-export function evaluateDraftWriteReadback(
-  before: DraftComposerSnapshot,
-  proposedText: string,
-  after: Pick<DraftComposerInputView, "draft" | "draftRev" | "occurrences" | "claim">,
-  receipt?: DraftWriteReceipt,
-): "applied" | "unconfirmed" | "rejected" {
-  const expected = normalizeDraftText(proposedText);
-  const actual = normalizeDraftText(after.draft);
-  if (actual !== expected) return "rejected";
-  if ((after.occurrences?.length ?? 0) > 0 || after.claim !== undefined) return "rejected";
-  const expectedMutation = expected !== normalizeDraftText(before.draft)
-    || before.occurrencesCount > 0
-    || before.hasClaim;
-  if (expectedMutation && before.draftRev !== undefined && after.draftRev !== undefined && after.draftRev <= before.draftRev) {
-    return "rejected";
-  }
-  if (receipt?.attributable) {
-    return receipt.accepted ? "applied" : "rejected";
-  }
-  return "unconfirmed";
-}
-
 export interface ApplyDraftToComposerParams {
-  readonly actions: Pick<InputActions, "setDraft"> & Partial<Pick<InputActions, "captureInsertion">>;
+  readonly actions?: Pick<InputActions, "setDraft"> & Partial<Pick<InputActions, "captureInsertion">>;
   readonly visible: boolean;
   readonly chatId: string;
   readonly currentChatId?: string;
@@ -160,14 +121,12 @@ export interface ApplyDraftToComposerParams {
   readonly current: DraftComposerInputView | undefined;
   readonly text: string;
   readonly constraints: EffectiveConstraintSet;
-  readonly readAfter?: () => DraftComposerInputView | undefined;
-  readonly receipt?: DraftWriteReceipt;
 }
 
 export function applyDraftToComposer(params: ApplyDraftToComposerParams): DraftApplyResult {
   const {
     actions, visible, chatId, currentChatId, entryGeneration, sessionId,
-    requirementsRevision, baseline, approval, current, text, constraints, readAfter, receipt,
+    requirementsRevision, baseline, approval, current, text, constraints,
   } = params;
 
   if (!visible) return { kind: "ignored" };
@@ -179,7 +138,7 @@ export function applyDraftToComposer(params: ApplyDraftToComposerParams): DraftA
     return { kind: "blocked-constraint", violations: checked.violations, warnings: checked.warnings };
   }
 
-  if (!current) return { kind: "rejected", reason: "no-entry" };
+  if (!current || !actions) return { kind: "rejected", reason: "no-entry" };
   if (currentChatId !== undefined && currentChatId !== chatId) {
     return { kind: "rejected", reason: "chat-mismatch" };
   }
@@ -242,25 +201,11 @@ export function applyDraftToComposer(params: ApplyDraftToComposerParams): DraftA
     };
   }
 
-  // 单次整体覆盖，绝不重试覆盖、绝不调 submit()。
+  // 单次整体覆盖，绝不重试覆盖、绝不调 submit()。rc.5 `setDraft` 返回 void 无可归因回执，统一落入 unconfirmed 保稿。
   try {
     actions.setDraft(text);
   } catch {
     return { kind: "rejected", reason: "write-threw" };
   }
-
-  if (readAfter) {
-    const after = readAfter();
-    if (!after) return { kind: "unconfirmed", before: currentSnap, text, warnings: checked.warnings };
-    const verdict = evaluateDraftWriteReadback(currentSnap, text, after, receipt);
-    if (verdict === "rejected") return { kind: "rejected", reason: "write-rejected" };
-    return { kind: verdict, before: currentSnap, text, warnings: checked.warnings };
-  }
-
-  if (receipt?.attributable) {
-    return receipt.accepted
-      ? { kind: "applied", before: currentSnap, text, warnings: checked.warnings }
-      : { kind: "rejected", reason: "write-rejected" };
-  }
-  return { kind: "unconfirmed", before: currentSnap, text, warnings: checked.warnings };
+  return { kind: "unconfirmed", text, warnings: checked.warnings };
 }

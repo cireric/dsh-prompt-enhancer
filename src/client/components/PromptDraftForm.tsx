@@ -527,7 +527,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             openCorrection();
           }}
           onKeepEditing={() => draftWorkspaceHost.cancelComposerApply()}
-          onConfirmReplace={() => void draftWorkspaceHost.confirmComposerApply()}
+          onConfirmReplace={() => draftWorkspaceHost.confirmComposerApply()}
           onDismiss={() => draftWorkspaceHost.cancelComposerApply()}
         />
 
@@ -819,7 +819,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
                 </button>
                 {!ws.viewingOldDraft && (
                   <button type="button" style={primaryButton}
-                    disabled={busy || hasOverwrite || hasUndoConfirm || snapshot.composerApply.kind === "verifying" || !ws.body.trim()}
+                    disabled={busy || hasOverwrite || hasUndoConfirm || !ws.body.trim()}
                     onClick={() => draftWorkspaceHost.requestApplyToComposer({ source: "draft", text: ws.body })}>
                     {t("ai.apply")}
                   </button>
@@ -895,13 +895,6 @@ function ComposerApplyBanner({
   onDismiss: () => void;
 }): React.ReactElement | null {
   if (state.kind === "idle") return null;
-  if (state.kind === "verifying") {
-    return (
-      <div role="status" style={SUB_PANEL}>
-        <span style={muted}>{t("ai.draft.applyVerifying")}</span>
-      </div>
-    );
-  }
   if (state.kind === "unconfirmed") {
     return (
       <div role="status" style={WARN_BOX}>
