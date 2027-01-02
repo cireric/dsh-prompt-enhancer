@@ -53,6 +53,9 @@ export function createAIRequestLifecycle(now = () => performance.now()) {
     elapsedSeconds(): number | undefined {
       if (occupied?.kind === "ai") return Math.floor((now() - occupied.startedAt) / 1000);
     },
+    isBusy(): boolean {
+      return occupied !== undefined;
+    },
     cancel(): void {
       abortAI()?.onCancel();
     },

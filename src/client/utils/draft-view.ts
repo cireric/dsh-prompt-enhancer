@@ -19,6 +19,7 @@ import {
   type DraftSourceRecord,
   type DraftTurnIntent,
   type DraftWorkspaceSession,
+  type DraftWorkspaceStep,
   type EvidenceRecord,
   type EvidenceStatus,
 } from "./draft-session.ts";
@@ -577,6 +578,8 @@ export interface DraftEscapeState {
   readonly composerApplyConfirm: boolean;
   readonly hasUndoConfirm: boolean;
   readonly viewKind: DraftHostViewKind;
+  readonly step: DraftWorkspaceStep;
+  readonly viewingOldDraft: boolean;
   readonly pickerOpen: boolean;
   readonly moreOpen: boolean;
   readonly correctionOpen: boolean;
@@ -609,12 +612,13 @@ export function resolveDraftEscapeAction(state: DraftEscapeState): DraftEscapeAc
   if (state.viewKind === "report" || state.viewKind === "template" || state.viewKind === "error") {
     return "backToDraft";
   }
+  if (state.viewKind !== "draft") return "hideWorkspace";
   if (state.pickerOpen) return "closePicker";
-  if (state.moreOpen) return "closeMore";
-  if (state.correctionOpen) return "closeCorrection";
-  if (state.examplesOpen) return "closeExamples";
-  if (state.chatPreviewOpen) return "cancelChatPreview";
+  if (state.step === "result" && !state.viewingOldDraft && state.moreOpen) return "closeMore";
+  if (state.step !== "idea" && state.correctionOpen) return "closeCorrection";
+  if (state.step === "idea" && state.examplesOpen) return "closeExamples";
+  if (state.step === "idea" && state.contextOpen && state.chatPreviewOpen) return "cancelChatPreview";
   if (state.reauthPending) return "cancelReauth";
-  if (state.contextOpen) return "closeContext";
+  if (state.step === "idea" && state.contextOpen) return "closeContext";
   return "hideWorkspace";
 }

@@ -502,13 +502,15 @@ test("projectReceiverStatus / projectDraftStepTitle / projectResultActions 覆�
   });
 });
 
-test("resolveDraftEscapeAction: 严格遵循 saving 禁关及全部 12 层优先级", () => {
+test("resolveDraftEscapeAction: 严格遵循 saving 禁关、步骤/视图可见性门控及全部 12 层优先级", () => {
   const clear = {
     saving: false,
     fillTargetOpen: false,
     composerApplyConfirm: false,
     hasUndoConfirm: false,
     viewKind: "draft",
+    step: "idea",
+    viewingOldDraft: false,
     pickerOpen: false,
     moreOpen: false,
     correctionOpen: false,
@@ -523,6 +525,8 @@ test("resolveDraftEscapeAction: 严格遵循 saving 禁关及全部 12 层优先
     composerApplyConfirm: true,
     hasUndoConfirm: true,
     viewKind: "report",
+    step: "result",
+    viewingOldDraft: false,
     pickerOpen: true,
     moreOpen: true,
     correctionOpen: true,
@@ -542,12 +546,19 @@ test("resolveDraftEscapeAction: 严格遵循 saving 禁关及全部 12 层优先
   assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "template", pickerOpen: true }), "backToDraft");
   assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "error", pickerOpen: true }), "backToDraft");
   assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "working" }), "hideWorkspace");
-  assert.equal(resolveDraftEscapeAction({ ...clear, pickerOpen: true, moreOpen: true }), "closePicker");
-  assert.equal(resolveDraftEscapeAction({ ...clear, moreOpen: true, correctionOpen: true }), "closeMore");
-  assert.equal(resolveDraftEscapeAction({ ...clear, correctionOpen: true, examplesOpen: true }), "closeCorrection");
-  assert.equal(resolveDraftEscapeAction({ ...clear, examplesOpen: true, chatPreviewOpen: true }), "closeExamples");
-  assert.equal(resolveDraftEscapeAction({ ...clear, chatPreviewOpen: true, reauthPending: true }), "cancelChatPreview");
-  assert.equal(resolveDraftEscapeAction({ ...clear, reauthPending: true, contextOpen: true }), "cancelReauth");
-  assert.equal(resolveDraftEscapeAction({ ...clear, contextOpen: true }), "closeContext");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "result", pickerOpen: true, moreOpen: true }), "closePicker");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "result", moreOpen: true, correctionOpen: true }), "closeMore");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "result", correctionOpen: true, examplesOpen: true }), "closeCorrection");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "idea", examplesOpen: true, contextOpen: true, chatPreviewOpen: true }), "closeExamples");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "idea", contextOpen: true, chatPreviewOpen: true, reauthPending: true }), "cancelChatPreview");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "idea", reauthPending: true, contextOpen: true }), "cancelReauth");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "idea", contextOpen: true }), "closeContext");
   assert.equal(resolveDraftEscapeAction(clear), "hideWorkspace");
+
+  // 负样本：不可见步骤/视图残留的局部开关不得吞 Escape
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "result", contextOpen: true, examplesOpen: true, chatPreviewOpen: true }), "hideWorkspace");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "questions", moreOpen: true }), "hideWorkspace");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "result", viewingOldDraft: true, moreOpen: true }), "hideWorkspace");
+  assert.equal(resolveDraftEscapeAction({ ...clear, step: "idea", correctionOpen: true }), "hideWorkspace");
+  assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "working", step: "result", pickerOpen: true, moreOpen: true, correctionOpen: true, reauthPending: true }), "hideWorkspace");
 });

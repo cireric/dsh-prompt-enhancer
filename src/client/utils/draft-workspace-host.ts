@@ -715,6 +715,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         (latest.auth.chatFragments.length > 0 && next.auth.chatFragments.length === 0)
         || (!latest.briefTainted && next.briefTainted)
       );
+      if (next !== latest) {
+        resetComposerApply();
+      }
       if (next !== latest && activeRequest !== undefined) {
         if (!settleRevokedSession({ session: next, shouldAbortInFlight: true })) return false;
       } else if (!persistWorkspace(next)) {
@@ -909,7 +912,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     ws: DraftWorkspaceSession,
     prepared: Extract<ReturnType<typeof prepareDraftTurn>, { ok: true }>,
   ): Promise<boolean> {
-    if (!currentInstanceId || !isVisible()) return false;
+    if (!currentInstanceId || !isVisible() || requests.isBusy()) return false;
     const instanceId = currentInstanceId;
     if (!persistWorkspace(prepared.session)) return false;
     const token: ActiveRequestToken = {
@@ -927,6 +930,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
     await requests.start({
       onStart: () => {
+        resetComposerApply();
         phase = "drafting";
         copyFeedback = null;
         errorKey = null;
@@ -940,22 +944,26 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         const committed = commitDraftTurn(latest, prepared.guard, result);
         if (!committed.ok) {
           const failed = failDraftTurn(latest, prepared.guard, committed.code);
-          persistWorkspace(failed);
+          if (!persistWorkspace(failed)) currentWorkspace = failed;
           errorKey = draftErrorKey(committed.code);
           emit();
           return;
         }
+        if (!commitSession(committed.session, { reauth: "auto", clearComposerApply: true, clearError: true })) {
+          const rolledBack = failDraftTurn(latest, prepared.guard, "page-budget-exceeded");
+          if (!persistWorkspace(rolledBack)) currentWorkspace = rolledBack;
+          errorKey = "ai.draft.pageBudgetExceeded";
+          emit();
+          return;
+        }
         committedOk = true;
-        persistWorkspace(committed.session);
-        errorKey = null;
-        emit();
       },
       onError: (err) => {
         if (!isRequestAlive(token)) return;
         const latest = currentWorkspace!;
         const code = err instanceof ApiError && err.code ? err.code : "unknown";
         const failed = syncTargetFailure(err, failDraftTurn(latest, prepared.guard, code));
-        persistWorkspace(failed);
+        if (!persistWorkspace(failed)) currentWorkspace = failed;
         errorKey = draftErrorKey(err);
         emit();
       },
@@ -975,7 +983,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function submitTurn(intent: DraftTurnIntent): Promise<boolean> {
     const ws = currentWorkspace;
-    if (!ws || !isVisible() || activeRequest) return false;
+    if (!ws || !isVisible() || activeRequest || requests.isBusy()) return false;
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftTurn(ws, intent);
     if (!prepared.ok) {
@@ -991,7 +999,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function retryLastTurn(): Promise<boolean> {
     const ws = currentWorkspace;
-    if (!ws || !isVisible() || activeRequest) return false;
+    if (!ws || !isVisible() || activeRequest || requests.isBusy()) return false;
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftRetry(ws);
     if (!prepared.ok) {
@@ -1018,7 +1026,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function searchSources(queryOverride?: string): Promise<void> {
     const ws = currentWorkspace;
-    if (!ws || !currentInstanceId || !isVisible() || activeRequest) return;
+    if (!ws || !currentInstanceId || !isVisible() || activeRequest || requests.isBusy()) return;
     const query = (queryOverride ?? ws.query).trim();
     if (!query) return;
     const token: ActiveRequestToken = {
@@ -1063,27 +1071,34 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     });
   }
 
+  function clearTargetOnFailure(ws: DraftWorkspaceSession): DraftWorkspaceSession {
+    const next = clearDraftTarget(ws);
+    if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
+    const revokedChat = (ws.auth.chatFragments.length > 0 && next.auth.chatFragments.length === 0)
+      || (!ws.briefTainted && next.briefTainted);
+    if (revokedChat) chatRevokedNotice = true;
+    reauthReview = { kind: "idle" };
+    resetComposerApply();
+    return next;
+  }
+
   function syncTargetFailure(err: unknown, ws: DraftWorkspaceSession): DraftWorkspaceSession {
     if (err instanceof ApiError) {
       if (err.code === "target-stale") {
         targetProbe = { kind: "stale" };
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
-        return clearDraftTarget(ws);
+        return clearTargetOnFailure(ws);
       }
       if (err.code === "not-configured") {
         targetProbe = { kind: "not-configured" };
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
-        return clearDraftTarget(ws);
+        return clearTargetOnFailure(ws);
       }
       if (err.code === "no-llm" || err.code === "route") {
         targetProbe = { kind: "unavailable", reason: err.code };
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
-        return clearDraftTarget(ws);
+        return clearTargetOnFailure(ws);
       }
       if (err.code === "version-incompatible" || err.status === 404) {
         targetProbe = { kind: "incompatible" };
-        if (chatPreview.kind === "ready") chatPreview = { kind: "closed" };
-        return clearDraftTarget(ws);
+        return clearTargetOnFailure(ws);
       }
     }
     return ws;
@@ -1091,7 +1106,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function runDraftCheck(): Promise<boolean> {
     const ws = currentWorkspace;
-    if (!ws || !currentInstanceId || !isVisible() || activeRequest || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
+    if (!ws || !currentInstanceId || !isVisible() || activeRequest || requests.isBusy() || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
       return false;
     }
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
@@ -1099,6 +1114,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (!prep.ok) {
       if (prep.code === "reauth-required") {
         reauthReview = { kind: "pending", pendingAction: { kind: "check" } };
+        resetSubView("draft");
       }
       errorKey = draftErrorKey(prep.code);
       emit();
@@ -1135,7 +1151,11 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
           return;
         }
         const next = recordDraftCheck(latest, snapshot, report);
-        if (!persistWorkspace(next, { syncPanel: false })) return;
+        if (!persistWorkspace(next, { syncPanel: false })) {
+          phase = "draft";
+          emit();
+          return;
+        }
         ok = true;
         currentWorkspace = next;
         phase = "report";
@@ -1166,7 +1186,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   async function runDraftRefine(): Promise<boolean> {
     const ws = currentWorkspace;
-    if (!ws || !currentInstanceId || !isVisible() || activeRequest || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
+    if (!ws || !currentInstanceId || !isVisible() || activeRequest || requests.isBusy() || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
       return false;
     }
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
@@ -1174,6 +1194,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (!prep.ok) {
       if (prep.code === "reauth-required") {
         reauthReview = { kind: "pending", pendingAction: { kind: "refine" } };
+        resetSubView("draft");
       }
       errorKey = draftErrorKey(prep.code);
       emit();
@@ -1497,7 +1518,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       removeSourceIds && removeSourceIds.length > 0 ? { removeSourceIds } : { revokeAllChat: true },
     );
     resetComposerApply();
-    settleRevokedSession(revoked);
+    if (!settleRevokedSession(revoked)) return false;
     chatPreview = { kind: "closed" };
     chatRevokedNotice = true;
     syncReauthReview(ws, revoked.session, "force");

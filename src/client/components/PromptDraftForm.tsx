@@ -212,7 +212,23 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
     setCompareOpen(false);
     setCompareSide("after");
     setMoreOpen(false);
+    setContextOpen(false);
+    setExamplesOpen(false);
+    setPickerOpen(false);
   }, [ws?.sessionId]);
+
+  React.useEffect(() => {
+    if (ws?.step !== "idea") {
+      setContextOpen(false);
+      setExamplesOpen(false);
+    }
+    if (ws?.step !== "result" || ws?.viewingOldDraft || snapshot.view.kind !== "draft") {
+      setMoreOpen(false);
+    }
+    if (snapshot.view.kind !== "draft") {
+      setPickerOpen(false);
+    }
+  }, [ws?.step, ws?.viewingOldDraft, snapshot.view.kind]);
 
   React.useEffect(() => {
     if (!ws?.undo) setCompareOpen(false);
@@ -318,6 +334,8 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
       composerApplyConfirm: snapshot.composerApply.kind === "confirm",
       hasUndoConfirm,
       viewKind,
+      step: ws.step,
+      viewingOldDraft: ws.viewingOldDraft,
       pickerOpen,
       moreOpen,
       correctionOpen,

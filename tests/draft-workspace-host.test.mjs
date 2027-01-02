@@ -1843,3 +1843,171 @@ test("D72 commitSession 统一同步：body 编辑自动对齐 reauthReview、un
 
   host.dispose();
 });
+
+test("缺陷 A 回归：regenerate 清理旧稿 composerApply、提交超预算不卡死 inFlight、target-stale 同步撤回态", async () => {
+  let turnBehavior = () => makeDraftResult("V1");
+  const composer = makeComposerEntry({ draft: "原草稿", draftRev: 2 });
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "聊天片段" }] }] } }],
+  ]);
+  const { host } = makeTicket09Harness(sessions, {
+    draftTurn: async () => turnBehavior(),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, composer.entry);
+  await host.startNewWorkspace({
+    chatId: "chat-a",
+    entryGeneration: 1,
+    composerDraft: "需求",
+    composerSnapshot: { chatId: "chat-a", entryGeneration: 1, draft: "需求", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  await host.probeTarget();
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+
+  // V1 挂起确认横幅后发起 regenerate 生成 V2，必须清理确认且禁止写入 V1
+  assert.equal(host.requestApplyToComposer({ source: "draft", text: "V1" }).kind, "confirm");
+  assert.equal(host.getSnapshot().composerApply.kind, "confirm");
+  turnBehavior = () => makeDraftResult("V2");
+  assert.equal(await host.submitTurn({ action: "regenerate", mode: "direct" }), true);
+  assert.equal(host.getSnapshot().workspace?.body, "V2");
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
+  assert.deepEqual(host.confirmComposerApply(), { kind: "ignored" });
+
+  // 含聊天引用时收到 409 target-stale：同步 chatRevokedNotice、reauthReview 与 composerApply
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  turnBehavior = () => makeDraftResult("带引用稿");
+  assert.equal(await host.submitTurn({ action: "regenerate", mode: "direct" }), true);
+  assert.equal(host.requestApplyToComposer({ source: "draft", text: "带引用稿" }).kind, "confirm");
+  turnBehavior = () => { throw new ApiError("stale", 409, false, "target-stale"); };
+  assert.equal(await host.submitTurn({ action: "regenerate", mode: "direct" }), false);
+  assert.equal(host.getSnapshot().chatRevokedNotice, true);
+  assert.equal(host.getSnapshot().reauthReview.kind, "idle");
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
+
+  // 提交结果超 20 MiB 预算：返回 false、展示预算错误、清除 inFlight 不卡死后续编辑
+  host.bindEntry("chat-budget", 2, makeComposerEntry({ draft: "原草稿", draftRev: 2 }).entry);
+  await host.startNewWorkspace({
+    chatId: "chat-budget",
+    entryGeneration: 2,
+    composerDraft: "需求",
+    composerSnapshot: { chatId: "chat-budget", entryGeneration: 2, draft: "需求", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  await host.probeTarget();
+  turnBehavior = () => makeDraftResult("x".repeat(21 * 1024 * 1024));
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), false);
+  assert.equal(host.getSnapshot().errorKey, "ai.draft.pageBudgetExceeded");
+  assert.equal(host.getSnapshot().workspace?.inFlight, undefined);
+  assert.equal(host.editWorkspace({ type: "idea", value: "仍可编辑" }), true);
+
+  host.dispose();
+});
+
+test("缺陷 B 回归：report/error 遇到 reauth-required 切回草稿页，check 超预算不卡在 checking", async () => {
+  let targetVersion = "v1";
+  let checkImpl = async () => ({ findings: [] });
+  let refineImpl = async () => { throw new ApiError("timeout", 503, false, "timeout"); };
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "敏感消息" }] }] } }],
+  ]);
+  const { host } = makeTicket09Harness(sessions, {
+    getDraftTarget: async () => ({
+      status: "ready",
+      target: { provider: "demo", model: "chat", bindingVersion: targetVersion },
+    }),
+    draftTurn: async () => makeDraftResult("正文"),
+    draftCheck: async (payload, signal) => checkImpl(payload, signal),
+    draftRefine: async (payload, signal) => refineImpl(payload, signal),
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, makeComposerEntry().entry);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "需求" });
+  await host.probeTarget();
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+
+  // report 视图下切目标触发撤回，再点检查必须切回 draft 并显示 reauthReview
+  assert.equal(await host.runDraftCheck(), true);
+  assert.equal(host.getSnapshot().view.kind, "report");
+  targetVersion = "v2";
+  await host.probeTarget();
+  assert.equal(await host.runDraftCheck(), false);
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+
+  // error 视图（failedOperation = "template"）下切目标后重试，必须切回 draft 并显示 reauthReview
+  assert.equal(await host.confirmBodyReauthorization(), true);
+  assert.equal(await host.runDraftRefine(), false);
+  assert.equal(host.getSnapshot().view.kind, "error");
+  assert.equal(host.getSnapshot().view.failedOperation, "template");
+  targetVersion = "v3";
+  await host.probeTarget();
+  assert.equal(await host.retryRoundTripFailure(), false);
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+
+  // runDraftCheck 在有效依据（basisValid=true）下返回超大报告触发 20 MiB 预算失败：不得卡在 checking/waiting
+  host.bindEntry("chat-clean", 2, makeComposerEntry().entry);
+  await host.startNewWorkspace({ chatId: "chat-clean", entryGeneration: 2, composerDraft: "需求" });
+  await host.probeTarget();
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  checkImpl = async () => ({
+    findings: [{ quote: "正文", issue: "x".repeat(21 * 1024 * 1024), suggestion: "修" }],
+  });
+  assert.equal(await host.runDraftCheck(), false);
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().view.waiting, false);
+  assert.equal(host.getSnapshot().errorKey, "ai.draft.pageBudgetExceeded");
+
+  host.dispose();
+});
+
+test("缺陷 D 回归：saving 期间切到新聊天发请求不卡死 activeRequest/inFlight", async () => {
+  const saveDeferred = Promise.withResolvers();
+  const host = createDraftWorkspaceHost({
+    getDraftTarget: async () => ({
+      status: "ready",
+      target: { provider: "demo", model: "chat", bindingVersion: "v1" },
+    }),
+    draftTurn: async () => makeDraftResult("草稿正文"),
+    draftRefine: async () => ({ title: "T", tags: ["tag"], summary: "S", body: "T body", suggestions: [] }),
+    searchDraft: async () => ({ status: "empty" }),
+    saveTemplateDeps: {
+      create: () => saveDeferred.promise,
+      update: async () => { throw new Error("unused"); },
+      seed: async () => {},
+      notify: () => {},
+    },
+    confirm: async () => true,
+    writeClipboard: async () => {},
+    closeManager: () => {},
+    subscribeManagerOpen: () => () => {},
+    isManagerOpen: () => false,
+  });
+
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, makeComposerEntry().entry);
+  await host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "需求 A" });
+  await host.probeTarget();
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  assert.equal(await host.runDraftRefine(), true);
+  const savePromise = host.saveDraftTemplate();
+  assert.equal(host.getSnapshot().view.saving, true);
+
+  // 切到聊天 B 启动草稿并发起 submitTurn：存库占用期间直接返回 false，不写 inFlight
+  host.bindEntry("chat-b", 2, makeComposerEntry().entry);
+  await host.startNewWorkspace({ chatId: "chat-b", entryGeneration: 2, composerDraft: "需求 B" });
+  await host.probeTarget();
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), false);
+  assert.equal(host.getSnapshot().workspace?.inFlight, undefined);
+  assert.equal(host.getSnapshot().view.waiting, false);
+
+  // 聊天 A 存库结束后，聊天 B 可正常出稿
+  saveDeferred.resolve({ kind: "cancelled" });
+  await savePromise;
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  assert.equal(host.getSnapshot().workspace?.body, "草稿正文");
+
+  host.dispose();
+});
