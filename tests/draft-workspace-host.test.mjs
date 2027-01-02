@@ -1028,7 +1028,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   // 检查成功进入 report；带入建议只预填反馈并回到 result
   assert.equal(await host.runDraftCheck(), true);
   assert.equal(host.getSnapshot().view.kind, "report");
-  assert.equal(host.getSnapshot().view.reportOwner, "draft-check");
+  assert.ok(host.getSnapshot().workspace.checked);
   const finding = host.getSnapshot().workspace.checked.report.findings[0];
   assert.equal(host.useCheckSuggestion(finding), true);
   assert.equal(host.getSnapshot().view.kind, "draft");
@@ -1046,7 +1046,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   // 进入模板增强并返回不丢起草会话
   assert.equal(await host.runDraftRefine(), true);
   assert.equal(host.getSnapshot().view.kind, "template");
-  assert.ok(host.getSnapshot().panel.template);
+  assert.ok(host.getSnapshot().template);
   host.backToDraft();
   assert.equal(host.getSnapshot().view.kind, "draft");
   assert.equal(host.getSnapshot().workspace.body, "初始正文");
@@ -1055,7 +1055,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   assert.equal(await host.runDraftRefine(), true);
   saveDeferred = Promise.withResolvers();
   const saving = host.saveDraftTemplate();
-  assert.equal(host.getSnapshot().panel.panel.phase, "saving");
+  assert.equal(host.getSnapshot().view.saving, true);
   host.hideWorkspace();
   assert.equal(host.getSnapshot().view.kind, "working");
   saveDeferred.resolve();
@@ -1072,6 +1072,18 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   assert.equal(await pendingCheck, false);
   assert.equal(host.getSnapshot().view.kind, "draft");
   assert.notEqual(host.getSnapshot().workspace.checked?.report.findings[0]?.issue, "迟到问题");
+
+  // 检查失败后 retryRoundTripFailure 精确重试检查（不退回模板增强）
+  checkDeferred = Promise.withResolvers();
+  const failedCheck = host.runDraftCheck();
+  checkDeferred.reject(new ApiError(503, "boom", "route"));
+  assert.equal(await failedCheck, false);
+  assert.equal(host.getSnapshot().view.kind, "error");
+  assert.equal(host.getSnapshot().view.failedOperation, "check");
+  assert.equal(host.getSnapshot().canRetryRoundTrip, true);
+  checkDeferred = undefined;
+  assert.equal(await host.retryRoundTripFailure(), true);
+  assert.equal(host.getSnapshot().view.kind, "report");
   host.dispose();
 });
 
@@ -1183,7 +1195,7 @@ test("10 React ref 写后未同步重渲染返回 unconfirmed 保稿而不误判
   host.setFillTarget("v");
   const outcome = host.requestApplyToComposer({ source: "draft", text: "待写入正文" });
   assert.equal(outcome.kind, "unconfirmed");
-  assert.equal(host.getSnapshot().panel.panel.fillTarget, null);
+  assert.equal(host.getSnapshot().fillTarget, null);
   assert.equal(writes.length, 1);
   assert.ok(host.getChatWorkspace("chat-ref"));
 
@@ -1546,7 +1558,7 @@ test("09 单条移除、切聊后旧预览失效及模型建议不进入 confirm
   host.dispose();
 });
 
-test("09 评审回归：预览期切换 receiver/重挂关闭预览并报错；重新确认不吞 reauthReview；check 在途撤回清 panel.request", async () => {
+test("09 评审回归：预览期切换 receiver/重挂关闭预览并报错；重新确认不吞 reauthReview；check 在途撤回释放等待态", async () => {
   const sessions = new Map([
     ["chat-a", {
       legacy: {
@@ -1600,11 +1612,15 @@ test("09 评审回归：预览期切换 receiver/重挂关闭预览并报错；�
   assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
   const verBefore = host.getSnapshot().workspace.auth.version;
   const inFlightCheck = host.runDraftCheck();
-  assert.equal(host.getSnapshot().panel.request?.trip?.operation, "check");
+  assert.equal(host.getSnapshot().view.kind, "working");
+  assert.equal(host.getSnapshot().view.busyKey, "ai.checking");
   assert.equal(host.revokeChatReferences(), true);
   assert.ok(host.getSnapshot().workspace.auth.version > verBefore);
   assert.equal(checkSignal.aborted, true);
-  assert.equal(host.getSnapshot().panel.request, null, "check 撤回后应清理 panel.request");
+  assert.equal(host.getSnapshot().view.kind, "draft");
+  assert.equal(host.getSnapshot().view.waiting, false);
+  assert.equal(host.getSnapshot().view.failedOperation, null);
+  assert.equal(host.getSnapshot().canRetryRoundTrip, false);
   assert.equal(host.getSnapshot().reauthReview.kind, "pending");
   resolveCheck({ findings: [] });
   assert.equal(await inFlightCheck, false);
@@ -1756,18 +1772,18 @@ test("审查回归 P2-3：probeTarget 非就绪/失败清空过期 reauthReview�
   assert.equal(await host.runDraftRefine(), true);
   saveDeferred = Promise.withResolvers();
   const savePromise = host.saveDraftTemplate();
-  assert.equal(host.getSnapshot().panel.panel.phase, "saving");
+  assert.equal(host.getSnapshot().view.saving, true);
 
   host.bindEntry("chat-b", 2, {
     readState: () => ({ draft: "B", draftRev: 1, phase: "idle" }),
     actions: { setDraft: () => {} },
   });
-  assert.equal(host.getSnapshot().panel.panel.phase, "closed");
+  assert.equal(host.getSnapshot().view.kind, "closed");
   assert.equal(host.getSnapshot().view.kind, "closed");
 
   saveDeferred.resolve({ kind: "cancelled" });
   await savePromise;
-  assert.equal(host.getSnapshot().panel.panel.phase, "closed");
+  assert.equal(host.getSnapshot().view.kind, "closed");
   assert.equal(host.getSnapshot().view.kind, "closed");
 
   host.dispose();

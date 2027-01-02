@@ -20,15 +20,7 @@ import type {
   PromptDraftSearchResult,
 } from "../../types.ts";
 import { aiErrorKey } from "./ai-flow.ts";
-import {
-  initialPanelState,
-  reducePanel,
-  selectPanelView,
-  type CopyFeedback,
-  type CopyTarget,
-  type PanelState,
-  type PanelView,
-} from "./ai-panel-session.ts";
+import type { TemplateSaveResult } from "./template-save.ts";
 import { createAIRequestLifecycle } from "./ai-request-lifecycle.ts";
 import { api, ApiError, type AiRefineResult } from "./api.ts";
 import { createFromCapture } from "./capture.ts";
@@ -96,7 +88,7 @@ import {
 import type { PromptEnhancerKey } from "./i18n.ts";
 import { hooks } from "./react-hooks.ts";
 import { seedRefinedDirection } from "./refined-direction.ts";
-import { createTemplateRefinement, deriveTemplateRefinement, type TemplateRefineEdit } from "./template-refine-session.ts";
+import { createTemplateRefinement, deriveTemplateRefinement, editTemplateRefinement, type TemplateRefineEdit, type TemplateRefineSession } from "./template-refine-session.ts";
 import { retryTemplateWriteBack, saveTemplate } from "./template-save.ts";
 import { closeManager, getSnapshot as getManagerSnapshot, subscribe as subscribeManager } from "./ui-state.ts";
 
@@ -185,11 +177,36 @@ export interface DraftWorkspaceHostDeps {
   setTimer?: (fn: () => void, ms: number) => () => void;
 }
 
+export type DraftCopyTarget = "result" | PromptCheckFinding;
+export type DraftCopyFeedback = { readonly target: DraftCopyTarget; readonly label?: "ai.copied" | "ai.copyFail" };
+export type DraftHostPhase =
+  | "closed"
+  | "draft"
+  | "drafting"
+  | "searching"
+  | "checking"
+  | "refining"
+  | "report"
+  | "template"
+  | "saving"
+  | "error";
+export type DraftHostViewKind = "closed" | "draft" | "working" | "report" | "template" | "error";
+
+export interface DraftHostView {
+  readonly kind: DraftHostViewKind;
+  readonly waiting: boolean;
+  readonly saving: boolean;
+  readonly busyKey: PromptEnhancerKey | null;
+  readonly failedOperation: "check" | "template" | null;
+}
+
 export interface DraftWorkspaceHostSnapshot {
   readonly instanceId: string | null;
-  readonly panel: PanelState;
-  readonly view: PanelView;
+  readonly view: DraftHostView;
   readonly workspace: DraftWorkspaceSession | null;
+  readonly template: TemplateRefineSession | null;
+  readonly save: TemplateSaveResult | undefined;
+  readonly fillTarget: string | null;
   readonly targetProbe: DraftTargetProbeState;
   readonly chatPreview: DraftChatPreviewState;
   readonly chatRevokedNotice: boolean;
@@ -197,7 +214,7 @@ export interface DraftWorkspaceHostSnapshot {
   readonly canRetry: boolean;
   readonly canRetryRoundTrip: boolean;
   readonly composerApply: DraftComposerApplyState;
-  readonly copyFeedback: CopyFeedback | null;
+  readonly copyFeedback: DraftCopyFeedback | null;
   readonly warnings: readonly ConstraintWarning[];
   readonly errorKey: PromptEnhancerKey | null;
   readonly elapsedSeconds: number;
@@ -301,7 +318,50 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   let boundEntryGeneration = 0;
   let boundEntry: DraftComposerEntry | undefined;
   let store: DraftWorkspaceStore = createDraftWorkspaceStore();
-  let panel: PanelState = initialPanelState();
+  let phase: DraftHostPhase = "closed";
+  let currentWorkspace: DraftWorkspaceSession | null = null;
+  let template: TemplateRefineSession | null = null;
+  let save: TemplateSaveResult | undefined;
+  let fillTarget: string | null = null;
+  let copyFeedback: DraftCopyFeedback | null = null;
+  let errorKey: PromptEnhancerKey | null = null;
+  let failedOperation: "check" | "template" | null = null;
+
+  function selectView(): DraftHostView {
+    const busyKey: PromptEnhancerKey | null =
+      phase === "drafting" ? "ai.draft.generating"
+      : phase === "searching" ? "ai.draft.searching"
+      : phase === "checking" ? "ai.checking"
+      : phase === "refining" ? "ai.refining"
+      : phase === "saving" ? "ai.saving"
+      : null;
+    const waiting = phase === "drafting" || phase === "searching" || phase === "checking" || phase === "refining";
+    const saving = phase === "saving";
+    const kind: DraftHostViewKind =
+      phase === "closed" ? "closed"
+      : phase === "error" ? "error"
+      : phase === "report" ? "report"
+      : phase === "template" ? "template"
+      : phase === "draft" || phase === "drafting" || phase === "searching" ? "draft"
+      : "working";
+    return {
+      kind,
+      waiting,
+      saving,
+      busyKey,
+      failedOperation: phase === "error" ? failedOperation : null,
+    };
+  }
+
+  function resetSubView(nextPhase: DraftHostPhase): void {
+    phase = nextPhase;
+    template = null;
+    save = undefined;
+    fillTarget = null;
+    copyFeedback = null;
+    errorKey = null;
+    failedOperation = null;
+  }
   let targetProbe: DraftTargetProbeState = { kind: "idle" };
   let chatPreview: DraftChatPreviewState = { kind: "closed" };
   let chatRevokedNotice = false;
@@ -335,7 +395,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   const offChatReader = chatReader.subscribe(() => {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!currentInstanceId || !ws || !isVisible() || chatPreview.kind === "closed") return;
     const live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
     if (live.kind === "unavailable") {
@@ -360,8 +420,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     ws?.result ? `${ws.sessionId}:${ws.result.generationId}` : undefined;
 
   function buildSnapshot(): DraftWorkspaceHostSnapshot {
-    const view = selectPanelView(panel);
-    const workspace = panel.draftWorkspace;
+    const view = selectView();
+    const workspace = currentWorkspace;
     const wk = warningKey(workspace);
     const canRetry = !!workspace
       && !view.waiting
@@ -376,12 +436,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       && !workspace.inFlight
       && targetProbe.kind === "ready"
       && !!workspace.auth.target
-      && view.failureRetry?.source === "draft";
+      && view.failedOperation !== null;
     return {
       instanceId: currentInstanceId,
-      panel,
       view,
       workspace,
+      template,
+      save,
+      fillTarget,
       targetProbe,
       chatPreview,
       chatRevokedNotice,
@@ -389,9 +451,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       canRetry,
       canRetryRoundTrip,
       composerApply,
-      copyFeedback: panel.panel.copy,
+      copyFeedback,
       warnings: wk ? (warningsByResult.get(wk) ?? []) : [],
-      errorKey: view.errorKey,
+      errorKey,
       elapsedSeconds,
     };
   }
@@ -418,7 +480,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function isVisible(): boolean {
-    return panel.panel.phase !== "closed" && panel.draftWorkspace !== null;
+    return phase !== "closed" && currentWorkspace !== null;
   }
 
   function cancelProbe(): void {
@@ -431,14 +493,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const res = putWorkspace(store, ws);
     if (!res.ok) {
       if (res.reason === "page-budget-exceeded") {
-        panel = reducePanel(panel, { type: "error", errorKey: "ai.draft.pageBudgetExceeded" });
+        errorKey = "ai.draft.pageBudgetExceeded";
         emit();
       }
       return false;
     }
     store = res.store;
-    if (opts.syncPanel !== false && panel.draftWorkspace?.sessionId === ws.sessionId) {
-      panel = reducePanel(panel, { type: "draftWorkspaceSync", workspace: ws });
+    if (opts.syncPanel !== false && currentWorkspace?.sessionId === ws.sessionId) {
+      currentWorkspace = ws;
     }
     return true;
   }
@@ -454,16 +516,17 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const token = activeRequest;
     activeRequest = undefined;
     if (token) {
-      const ws = panel.draftWorkspace;
+      const ws = currentWorkspace;
       if (ws && ws.sessionId === token.sessionId) {
         if (token.kind === "turn" && token.guard) {
           const cancelled = cancelDraftTurn(ws, token.guard.requestId);
           persistWorkspace(cancelled);
-          panel = reducePanel(panel, { type: "draftSettled" });
+          if (currentWorkspace) phase = "draft";
         } else if (token.kind === "check" || token.kind === "refine") {
-          panel = reducePanel(panel, { type: "requestCancel" });
-        } else {
-          panel = reducePanel(panel, { type: "draftSettled" });
+          failedOperation = null;
+          if (currentWorkspace) phase = "draft";
+        } else if (currentWorkspace) {
+          phase = "draft";
         }
       }
     }
@@ -475,7 +538,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   function hideWorkspaceInternal(opts: { restoreFocus?: boolean; forceDuringSave?: boolean } = {}): void {
     // D52: 存库和写回重试期间不伪装可取消或关闭。
-    if (!opts.forceDuringSave && panel.panel.phase === "saving") return;
+    if (!opts.forceDuringSave && phase === "saving") return;
     const hadVisible = isVisible();
     const focusCb = returnFocus;
     returnFocus = undefined;
@@ -484,7 +547,11 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     cancelProbe();
     cancelActiveRequest({ silent: true });
     if (hadVisible) {
-      panel = reducePanel(panel, { type: "draftWorkspaceHide" });
+      phase = "closed";
+      template = null;
+      save = undefined;
+      fillTarget = null;
+      failedOperation = null;
       emit();
     }
     if (opts.restoreFocus !== false && hadVisible && focusCb) {
@@ -509,12 +576,13 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function disposeInstance(instanceId: string): void {
-    const activeOwned = panel.draftWorkspace?.scope.instanceId === instanceId;
+    const activeOwned = currentWorkspace?.scope.instanceId === instanceId;
     if (activeOwned) {
       cancelProbe();
       cancelActiveRequest({ silent: true });
       returnFocus = undefined;
-      panel = initialPanelState();
+      currentWorkspace = null;
+      resetSubView("closed");
       targetProbe = { kind: "idle" };
     }
     for (const ws of Object.values(store.byKey)) {
@@ -580,7 +648,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     resetChatOverlayState();
     resetComposerApply();
     boundEntry = undefined;
-    if (isVisible() && panel.draftWorkspace?.scope.chatId === normalized) {
+    if (isVisible() && currentWorkspace?.scope.chatId === normalized) {
       hideWorkspaceInternal({ restoreFocus: false, forceDuringSave: true });
     }
     boundChatId = undefined;
@@ -589,7 +657,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
   function isRequestAlive(token: ActiveRequestToken): boolean {
     if (activeRequest !== token) return false;
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     return currentInstanceId === token.instanceId
       && isVisible()
       && ws !== null
@@ -599,7 +667,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function probeTarget(): Promise<void> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!currentInstanceId || !ws || !isVisible()) return;
     const instanceId = currentInstanceId;
     const sessionId = ws.sessionId;
@@ -614,7 +682,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       seq === probeSeq
       && currentInstanceId === instanceId
       && isVisible()
-      && panel.draftWorkspace?.sessionId === sessionId;
+      && currentWorkspace?.sessionId === sessionId;
 
     function applyTargetTransition(latest: DraftWorkspaceSession, next: DraftWorkspaceSession): boolean {
       const revokedChat = next !== latest && (
@@ -636,7 +704,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     try {
       const result = await deps.getDraftTarget(controller.signal);
       if (!stillCurrent()) return;
-      const latest = panel.draftWorkspace!;
+      const latest = currentWorkspace!;
       probeController = undefined;
       if (result.status === "ready") {
         const next = authorizeDraftTarget(latest, result.target);
@@ -658,7 +726,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     } catch (err) {
       if (!stillCurrent()) return;
       probeController = undefined;
-      const latest = panel.draftWorkspace!;
+      const latest = currentWorkspace!;
       const next = clearDraftTarget(latest);
       if (!applyTargetTransition(latest, next)) return;
       reauthReview = { kind: "idle" };
@@ -703,7 +771,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     );
     const saved = putWorkspace(store, session);
     if (!saved.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: "ai.draft.pageBudgetExceeded" });
+      errorKey = "ai.draft.pageBudgetExceeded";
       emit();
       return { ok: false, reason: "budget" };
     }
@@ -716,7 +784,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     store = saved.store;
     returnFocus = input.returnFocus;
     targetProbe = { kind: "idle" };
-    panel = reducePanel(panel, { type: "draftWorkspaceOpen", workspace: session });
+    currentWorkspace = session;
+    resetSubView("draft");
     chatReader.bind(instanceId, chatId);
     emit();
     void probeTarget();
@@ -743,7 +812,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (!persistWorkspace(rebound, { syncPanel: false })) return { ok: false, reason: "not-found" };
     returnFocus = input.returnFocus;
     targetProbe = { kind: "idle" };
-    panel = reducePanel(panel, { type: "draftWorkspaceOpen", workspace: rebound });
+    currentWorkspace = rebound;
+    resetSubView("draft");
     chatReader.bind(currentInstanceId, chatId);
     emit();
     void probeTarget();
@@ -751,7 +821,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function editWorkspace(edit: DraftWorkspaceEdit): void {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest?.kind === "turn" || ws.pendingOverwrite || ws.pendingUndoConfirm) return;
     const next = editDraftWorkspace(ws, edit);
     if (next === ws) return;
@@ -783,18 +853,21 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
     await requests.start({
       onStart: () => {
-        panel = reducePanel(panel, { type: "draftGenerating" });
+        phase = "drafting";
+        copyFeedback = null;
+        errorKey = null;
+        failedOperation = null;
         emit();
       },
       request: (signal) => deps.draftTurn(prepared.request, signal),
       onSuccess: (result) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         const committed = commitDraftTurn(latest, prepared.guard, result);
         if (!committed.ok) {
           const failed = failDraftTurn(latest, prepared.guard, committed.code);
           persistWorkspace(failed);
-          panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(committed.code) });
+          errorKey = draftErrorKey(committed.code);
           emit();
           return;
         }
@@ -805,23 +878,23 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         }
         committedOk = true;
         persistWorkspace(committed.session);
-        panel = reducePanel(panel, { type: "clearError" });
+        errorKey = null;
         emit();
       },
       onError: (err) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         const code = err instanceof ApiError && err.code ? err.code : "unknown";
         const failed = syncTargetFailure(err, failDraftTurn(latest, prepared.guard, code));
         persistWorkspace(failed);
-        panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(err) });
+        errorKey = draftErrorKey(err);
         emit();
       },
       onFinish: () => {
         if (activeRequest !== token) return;
         activeRequest = undefined;
         elapsedSeconds = 0;
-        panel = reducePanel(panel, { type: "draftSettled" });
+        if (currentWorkspace) phase = "draft";
         emit();
       },
       onCancel: () => {
@@ -832,7 +905,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function submitTurn(intent: DraftTurnIntent): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !isVisible() || activeRequest) return false;
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftTurn(ws, intent);
@@ -840,7 +913,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       if (prepared.code === "reauth-required") {
         reauthReview = { kind: "pending", pendingAction: { kind: "turn", intent } };
       }
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prepared.code) });
+      errorKey = draftErrorKey(prepared.code);
       emit();
       return false;
     }
@@ -848,12 +921,12 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function retryLastTurn(): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !isVisible() || activeRequest) return false;
     if (targetProbe.kind !== "ready" || !ws.auth.target) return false;
     const prepared = prepareDraftRetry(ws);
     if (!prepared.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prepared.code) });
+      errorKey = draftErrorKey(prepared.code);
       emit();
       return false;
     }
@@ -861,32 +934,32 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function confirmOverwrite(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || !ws.pendingOverwrite) return false;
     const next = confirmWorkspaceOverwrite(ws);
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
     reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function cancelOverwrite(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || !ws.pendingOverwrite) return false;
     const candidateGenId = ws.pendingOverwrite.candidate.generationId;
     const next = cancelWorkspaceOverwrite(ws);
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
     warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function abandonExplore(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || !ws.exploreGroup) return false;
     const candidateGenId = ws.pendingOverwrite?.from === "explore"
       ? ws.pendingOverwrite.candidate.generationId
@@ -895,51 +968,51 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
     if (candidateGenId) warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function viewOldDraft(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest) return false;
     const next = viewOldDraftSession(ws);
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function exitOldDraft(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest) return false;
     const next = exitOldDraftSession(ws);
     if (next === ws) return false;
     if (!persistWorkspace(next)) return false;
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function adoptOldDraft(): { ok: true } | { ok: false; code: "hard-conflict" | "no-draft" | "reauth-required" | "busy" } {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws) return { ok: false, code: "no-draft" };
     if (activeRequest) return { ok: false, code: "busy" };
     const result = adoptOldDraftSession(ws);
     if (!result.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(result.code) });
+      errorKey = draftErrorKey(result.code);
       emit();
       return result;
     }
     if (!persistWorkspace(result.session)) return { ok: false, code: "busy" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return { ok: true };
   }
 
   async function searchSources(queryOverride?: string): Promise<void> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible() || activeRequest) return;
     const query = (queryOverride ?? ws.query).trim();
     if (!query) return;
@@ -956,19 +1029,21 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
 
     await requests.start({
       onStart: () => {
-        panel = reducePanel(panel, { type: "draftSearching" });
+        phase = "searching";
+        errorKey = null;
+        failedOperation = null;
         emit();
       },
       request: (signal) => deps.searchDraft(query, signal),
       onSuccess: (search) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         persistWorkspace(editDraftWorkspace(latest, { type: "searched", search }));
         emit();
       },
       onError: () => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         persistWorkspace(editDraftWorkspace(latest, { type: "searched", search: { status: "failed" } }));
         emit();
       },
@@ -976,7 +1051,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         if (activeRequest !== token) return;
         activeRequest = undefined;
         elapsedSeconds = 0;
-        panel = reducePanel(panel, { type: "draftSettled" });
+        if (currentWorkspace) phase = "draft";
         emit();
       },
       onCancel: () => {},
@@ -1010,33 +1085,33 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function requestUndo(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || !ws.undo || ws.pendingOverwrite || ws.viewingOldDraft) return false;
     const next = requestWorkspaceUndo(ws);
     if (next === ws) return false;
     resetComposerApply();
     if (!persistWorkspace(next)) return false;
     reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function confirmUndo(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || !ws.undo) return false;
     const next = confirmWorkspaceUndo(ws);
     if (next === ws) return false;
     resetComposerApply();
     if (!persistWorkspace(next)) return false;
     reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   function cancelUndo(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !ws.pendingUndoConfirm) return false;
     const next = cancelWorkspaceUndo(ws);
     if (next === ws) return false;
@@ -1046,19 +1121,19 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function abandonRevise(): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || (!ws.pendingRevision && !ws.reviseGroup)) return false;
     const next = abandonReviseSession(ws);
     if (next === ws) return false;
     resetComposerApply();
     if (!persistWorkspace(next)) return false;
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
 
   async function runDraftCheck(): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible() || activeRequest || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
       return false;
     }
@@ -1068,7 +1143,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       if (prep.code === "reauth-required") {
         reauthReview = { kind: "pending", pendingAction: { kind: "check" } };
       }
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prep.code) });
+      errorKey = draftErrorKey(prep.code);
       emit();
       return false;
     }
@@ -1088,32 +1163,37 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     await requests.start({
       onStart: () => {
         resetComposerApply();
-        panel = reducePanel(panel, { type: "requestStart", mode: "check", source: "draft", snapshot: snapshot.body, keepVars: false });
+        resetSubView("checking");
         emit();
       },
       request: (signal) => (deps.draftCheck ?? api.draftCheck)(prep.request, signal),
       onSuccess: (report) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         if (latest.result?.generationId !== snapshot.generationId
           || latest.body !== snapshot.body
           || latest.auth.version !== snapshot.authVersion) {
-          panel = reducePanel(panel, { type: "backToDraft" });
+          resetSubView("draft");
           emit();
           return;
         }
         const next = recordDraftCheck(latest, snapshot, report);
         if (!persistWorkspace(next, { syncPanel: false })) return;
         ok = true;
-        panel = reducePanel(panel, { type: "draftWorkspaceChecked", workspace: next });
+        currentWorkspace = next;
+        phase = "report";
+        errorKey = null;
+        failedOperation = null;
         emit();
       },
       onError: (err) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         const synced = syncTargetFailure(err, latest);
         if (synced !== latest) persistWorkspace(synced);
-        panel = reducePanel(panel, { type: "requestFail", errorKey: draftErrorKey(err) });
+        phase = "error";
+        failedOperation = "check";
+        errorKey = draftErrorKey(err);
         emit();
       },
       onFinish: () => {
@@ -1128,7 +1208,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function runDraftRefine(): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible() || activeRequest || ws.pendingOverwrite || ws.pendingUndoConfirm || ws.viewingOldDraft) {
       return false;
     }
@@ -1138,7 +1218,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       if (prep.code === "reauth-required") {
         reauthReview = { kind: "pending", pendingAction: { kind: "refine" } };
       }
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(prep.code) });
+      errorKey = draftErrorKey(prep.code);
       emit();
       return false;
     }
@@ -1159,28 +1239,34 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     await requests.start({
       onStart: () => {
         resetComposerApply();
-        panel = reducePanel(panel, { type: "requestStart", mode: "template", source: "draft", snapshot: original, keepVars: false });
+        resetSubView("refining");
         emit();
       },
       request: (signal) => (deps.draftRefine ?? api.draftRefine)(prep.request, signal),
       onSuccess: (result) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         if (latest.auth.version !== authVersion) {
-          panel = reducePanel(panel, { type: "backToDraft" });
+          resetSubView("draft");
           emit();
           return;
         }
         ok = true;
-        panel = reducePanel(panel, { type: "templateCreated", session: createTemplateRefinement(original, result) });
+        phase = "template";
+        template = createTemplateRefinement(original, result);
+        save = undefined;
+        errorKey = null;
+        failedOperation = null;
         emit();
       },
       onError: (err) => {
         if (!isRequestAlive(token)) return;
-        const latest = panel.draftWorkspace!;
+        const latest = currentWorkspace!;
         const synced = syncTargetFailure(err, latest);
         if (synced !== latest) persistWorkspace(synced);
-        panel = reducePanel(panel, { type: "requestFail", errorKey: draftErrorKey(err) });
+        phase = "error";
+        failedOperation = "template";
+        errorKey = draftErrorKey(err);
         emit();
       },
       onFinish: () => {
@@ -1195,50 +1281,50 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function retryRoundTripFailure(): Promise<boolean> {
-    const view = selectPanelView(panel);
-    const retry = view.failureRetry;
-    if (!retry || retry.source !== "draft" || activeRequest) return false;
-    return retry.operation === "check" ? runDraftCheck() : runDraftRefine();
+    if (phase !== "error" || !failedOperation || activeRequest) return false;
+    return failedOperation === "check" ? runDraftCheck() : runDraftRefine();
   }
 
   function openExistingReport(): boolean {
-    const ws = panel.draftWorkspace;
-    if (!ws?.checked || activeRequest || panel.panel.phase === "saving") return false;
+    const ws = currentWorkspace;
+    if (!ws?.checked || activeRequest || phase === "saving") return false;
     resetComposerApply();
-    panel = reducePanel(panel, { type: "draftReport" });
+    phase = "report";
+    errorKey = null;
+    failedOperation = null;
     emit();
     return true;
   }
 
   function useCheckSuggestion(finding: PromptCheckFinding): boolean {
-    const ws = panel.draftWorkspace;
-    if (!ws || activeRequest || panel.panel.phase === "saving") return false;
+    const ws = currentWorkspace;
+    if (!ws || activeRequest || phase === "saving") return false;
     if (!canApplyWorkspaceCheckSuggestion(ws, finding)) return false;
     const next = applyWorkspaceCheckSuggestion(ws, finding);
     if (next === ws || !persistWorkspace(next)) return false;
     resetComposerApply();
-    panel = reducePanel(panel, { type: "backToDraft" });
+    resetSubView("draft");
     emit();
     return true;
   }
 
   function editTemplate(edit: TemplateRefineEdit): void {
-    if (!panel.template || panel.panel.phase === "saving") return;
+    if (!template || phase === "saving") return;
     resetComposerApply();
-    panel = reducePanel(panel, { type: "templateEdited", edit });
+    template = editTemplateRefinement(template, edit);
     emit();
   }
 
   function setFillTarget(value: string | null): void {
-    if (panel.panel.phase === "saving") return;
-    panel = reducePanel(panel, { type: "fillTarget", value });
+    if (phase === "saving") return;
+    fillTarget = value;
     emit();
   }
 
   function backToDraft(): void {
-    if (activeRequest || panel.panel.phase === "saving") return;
+    if (activeRequest || phase === "saving") return;
     resetComposerApply();
-    panel = reducePanel(panel, { type: "backToDraft" });
+    resetSubView("draft");
     emit();
   }
 
@@ -1255,14 +1341,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       isAlive: () => (isCallerAlive?.() ?? true)
         && currentInstanceId === instanceId
         && isVisible()
-        && panel.panel.phase === "saving"
-        && panel.draftWorkspace?.sessionId === sessionId,
+        && phase === "saving"
+        && currentWorkspace?.sessionId === sessionId,
     };
   }
 
   async function saveDraftTemplate(): Promise<void> {
-    const ws = panel.draftWorkspace;
-    const templateSession = panel.template;
+    const ws = currentWorkspace;
+    const templateSession = template;
     if (!ws || !currentInstanceId || !templateSession || activeRequest) return;
     const finalTemplate = deriveTemplateRefinement(templateSession);
     if (!finalTemplate.canUse) return;
@@ -1270,7 +1356,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const sessionId = ws.sessionId;
     const saveDeps = buildSaveDeps(instanceId, sessionId);
     await requests.runSave(async () => {
-      panel = reducePanel(panel, { type: "saveStart" });
+      phase = "saving";
+      save = undefined;
       emit();
       const result = await saveTemplate({
         original: templateSession.original,
@@ -1278,31 +1365,34 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         body: finalTemplate.body,
         variables: finalTemplate.variables,
       }, saveDeps);
-      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId || panel.panel.phase !== "saving") return;
-      panel = reducePanel(panel, { type: "saveSettled", result: result.kind === "cancelled" ? undefined : result });
+      if (!result || currentInstanceId !== instanceId || currentWorkspace?.sessionId !== sessionId || phase !== "saving") return;
+      phase = "template";
+      save = result.kind === "cancelled" ? undefined : result;
       emit();
     });
   }
 
   async function retryDraftTemplateWriteBack(): Promise<void> {
-    const ws = panel.draftWorkspace;
-    if (!ws || !currentInstanceId || panel.save?.kind !== "writeBackFailed" || activeRequest) return;
+    const ws = currentWorkspace;
+    if (!ws || !currentInstanceId || save?.kind !== "writeBackFailed" || activeRequest) return;
     const instanceId = currentInstanceId;
     const sessionId = ws.sessionId;
-    const pending = panel.save.pending;
+    const pending = save.pending;
     const saveDeps = buildSaveDeps(instanceId, sessionId);
     await requests.runSave(async () => {
-      panel = reducePanel(panel, { type: "saveStart" });
+      phase = "saving";
+      save = undefined;
       emit();
       const result = await retryTemplateWriteBack(pending, saveDeps);
-      if (!result || currentInstanceId !== instanceId || panel.draftWorkspace?.sessionId !== sessionId || panel.panel.phase !== "saving") return;
-      panel = reducePanel(panel, { type: "saveSettled", result });
+      if (!result || currentInstanceId !== instanceId || currentWorkspace?.sessionId !== sessionId || phase !== "saving") return;
+      phase = "template";
+      save = result;
       emit();
     });
   }
 
   function captureChatPreview(): DraftChatPreviewState {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible()) return { kind: "closed" };
     let live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
     if (live.kind === "unavailable" && ws.scope.instanceId === currentInstanceId && ws.scope.chatId === boundChatId) {
@@ -1399,22 +1489,19 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const persisted = persistWorkspace(revoked.session);
     if (hadActive || revoked.shouldAbortInFlight) {
       requests.invalidate();
-      if (prevKind === "check" || prevKind === "refine") {
-        panel = { ...reducePanel(panel, { type: "requestCancel" }), request: null };
-      } else {
-        panel = reducePanel(panel, { type: "draftSettled" });
-      }
+      if (prevKind === "check" || prevKind === "refine") failedOperation = null;
+      if (currentWorkspace) phase = "draft";
     }
     return persisted;
   }
 
   function confirmChatPreview(): { readonly ok: true } | { readonly ok: false; readonly code: "invalid-input" | "input-limit" | "not-configured" | "target-stale" } {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible() || chatPreview.kind !== "ready") {
       return { ok: false, code: "invalid-input" };
     }
     if (targetProbe.kind !== "ready" || !ws.auth.target) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("not-configured") });
+      errorKey = draftErrorKey("not-configured");
       emit();
       return { ok: false, code: "not-configured" };
     }
@@ -1424,19 +1511,19 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       || chatPreview.authVersion !== ws.auth.version
       || !sameTarget(chatPreview.target, ws.auth.target)) {
       chatPreview = { kind: "closed" };
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("target-stale") });
+      errorKey = draftErrorKey("target-stale");
       emit();
       return { ok: false, code: "target-stale" };
     }
     const chosen = new Set(chatPreview.selectedIds);
     const selected = chatPreview.items.filter((item) => chosen.has(item.fragmentId));
     if (selected.length === 0) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("invalid-input") });
+      errorKey = draftErrorKey("invalid-input");
       emit();
       return { ok: false, code: "invalid-input" };
     }
     if (selected.some((item) => item.exceedsLimit)) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey("input-limit") });
+      errorKey = draftErrorKey("input-limit");
       emit();
       return { ok: false, code: "input-limit" };
     }
@@ -1451,14 +1538,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       fragments: selected.map((item) => ({ id: item.fragmentId, role: item.role, text: item.text })),
     });
     if (!authRes.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(authRes.code) });
+      errorKey = draftErrorKey(authRes.code);
       emit();
       return authRes;
     }
     // Validate budget fit before revoking old references or aborting in-flight.
     const nextStore = putWorkspace(store, authRes.session);
     if (!nextStore.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: "ai.draft.pageBudgetExceeded" });
+      errorKey = "ai.draft.pageBudgetExceeded";
       emit();
       return { ok: false, code: "input-limit" };
     }
@@ -1466,17 +1553,17 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       settleRevokedSession(revoked);
     }
     store = nextStore.store;
-    panel = reducePanel(panel, { type: "draftWorkspaceSync", workspace: authRes.session });
+    currentWorkspace = authRes.session;
     chatPreview = { kind: "closed" };
     chatRevokedNotice = false;
     reauthReview = needsBodyReauthorization(authRes.session) ? { kind: "pending" } : { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return { ok: true };
   }
 
   function revokeChatReferences(removeSourceIds?: readonly string[]): boolean {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws) return false;
     const revoked = revokeDraftAuthorization(
       ws,
@@ -1487,7 +1574,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     chatPreview = { kind: "closed" };
     chatRevokedNotice = true;
     reauthReview = needsBodyReauthorization(revoked.session) ? { kind: "pending" } : { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     return true;
   }
@@ -1510,20 +1597,20 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function confirmBodyReauthorization(opts: { executePending?: boolean } = {}): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws || activeRequest || targetProbe.kind !== "ready" || !ws.auth.target || !ws.body.trim()) {
       return false;
     }
     const res = reauthorizeDraftBody(ws, ws.body, ws.auth.target);
     if (!res.ok) {
-      panel = reducePanel(panel, { type: "error", errorKey: draftErrorKey(res.code) });
+      errorKey = draftErrorKey(res.code);
       emit();
       return false;
     }
     const pending = reauthReview.kind === "pending" ? reauthReview.pendingAction : undefined;
     if (!persistWorkspace(res.session)) return false;
     reauthReview = { kind: "idle" };
-    panel = reducePanel(panel, { type: "clearError" });
+    errorKey = null;
     emit();
     if (opts.executePending && pending) {
       if (pending.kind === "turn") return submitTurn(pending.intent);
@@ -1534,8 +1621,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   function clearFillTargetForBanner(): void {
-    if (panel.panel.fillTarget !== null) {
-      panel = reducePanel(panel, { type: "fillTarget", value: null });
+    if (fillTarget !== null) {
+      fillTarget = null;
     }
   }
 
@@ -1545,8 +1632,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     filledVariables?: readonly string[];
     approval?: DraftComposerApproval;
   }): DraftApplyResult {
-    const ws = panel.draftWorkspace;
-    if (!ws || !currentInstanceId || !isVisible() || activeRequest || panel.panel.phase === "saving"
+    const ws = currentWorkspace;
+    if (!ws || !currentInstanceId || !isVisible() || activeRequest || phase === "saving"
       || ws.viewingOldDraft || ws.pendingOverwrite || ws.pendingUndoConfirm) {
       return { kind: "ignored" };
     }
@@ -1628,14 +1715,14 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     emit();
   }
 
-  async function copyText(text: string, target: CopyTarget = "result"): Promise<void> {
-    const ws = panel.draftWorkspace;
+  async function copyText(text: string, target: DraftCopyTarget = "result"): Promise<void> {
+    const ws = currentWorkspace;
     if (!ws || !text.trim()) return;
     const sessionId = ws.sessionId;
-    const pending: CopyFeedback = { target };
+    const pending: DraftCopyFeedback = { target };
     cancelCopyTimer?.();
     cancelCopyTimer = undefined;
-    panel = reducePanel(panel, { type: "copy", feedback: pending });
+    copyFeedback = pending;
     emit();
 
     let label: "ai.copied" | "ai.copyFail" = "ai.copied";
@@ -1644,21 +1731,21 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     } catch {
       label = "ai.copyFail";
     }
-    if (panel.draftWorkspace?.sessionId !== sessionId) return;
-    panel = reducePanel(panel, { type: "copySettled", pending, label });
-    const settled = panel.panel.copy;
+    if (currentWorkspace?.sessionId !== sessionId || copyFeedback !== pending) return;
+    const settled: DraftCopyFeedback = { target: pending.target, label };
+    copyFeedback = settled;
     emit();
-    if (label === "ai.copied" && settled) {
+    if (label === "ai.copied") {
       cancelCopyTimer = setTimer(() => {
-        if (panel.panel.copy !== settled) return;
-        panel = reducePanel(panel, { type: "copyExpired", pending: settled });
+        if (copyFeedback !== settled) return;
+        copyFeedback = null;
         emit();
       }, COPIED_MS);
     }
   }
 
   async function copyBody(): Promise<void> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws) return;
     const text = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
     await copyText(text, "result");
@@ -1669,13 +1756,13 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   }
 
   async function copyTemplateBody(): Promise<void> {
-    if (!panel.template) return;
-    const finalTemplate = deriveTemplateRefinement(panel.template);
+    if (!template) return;
+    const finalTemplate = deriveTemplateRefinement(template);
     await copyText(finalTemplate.body, "result");
   }
 
   async function abandonCurrentWorkspace(opts: { confirm?: boolean } = {}): Promise<boolean> {
-    const ws = panel.draftWorkspace;
+    const ws = currentWorkspace;
     if (!ws) return false;
     const { instanceId, chatId, entryGeneration } = ws.scope;
     const sessionId = ws.sessionId;
@@ -1688,7 +1775,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         cancelLabel: "manager.confirm.cancel",
       });
       if (!approved) return false;
-      if (panel.draftWorkspace?.sessionId !== sessionId || currentInstanceId !== instanceId || boundEntryGeneration !== entryGeneration) {
+      if (currentWorkspace?.sessionId !== sessionId || currentInstanceId !== instanceId || boundEntryGeneration !== entryGeneration) {
         return false;
       }
     }
@@ -1701,8 +1788,8 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     const focusCb = returnFocus;
     returnFocus = undefined;
     targetProbe = { kind: "idle" };
-    panel = reducePanel(panel, { type: "draftWorkspaceClear" });
-    panel = reducePanel(panel, { type: "draftWorkspaceHide" });
+    currentWorkspace = null;
+    resetSubView("closed");
     emit();
     focusCb?.();
     return true;

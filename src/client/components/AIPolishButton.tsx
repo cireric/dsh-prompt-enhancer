@@ -25,7 +25,6 @@ import {
 } from "../utils/composer-application.ts";
 import { aiErrorKey, keepVariablesFor, missingVariables } from "../utils/ai-flow.ts";
 import { createAIRequestLifecycle } from "../utils/ai-request-lifecycle.ts";
-import { recheckRoundTrip, type RoundTripSource } from "../utils/ai-round-trip.ts";
 import { showsLabel } from "../utils/icon-only.ts";
 import { TemplateVariablesDialog } from "./TemplateVariablesDialog.tsx";
 import { api } from "../utils/api.ts";
@@ -186,8 +185,7 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
     return () => window.clearTimeout(id);
   }, [copyFeedback]);
 
-  const run = (mode: OptimizeMode, source: RoundTripSource): void => {
-    if (source !== "composer") return;
+  const run = (mode: OptimizeMode): void => {
     const snapshot = draft;
     if (!snapshot.trim()) return;
     const check = mode === "check" ? startCheck({ draft: snapshot, draftRev }) : undefined;
@@ -195,7 +193,7 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
     const keepVariables = keepVariablesFor(snapshot);
     const callbacks = {
       onStart: () => dispatch({
-        type: "requestStart", mode, source, snapshot, keepVars: keepVariables,
+        type: "requestStart", mode, snapshot, keepVars: keepVariables,
         check: check ? { session: check, owner: inputActions } : undefined,
       }),
       onError: (err: unknown) => {
@@ -373,12 +371,9 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
   const showCheckReport = view.showCheckReport;
   const showCheckRevision = view.showCheckRevision;
   const showMenu = view.showMenu;
-  const reportOwner = view.reportOwner;
-  const failureRetry = view.failureRetry;
   const checkStale = !!reportedCheck && needsInsertionConfirmation("overwrite", reportedCheck.baseline, input);
-  const recheckTrip = recheckRoundTrip(reportOwner);
-  const checkAgain = recheckTrip && recheckTrip.source === "composer" && canCheckAgain(checkStale, draft)
-    ? () => run("check", "composer")
+  const checkAgain = reportedCheck && canCheckAgain(checkStale, draft)
+    ? () => run("check")
     : undefined;
   const dialogLabel = t(view.dialogLabelKey);
   const excerpt = chatDraft ? draftExcerpt(chatDraft, 20) : "";
@@ -434,9 +429,9 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
               {showMenu && (
                 <>
                   <div style={MENU_ACTIONS}>
-                    <button type="button" style={empty ? DISABLED_MODE : PRIMARY_MODE} disabled={empty} onClick={() => run("polish", "composer")}>{t("ai.lightPolish")}</button>
-                    <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("check", "composer")}>{t("ai.check")}</button>
-                    <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("template", "composer")}>{t("ai.refine")}</button>
+                    <button type="button" style={empty ? DISABLED_MODE : PRIMARY_MODE} disabled={empty} onClick={() => run("polish")}>{t("ai.lightPolish")}</button>
+                    <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("check")}>{t("ai.check")}</button>
+                    <button type="button" style={empty ? DISABLED_MODE : MENU_BUTTON} disabled={empty} onClick={() => run("template")}>{t("ai.refine")}</button>
                     {!hasChatIdentity ? (
                       <button type="button" style={DISABLED_MODE} disabled>{t("ai.draft.title")}</button>
                     ) : chatDraft ? (
@@ -466,14 +461,7 @@ export function AIPolishButton({ t, sessionId, useInput, inputActions }: AIPolis
                 </div>
               )}
               {view.kind === "error" && (
-                <>
-                  <span role="alert" style={MUTED}>{t(errorKey ?? "ai.fail")}</span>
-                  {failureRetry && (
-                    <div style={ACTIONS}>
-                      <button type="button" style={PRIMARY} onClick={() => run(failureRetry.operation, failureRetry.source)}>{t("ai.retry")}</button>
-                    </div>
-                  )}
-                </>
+                <span role="alert" style={MUTED}>{t(errorKey ?? "ai.fail")}</span>
               )}
               {reportedCheck && (
                 <PromptCheckReport t={t} report={reportedCheck.report} stale={checkStale} onCheckAgain={checkAgain}

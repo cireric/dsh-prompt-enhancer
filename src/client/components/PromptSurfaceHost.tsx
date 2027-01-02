@@ -177,7 +177,7 @@ export function PromptSurfaceHost({ t }: PromptSurfaceHostProps): React.ReactEle
       onPointerDownCapture={(ev) => {
         if (ev.target !== ev.currentTarget) return;
         if (open) closeManager();
-        else if (showDraftWorkspace && draftHost.panel.panel.phase !== "saving") hideDraftWorkspace();
+        else if (showDraftWorkspace && !draftHost.view.saving) hideDraftWorkspace();
       }}
     >
       {open && <PromptManagerModal t={t} panel={panel} panelValue={panelValue} onPanelValue={setPanelValue} />}

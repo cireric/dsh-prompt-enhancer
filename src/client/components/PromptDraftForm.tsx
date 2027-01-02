@@ -246,14 +246,14 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
   if (!ws) return null;
 
   const busy = snapshot.view.waiting;
-  const saving = snapshot.panel.panel.phase === "saving";
+  const saving = snapshot.view.saving;
   const viewKind = snapshot.view.kind;
   const busyKey = snapshot.view.busyKey;
   const hasOverwrite = ws.pendingOverwrite !== undefined;
   const hasUndoConfirm = ws.pendingUndoConfirm === true;
-  const templateSession = snapshot.panel.template;
+  const templateSession = snapshot.template;
   const finalTemplate = templateSession ? deriveTemplateRefinement(templateSession) : null;
-  const fillTarget = snapshot.panel.panel.fillTarget;
+  const fillTarget = snapshot.fillTarget;
   const canStartSmart = canSubmitDraftTurn(snapshot, { action: "start", mode: "smart" });
   const canStartDirect = canSubmitDraftTurn(snapshot, { action: "start", mode: "direct" });
   const canAnswerSmart = canSubmitDraftTurn(snapshot, { action: "answer", mode: "smart" });
@@ -269,7 +269,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
   const stepTitle: PromptEnhancerKey =
     viewKind === "report" ? "ai.checkReport"
     : viewKind === "template" ? "ai.refined"
-    : viewKind === "error" ? snapshot.view.headerKey
+    : viewKind === "error" ? (snapshot.view.failedOperation === "check" ? "ai.check" : "ai.refine")
     : saving ? "ai.saving"
     : ws.step === "questions" ? "ai.draft.stepQuestions"
     : ws.step === "checkpoint" ? "ai.draft.stepCheckpoint"
@@ -609,7 +609,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
               t={t}
               session={templateSession}
               final={finalTemplate}
-              saveResult={snapshot.panel.save}
+              saveResult={snapshot.save}
               draftChanged={false}
               copyLabel={copyLabel}
               applyLabel={finalTemplate.names.length > 0 ? "ai.tryTemplate" : "ai.apply"}

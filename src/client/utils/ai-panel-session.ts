@@ -1,14 +1,13 @@
 /**
- * 面板会话（panel session）：AI 面板的相位、转移、重置与视图。
+ * 面板会话（panel session）：Composer AI 面板的相位、转移、重置与视图。
  *
  * 一个 interface：`reducePanel(state, intent)` → 新 state；`selectPanelView(state)` → 唯一视图。
  * 不触达 React、fetch、DOM，也不认识宿主对象（owner 只作不透明 token 比较）。
+ * 独立的起草工作区由 `draft-workspace-host.ts` 自持极简子视图状态（D71）。
  *
  * 设计约束：
- * - **状态按生命周期切片**（request / result / check / draft / template / save），转移只操作切片；
- *   关闭、新请求、返回起草各自清自己该清的，不再手抄三份字段清单。
- * - **视图是联合类型**：`report` / `revision` / `draft` / `template` 各自带自己的数据，
- *   不再用 `revisedCheck` 这类压缩字符串再由组件二次判断。
+ * - **状态按生命周期切片**（request / result / check / template / save），转移只操作切片。
+ * - **视图是联合类型**：`report` / `revision` / `template` / `done` / `error` 各自带自己的数据。
  * - **异步命令留在组件**：本模块只处理「已经开始 / 成功 / 失败 / 取消」这些事实。
  */
 import type { PromptEnhancerKey } from "./i18n.ts";
@@ -16,17 +15,9 @@ import {
   editCheckSession, type CheckEdit, type CheckSession,
 } from "./check-revision.ts";
 import {
-  projectDraftWorkspaceView,
-  type DraftWorkspaceSession, type DraftWorkspaceView,
-} from "./draft-session.ts";
-import {
   editTemplateRefinement, type TemplateRefineEdit, type TemplateRefineSession,
 } from "./template-refine-session.ts";
 import type { TemplateSaveResult } from "./template-save.ts";
-import {
-  retryRoundTrip, roundTripOutcome,
-  type RoundTrip, type RoundTripActions, type RoundTripSource,
-} from "./ai-round-trip.ts";
 import type { PromptCheckFinding } from "../../types.ts";
 
 export type OptimizeMode = "polish" | "check" | "template";
@@ -41,10 +32,6 @@ export type PanelPhase =
   | "checking"
   | "refining"
   | "check"
-  | "draft"
-  | "drafting"
-  | "searching"
-  | "draftReport"
   | "refined"
   | "saving"
   | "done"
@@ -59,14 +46,12 @@ export interface PanelState {
   };
   /** 一次 AI 请求的发起事实；关闭或重新发起时整片替换。 */
   readonly request: {
-    readonly trip: RoundTrip | null;
     readonly original: string;
     readonly keepVars: boolean;
     readonly errorKey: PromptEnhancerKey | null;
   } | null;
   readonly result: { readonly polished: string; readonly showOriginal: boolean } | null;
   readonly check: { readonly session: CheckSession; readonly owner: unknown } | null;
-  readonly draftWorkspace: DraftWorkspaceSession | null;
   readonly template: TemplateRefineSession | null;
   readonly save: TemplateSaveResult | undefined;
 }
@@ -74,11 +59,9 @@ export interface PanelState {
 export type PanelIntent =
   | { readonly type: "open" }
   | { readonly type: "close" }
-  | { readonly type: "backToMenu" }
   | {
       readonly type: "requestStart";
       readonly mode: OptimizeMode;
-      readonly source: RoundTripSource;
       readonly snapshot: string;
       readonly keepVars: boolean;
       readonly check?: { readonly session: CheckSession; readonly owner: unknown };
@@ -92,17 +75,6 @@ export type PanelIntent =
   | { readonly type: "checkEdited"; readonly edit: CheckEdit }
   | { readonly type: "templateCreated"; readonly session: TemplateRefineSession }
   | { readonly type: "templateEdited"; readonly edit: TemplateRefineEdit }
-  | { readonly type: "draftReport" }
-  | { readonly type: "draftGenerating" }
-  | { readonly type: "draftSearching" }
-  | { readonly type: "draftSettled" }
-  | { readonly type: "draftWorkspaceOpen"; readonly workspace: DraftWorkspaceSession }
-  | { readonly type: "draftWorkspaceSync"; readonly workspace: DraftWorkspaceSession }
-  | { readonly type: "draftWorkspaceChecked"; readonly workspace: DraftWorkspaceSession }
-  | { readonly type: "draftWorkspaceHide" }
-  | { readonly type: "draftWorkspaceReopen" }
-  | { readonly type: "draftWorkspaceSwitch"; readonly workspace: DraftWorkspaceSession | null }
-  | { readonly type: "draftWorkspaceClear" }
   | { readonly type: "saveStart" }
   | { readonly type: "saveSettled"; readonly result: TemplateSaveResult | undefined }
   | { readonly type: "showOriginal"; readonly value: boolean }
@@ -112,8 +84,7 @@ export type PanelIntent =
   | { readonly type: "fillTarget"; readonly value: string | null }
   | { readonly type: "draftChanged"; readonly value: boolean }
   | { readonly type: "error"; readonly errorKey: PromptEnhancerKey }
-  | { readonly type: "clearError" }
-  | { readonly type: "backToDraft" };
+  | { readonly type: "clearError" };
 
 export function initialPanelState(): PanelState {
   return {
@@ -121,7 +92,6 @@ export function initialPanelState(): PanelState {
     request: null,
     result: null,
     check: null,
-    draftWorkspace: null,
     template: null,
     save: undefined,
   };
@@ -148,38 +118,30 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
     case "close":
       return initialPanelState();
 
-    case "backToMenu":
-      return withPhase(state, "menu");
-
-    case "requestStart": {
-      const trip = intent.mode === "polish" ? null : { source: intent.source, operation: intent.mode };
+    case "requestStart":
       return {
         panel: { phase: intent.mode === "polish" ? "polishing" : intent.mode === "check" ? "checking" : "refining", copy: null, fillTarget: null, draftChanged: false },
-        request: { trip, original: intent.mode === "polish" ? intent.snapshot : "", keepVars: intent.keepVars, errorKey: null },
+        request: { original: intent.mode === "polish" ? intent.snapshot : "", keepVars: intent.keepVars, errorKey: null },
         result: null,
         check: intent.check ?? null,
-        draftWorkspace: state.draftWorkspace,
         template: null,
         save: undefined,
       };
-    }
 
     case "requestFail":
       return {
         ...state,
         panel: { ...state.panel, phase: "error" },
-        request: { ...(state.request ?? { trip: null, original: "", keepVars: false }), errorKey: intent.errorKey },
+        request: { ...(state.request ?? { original: "", keepVars: false }), errorKey: intent.errorKey },
         check: null,
       };
 
-    case "requestCancel": {
-      const destination = state.request?.trip ? roundTripOutcome(state.request.trip, "cancel").destination : "menu";
+    case "requestCancel":
       return {
         ...state,
-        panel: { ...state.panel, phase: destination === "draft" ? "draft" : "menu" },
+        panel: { ...state.panel, phase: "menu" },
         check: null,
       };
-    }
 
     case "polishDone":
       return {
@@ -214,79 +176,6 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
         ? { ...state, template: editTemplateRefinement(state.template, intent.edit) }
         : state;
 
-    case "draftReport":
-      return state.draftWorkspace?.checked
-        ? withPhase(state, "draftReport")
-        : state;
-
-    case "draftGenerating":
-      return {
-        ...withPhase(state, "drafting"),
-        panel: { ...state.panel, phase: "drafting", copy: null },
-        request: state.request ? { ...state.request, errorKey: null } : null,
-      };
-
-    case "draftSearching":
-      return {
-        ...withPhase(state, "searching"),
-        request: state.request ? { ...state.request, errorKey: null } : null,
-      };
-
-    case "draftSettled":
-      return state.draftWorkspace ? withPhase(state, "draft") : state;
-
-    case "draftWorkspaceOpen":
-      return {
-        ...state,
-        panel: { phase: "draft", copy: null, fillTarget: null, draftChanged: false },
-        request: null,
-        result: null,
-        check: null,
-        draftWorkspace: intent.workspace,
-        template: null,
-        save: undefined,
-      };
-
-    case "draftWorkspaceSync":
-      return { ...state, draftWorkspace: intent.workspace };
-
-    case "draftWorkspaceChecked":
-      return {
-        ...withPhase(state, "draftReport"),
-        request: state.request ? { ...state.request, errorKey: null } : null,
-        draftWorkspace: intent.workspace,
-      };
-
-    case "draftWorkspaceHide":
-      return {
-        ...state,
-        panel: { ...state.panel, phase: "closed", fillTarget: null, draftChanged: false },
-        template: null,
-        save: undefined,
-      };
-
-    case "draftWorkspaceReopen":
-      return state.draftWorkspace ? withPhase(state, "draft") : state;
-
-    case "draftWorkspaceSwitch":
-      return {
-        ...state,
-        panel: { phase: intent.workspace ? "draft" : "menu", copy: null, fillTarget: null, draftChanged: false },
-        request: null,
-        result: null,
-        check: null,
-        draftWorkspace: intent.workspace,
-        template: null,
-        save: undefined,
-      };
-
-    case "draftWorkspaceClear":
-      return {
-        ...withPhase(state, "menu"),
-        request: state.request ? { ...state.request, errorKey: null } : null,
-        draftWorkspace: null,
-      };
-
     case "saveStart":
       return { ...withPhase(state, "saving"), save: undefined };
 
@@ -319,26 +208,17 @@ export function reducePanel(state: PanelState, intent: PanelIntent): PanelState 
       // 局部错误留在所属视图；只有 requestFail 切到独立错误页。
       return {
         ...state,
-        request: { ...(state.request ?? { trip: null, original: "", keepVars: false }), errorKey: intent.errorKey },
+        request: { ...(state.request ?? { original: "", keepVars: false }), errorKey: intent.errorKey },
       };
 
     case "clearError":
       return state.request?.errorKey
         ? { ...state, request: { ...state.request, errorKey: null } }
         : state;
-
-    case "backToDraft":
-      return {
-        ...state,
-        panel: { ...state.panel, phase: "draft", copy: null, fillTarget: null, draftChanged: false },
-        request: state.request ? { ...state.request, errorKey: null } : null,
-        template: null,
-        save: undefined,
-      };
   }
 }
 
-export type PanelViewKind = "closed" | "menu" | "working" | "report" | "revision" | "draft" | "template" | "done" | "error";
+export type PanelViewKind = "closed" | "menu" | "working" | "report" | "revision" | "template" | "done" | "error";
 
 export interface PanelView {
   readonly kind: PanelViewKind;
@@ -352,18 +232,13 @@ export interface PanelView {
   readonly headerKey: PromptEnhancerKey;
   readonly dialogLabelKey: PromptEnhancerKey;
   readonly errorKey: PromptEnhancerKey | null;
-  readonly reportOwner?: "composer-check" | "draft-check";
-  readonly failureActions?: RoundTripActions;
-  readonly failureRetry?: RoundTrip;
   readonly showMenu: boolean;
-  readonly showDraft: boolean;
   readonly showCheck: boolean;
   readonly showCheckReport: boolean;
   readonly showCheckRevision: boolean;
   readonly showRefined: boolean;
   readonly showDraftChanged: boolean;
   readonly showTemplateResult: boolean;
-  readonly draftView?: DraftWorkspaceView;
 }
 
 /** 视图唯一出口：相位 + 切片 → 屏幕与派生开关。组件不再自己拼集合。 */
@@ -375,8 +250,6 @@ export function selectPanelView(state: PanelState): PanelView {
     : phase === "checking" ? "ai.checking"
     : phase === "refining" ? "ai.refining"
     : phase === "saving" ? "ai.saving"
-    : phase === "drafting" ? "ai.draft.generating"
-    : phase === "searching" ? "ai.draft.searching"
     : check?.phase === "checking" ? "ai.checking"
     : check?.phase === "generating" ? "ai.checkGenerating"
     : null;
@@ -384,9 +257,8 @@ export function selectPanelView(state: PanelState): PanelView {
   const headerAction = phase === "saving" || phase === "closed" ? null : busyKey ? "cancel" : "close";
   const reportedCheck = check?.phase === "report" ? check : undefined;
   const comparedCheck = check?.phase === "revision" || check?.phase === "confirming" ? check : undefined;
-  const showCheckReport = !!reportedCheck || phase === "draftReport";
+  const showCheckReport = !!reportedCheck;
   const showCheckRevision = !!comparedCheck;
-  const showDraft = phase === "draft" || phase === "drafting" || phase === "searching";
   const showRefined = phase === "refined" && (state.save === undefined || state.save.kind === "saveFailed");
   const showTemplateResult = phase === "refined";
   const showCheck = busyKey === "ai.checking" || busyKey === "ai.checkGenerating" || showCheckReport;
@@ -398,24 +270,11 @@ export function selectPanelView(state: PanelState): PanelView {
     : phase === "error" ? "error"
     : showCheckReport ? "report"
     : showCheckRevision ? "revision"
-    : showDraft ? "draft"
     : showTemplateResult ? "template"
     : "working";
 
-  const failureOutcome = kind === "error" && state.request?.trip ? roundTripOutcome(state.request.trip, "failure") : undefined;
-  const failureActions = failureOutcome?.actions;
-  const failureRetry = state.request?.trip && failureOutcome
-    ? retryRoundTrip(state.request.trip, failureOutcome)
-    : undefined;
-  const reportOwner = showCheckReport
-    ? (phase === "draftReport" ? "draft-check" : "composer-check")
-    : undefined;
-  const failedTripKey: PromptEnhancerKey = state.request?.trip?.operation === "check" ? "ai.check" : "ai.refine";
-
   const headerKey: PromptEnhancerKey =
     showCheckRevision ? "ai.checkRevised"
-    : phase === "error" && state.request?.trip?.source === "draft" ? failedTripKey
-    : showDraft ? "ai.draft.title"
     : showCheck ? "ai.check"
     : phase === "saving" || showRefined ? "ai.refine"
     : "ai.button";
@@ -433,22 +292,17 @@ export function selectPanelView(state: PanelState): PanelView {
     reportedCheck,
     comparedCheck,
     checkApproval: comparedCheck?.phase === "confirming" ? comparedCheck.reviewed : undefined,
-    settled: headerAction === "close" && kind !== "draft",
+    settled: headerAction === "close",
     headerKey,
     dialogLabelKey,
     errorKey: state.request?.errorKey ?? null,
-    reportOwner,
-    failureActions,
-    failureRetry,
-    showMenu: kind === "menu" || (kind === "error" && (failureActions?.menu ?? true)),
-    showDraft,
+    showMenu: kind === "menu" || kind === "error",
     showCheck,
     showCheckReport,
     showCheckRevision,
     showRefined,
     showDraftChanged: !busyKey && !showRefined && state.panel.draftChanged,
     showTemplateResult,
-    ...(kind === "draft" && state.draftWorkspace ? { draftView: projectDraftWorkspaceView(state.draftWorkspace) } : {}),
   };
 }
 
