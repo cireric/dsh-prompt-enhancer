@@ -1,16 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DRAFT_LIMITS } from "../src/draft-limits.ts";
 import {
-  hasUnsubmittedQuestionDraft,
   previewCorrectionImpact,
   projectBriefSummary,
   projectCorrectionTargets,
+  projectDraftStepTitle,
   projectHistoryGroups,
   projectOldDraftDiff,
   projectQuestionControls,
+  projectReauthScopeSummary,
+  projectReceiverStatus,
+  projectReferenceEditor,
+  projectResultActions,
   projectRoundBadge,
   projectStoppedDirectIntent,
-} from "../src/client/utils/draft-exploration-view.ts";
+  resolveDraftEscapeAction,
+} from "../src/client/utils/draft-view.ts";
 import {
   authorizeChatFragments,
   commitDraftTurn,
@@ -18,7 +24,6 @@ import {
   editDraftWorkspace,
   prepareDraftTurn,
   revokeDraftAuthorization,
-  viewOldDraft,
 } from "../src/client/utils/draft-session.ts";
 
 const TARGET = { provider: "demo", model: "chat", bindingVersion: "v1" };
@@ -79,16 +84,13 @@ test("projectRoundBadge: 展示真实轮次而不预测总数，检查点绝不�
       assert.deepEqual(projectRoundBadge(ws), { kind: "active", round: i + 1 });
     }
   }
-  // 第 3 轮后进入检查点：必须是已完成第 3 轮，不得展示第 4 轮
   assert.equal(ws.step, "checkpoint");
   assert.deepEqual(projectRoundBadge(ws), { kind: "completed", round: 3 });
   assert.equal("total" in projectRoundBadge(ws), false);
 
-  // 点击继续展开后才是 active 第 4 轮
   ws = editDraftWorkspace(ws, { type: "continueCheckpoint" });
   assert.deepEqual(projectRoundBadge(ws), { kind: "active", round: 4 });
 
-  // stopped 与 result 均展示已完成轮次
   ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "本地" });
   ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeReviewed("足够"));
   assert.deepEqual(projectRoundBadge(ws), { kind: "completed", round: 4 });
@@ -98,24 +100,20 @@ test("projectRoundBadge: 展示真实轮次而不预测总数，检查点绝不�
 });
 
 test("projectStoppedDirectIntent: 按 T3 严格映射 answer / revise / regenerate / start", () => {
-  // answer 停止
   let ws = newWs();
   ws = submitAndCommit(ws, { action: "start", mode: "smart" }, makeClarify([makeChoice("Q1")]));
   ws = editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "本地" });
   ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeReviewed());
   assert.deepEqual(projectStoppedDirectIntent(ws), { action: "answer", mode: "direct" });
 
-  // correct 停止且无稿 → start
   let noDraft = newWs();
   noDraft = submitAndCommit(noDraft, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "新想法" } }, makeReviewed());
   assert.deepEqual(projectStoppedDirectIntent(noDraft), { action: "start", mode: "direct" });
 
-  // correct 停止且有稿 → regenerate
   let withDraft = submitAndCommit(newWs(), { action: "start", mode: "direct" }, makeDraft());
   withDraft = submitAndCommit(withDraft, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "新想法" } }, makeReviewed());
   assert.deepEqual(projectStoppedDirectIntent(withDraft), { action: "regenerate", mode: "direct" });
 
-  // correct 停止且有 pendingRevision → revise
   let withRev = submitAndCommit(newWs(), { action: "start", mode: "direct" }, makeDraft());
   withRev = editDraftWorkspace(withRev, { type: "feedback", value: "补充测试要求" });
   withRev = submitAndCommit(withRev, { action: "revise", mode: "smart" }, makeClarify([makeChoice("Q1")]));
@@ -130,42 +128,27 @@ test("projectQuestionControls: 推荐不预选、空白可直出、部分回答�
     makeChoice("关注点？", ["架构", "测试", "性能"], "multiple"),
   ]));
 
-  // 初始未预选推荐选项（即使外部传入 canSubmitSmart=true，无有效回答仍禁止继续）
   const initial = projectQuestionControls(ws, true, true);
-  assert.equal(initial.hasAnyAnswer, false);
-  assert.equal(initial.canContinue, false);
-  assert.equal(initial.canGenerateDirect, true);
-  assert.equal(initial.mayGenerateNotice, "initial");
-  assert.deepEqual(initial.items[0].selected, []);
-  assert.equal(hasUnsubmittedQuestionDraft(ws), false);
+  assert.deepEqual(initial, { canContinue: false, canGenerateDirect: true, mayGenerateNotice: "initial" });
 
-  // 仅填第二题补充文字即视为有效部分回答
   ws = editDraftWorkspace(ws, { type: "answerText", questionId: ws.questions[1].id, text: "只看入口" });
   const partial = projectQuestionControls(ws, true, true);
-  assert.equal(partial.hasAnyAnswer, true);
-  assert.equal(partial.canContinue, true);
-  assert.equal(partial.items[0].hasValidAnswer, false);
-  assert.equal(partial.items[1].hasValidAnswer, true);
-  assert.equal(hasUnsubmittedQuestionDraft(ws), true);
+  assert.deepEqual(partial, { canContinue: true, canGenerateDirect: true, mayGenerateNotice: "initial" });
 
-  // 探索组提示 explore
   let exp = submitAndCommit(newWs(), { action: "start", mode: "direct" }, makeDraft());
   exp = submitAndCommit(exp, { action: "explore", mode: "smart" }, makeClarify([makeChoice("深化？")]));
   assert.equal(projectQuestionControls(exp, false, true).mayGenerateNotice, "explore");
 
-  // 改写组提示 revise
   let rev = submitAndCommit(newWs(), { action: "start", mode: "direct" }, makeDraft());
   rev = editDraftWorkspace(rev, { type: "feedback", value: "精简" });
   rev = submitAndCommit(rev, { action: "revise", mode: "smart" }, makeClarify([makeChoice("删哪部分？")]));
   assert.equal(projectQuestionControls(rev, false, true).mayGenerateNotice, "revise");
 });
 
-test("projectBriefSummary: 默认折叠配置正确、严格分离模型理解与用户确认、状态清晰", () => {
-  // 无 brief 但有 idea → pending-analysis
+test("projectBriefSummary: 严格分离模型理解与用户确认、内建读取 result.warnings、状态清晰", () => {
   const ideaOnly = newWs("帮我写周报");
-  assert.equal(projectBriefSummary(ideaOnly, []).status, "pending-analysis");
+  assert.equal(projectBriefSummary(ideaOnly).status, "pending-analysis");
 
-  // clarify 阶段模型归纳 inference/suggestion/assumption 绝不进入 confirmed
   let ws = submitAndCommit(newWs(), { action: "start", mode: "smart" }, makeClarify(
     [makeChoice("语言？", ["中文", "英文"])],
     makeBrief("写仓库分析提示词", [
@@ -174,34 +157,24 @@ test("projectBriefSummary: 默认折叠配置正确、严格分离模型理解�
       { text: "未决：是否需要英文版", kind: "pending", sourceIds: ["idea"] },
     ]),
   ));
-  const s1 = projectBriefSummary(ws, []);
-  assert.deepEqual(s1.defaultExpanded, {
-    understanding: true,
-    attention: true,
-    confirmed: false,
-    assumptionsAndMissing: false,
-    toVerify: false,
-    sources: false,
-    history: false,
-  });
+  const s1 = projectBriefSummary(ws);
   assert.equal(s1.status, "current");
   assert.equal(s1.understanding?.isGenerationBasis, false);
   assert.equal(s1.confirmed.length, 0, "model brief items must never appear in confirmed");
   assert.equal(s1.attention.pendingItems.length, 1);
   assert.equal(s1.assumptionsAndMissing.briefItems.length, 2);
 
-  // 未提交修正草稿或问题草稿均提示 pending-analysis
-  assert.equal(projectBriefSummary(ws, [], { hasPendingCorrectionDraft: true }).status, "pending-analysis");
+  assert.equal(projectBriefSummary(ws, { hasPendingCorrectionDraft: true }).status, "pending-analysis");
   const withAnswerDraft = editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "中文" });
-  assert.equal(projectBriefSummary(withAnswerDraft, []).status, "pending-analysis");
+  assert.equal(projectBriefSummary(withAnswerDraft).status, "pending-analysis");
 
-  // 提交回答出稿后，只有真实用户 evidence 进入 confirmed；feedback 不进入 confirmed
   ws = submitAndCommit(withAnswerDraft, { action: "answer", mode: "smart" }, makeDraft("正文", makeBrief("写仓库分析提示词"), {
     assumptions: ["默认按中文"],
     missingInputs: ["仓库地址"],
     toVerify: ["确认分支"],
+    warnings: [{ code: "unverified-inference-upgrade", sourceId: "idea" }],
   }));
-  const s2 = projectBriefSummary(ws, [{ code: "unverified-inference-upgrade", sourceId: "idea" }]);
+  const s2 = projectBriefSummary(ws);
   assert.equal(s2.confirmed.length, 1);
   assert.equal(s2.confirmed[0].origin, "answer");
   assert.deepEqual(s2.confirmed[0].selected, ["中文"]);
@@ -211,26 +184,21 @@ test("projectBriefSummary: 默认折叠配置正确、严格分离模型理解�
   assert.equal(s2.assumptionsAndMissing.missingInputs[0], "仓库地址");
   assert.equal(s2.toVerify[0], "确认分支");
 
-  // feedback 记录不进入 confirmed
   const withFeedback = editDraftWorkspace(ws, { type: "addEvidence", entry: { id: "fb1", origin: "feedback", text: "精简一点" } });
-  const sWithFb = projectBriefSummary(withFeedback, []);
+  const sWithFb = projectBriefSummary(withFeedback);
   assert.equal(sWithFb.confirmed.length, 1);
   assert.equal(sWithFb.confirmed.some((e) => e.id === "fb1"), false);
   assert.equal(sWithFb.status, "diverged");
 
-  // 需求修正导致与原稿分叉 → diverged
   const corr = submitAndCommit(ws, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "只读审计" } }, makeReviewed("已更新"));
-  assert.equal(projectBriefSummary(corr, []).status, "diverged");
+  assert.equal(projectBriefSummary(corr).status, "diverged");
 
-  // 回看旧稿展示旧稿生成依据
-  const viewing = viewOldDraft(corr);
-  assert.equal(projectBriefSummary(viewing, []).understanding?.isGenerationBasis, true);
+  const viewing = editDraftWorkspace(corr, { type: "viewOldDraft" });
+  assert.equal(projectBriefSummary(viewing).understanding?.isGenerationBasis, true);
 
-  // 仅手改正文 → body-edited
   const bodyEdited = editDraftWorkspace(ws, { type: "body", value: "手改正文" });
-  assert.equal(projectBriefSummary(bodyEdited, []).status, "body-edited");
+  assert.equal(projectBriefSummary(bodyEdited).status, "body-edited");
 
-  // 授权撤回导致摘要 tainted
   let tainted = submitAndCommit(newWs(), { action: "start", mode: "direct" }, makeDraft());
   tainted = authorizeChatFragments(tainted, {
     scope: SCOPE,
@@ -239,7 +207,7 @@ test("projectBriefSummary: 默认折叠配置正确、严格分离模型理解�
   }).session;
   tainted = submitAndCommit(tainted, { action: "explore", mode: "smart" }, makeClarify([makeChoice("Q1")], makeBrief("敏感目标")));
   tainted = revokeDraftAuthorization(tainted, { removeSourceIds: ["chat-1"] }).session;
-  const sTainted = projectBriefSummary(tainted, []);
+  const sTainted = projectBriefSummary(tainted);
   assert.equal(sTainted.status, "tainted");
   assert.equal(sTainted.understanding, null);
 });
@@ -256,7 +224,6 @@ test("projectHistoryGroups: 按真实轮次折叠、保留原话与有效状态�
   ws = submitAndCommit(ws, { action: "answer", mode: "smart" }, makeClarify([makeChoice("风格？", ["简洁", "详尽"])]));
   ws = editDraftWorkspace(ws, { type: "tightenRestriction", text: "禁止写入" });
 
-  // 修正第 1 轮为离线，轮数不重置
   ws = submitAndCommit(ws, {
     action: "correct",
     mode: "smart",
@@ -306,14 +273,11 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
   assert.equal(impact.directlyAffected.some((e) => e.id === "ev-s3"), true);
   assert.equal(impact.subsequentAnswers.some((e) => e.id === langId), true);
   assert.equal(impact.willDivergeFromDraft, true);
-  assert.equal(impact.preservesRoundCount, true);
 
-  // 旧稿存在硬冲突 → canAdopt === false（按来源分别记录违规）
   const diffConflict = projectOldDraftDiff(ws);
   assert.ok(diffConflict.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "ev-ro"));
   assert.equal(diffConflict.canAdopt, false);
 
-  // 干净旧稿分叉后可采纳并呈现新旧目标差异
   let clean = newWs("分析仓库");
   clean = submitAndCommit(clean, { action: "start", mode: "direct" }, makeDraft("旧稿正文", makeBrief("旧目标")));
   clean = submitAndCommit(clean, { action: "correct", mode: "smart", correction: { replaces: { id: "idea" }, text: "只读审计" } }, makeReviewed("ok", makeBrief("新目标")));
@@ -322,26 +286,26 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
   assert.equal(diffClean.oldGoal, "旧目标");
   assert.equal(diffClean.currentGoal, "新目标");
   assert.equal(diffClean.canAdopt, true);
-  assert.equal(diffClean.newCorrections.length, 1);
 
-  // 评审回归：viewingOldDraft=true 且 ws.body !== ws.result.modelBody 时，summary 冲突检查必须针对 modelBody
+  // viewingOldDraft=true 且 ws.body !== ws.result.modelBody 时，summary 冲突检查针对 modelBody
   let oldConflict = newWs("只读分析");
   oldConflict = editDraftWorkspace(oldConflict, { type: "addEvidence", entry: { id: "ev-ro-view", origin: "requirement", text: "只读分析，禁止写入。", hard: true } });
-  oldConflict = submitAndCommit(oldConflict, { action: "start", mode: "direct" }, makeDraft("执行写入数据库。"));
+  oldConflict = submitAndCommit(oldConflict, { action: "start", mode: "direct" }, makeDraft("执行写入数据库。", makeBrief(), {
+    warnings: [{ code: "hard-constraint-paraphrased", sourceId: "ev-ro-view" }],
+  }));
   oldConflict = editDraftWorkspace(oldConflict, { type: "body", value: "仅查看日志。" });
-  assert.equal(projectBriefSummary(oldConflict, []).attention.violations.length, 0);
-  const viewingConflict = viewOldDraft(oldConflict);
-  assert.ok(projectBriefSummary(viewingConflict, []).attention.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "ev-ro-view"));
+  assert.equal(projectBriefSummary(oldConflict).attention.violations.length, 0);
+  const viewingConflict = editDraftWorkspace(oldConflict, { type: "viewOldDraft" });
+  assert.ok(projectBriefSummary(viewingConflict).attention.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "ev-ro-view"));
 
   // D69：Brief 摘要合并去重 hard-constraint-paraphrased 并透传 rejected-path-revived 违规
   let rejSummary = editDraftWorkspace(oldConflict, { type: "addEvidence", entry: { id: "rej-gql", origin: "rejection", text: "不使用 GraphQL" } });
   rejSummary = editDraftWorkspace(rejSummary, { type: "body", value: "采用 GraphQL，仅查看日志。" });
-  const dupWarn = { code: "hard-constraint-paraphrased", sourceId: "ev-ro-view" };
-  const summary = projectBriefSummary(rejSummary, [dupWarn]);
+  const summary = projectBriefSummary(rejSummary);
   assert.ok(summary.attention.violations.some((v) => v.rule === "rejected-path-revived" && v.sourceId === "rej-gql"));
   assert.equal(summary.attention.warnings.filter((w) => w.code === "hard-constraint-paraphrased" && w.sourceId === "ev-ro-view").length, 1);
 
-  // 评审回归：explore 组第 3 轮检查点仍展示累计轮次而不跳回 3
+  // explore 组第 3 轮检查点仍展示累计轮次而不跳回 3
   let expBadge = submitAndCommit(newWs(), { action: "start", mode: "smart" }, makeClarify([makeChoice("I1")]));
   for (let i = 1; i <= 2; i++) {
     expBadge = editDraftWorkspace(expBadge, { type: "toggleOption", questionId: expBadge.questions[0].id, option: "本地" });
@@ -353,11 +317,10 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
     expBadge = editDraftWorkspace(expBadge, { type: "toggleOption", questionId: expBadge.questions[0].id, option: "本地" });
     expBadge = submitAndCommit(expBadge, { action: "answer", mode: "smart" }, makeClarify([makeChoice(`E${i + 1}`)]));
   }
-  // 2 smart + 1 direct = 3 轮初始 + 3 轮探索 = 累计 6 轮（不跳回组内 3 轮）
   assert.equal(expBadge.step, "checkpoint");
   assert.deepEqual(projectRoundBadge(expBadge), { kind: "completed", round: 6 });
 
-  // 评审回归：授权撤回后的旧稿在 projectOldDraftDiff 标记 reauthRequired 且 canAdopt=false
+  // 授权撤回后的旧稿在 projectOldDraftDiff 标记 reauthRequired 且 canAdopt=false
   let taintedOld = submitAndCommit(newWs("基于对话"), { action: "start", mode: "direct" }, makeDraft("含旧对话正文"));
   taintedOld = authorizeChatFragments(taintedOld, {
     scope: SCOPE,
@@ -371,4 +334,160 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
   const taintedDiff = projectOldDraftDiff(taintedOld);
   assert.equal(taintedDiff.reauthRequired, true);
   assert.equal(taintedDiff.canAdopt, false);
+});
+
+test("projectReauthScopeSummary: 准确反映已撤回聊天、已撤销证据与摘要排除状态", () => {
+  let ws = newWs("原始想法");
+  ws = authorizeChatFragments(ws, {
+    scope: ws.scope,
+    snapshotId: "snap-1",
+    fragments: [{ id: "chat-1", role: "user", text: "SENSITIVE_CTX" }],
+  }).session;
+  ws = submitAndCommit(ws, { action: "start", mode: "direct" }, makeDraft("手改前", makeBrief("总结", [
+    { kind: "quote", quote: "SENSITIVE_CTX", text: "引用", sourceIds: ["chat-1"] },
+  ])));
+  ws = editDraftWorkspace(ws, { type: "addEvidence", entry: { id: "ev-derived", origin: "answer", answerType: "text", text: "派生回答", derivedFromSourceIds: ["chat-1"] } });
+  ws = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-1"] }).session;
+
+  assert.deepEqual(projectReauthScopeSummary(ws), {
+    revokedChatCount: 1,
+    revokedEvidenceCount: 1,
+    briefExcluded: true,
+  });
+});
+
+test("projectReferenceEditor + editDraftWorkspace: 单一事实源支持空草稿行且不泄露空行到请求或约束", () => {
+  let ws = newWs("整理报告");
+  assert.deepEqual(projectReferenceEditor(ws), {
+    rows: [{ id: "ref1", purpose: "background", text: "" }],
+    nonEmptyCount: 0,
+    totalChars: 0,
+    exceedsLimit: false,
+    canAdd: true,
+  });
+
+  // 空列表更新用途保留单行；再点添加扩为 2 行
+  ws = editDraftWorkspace(ws, { type: "updateReference", index: 0, patch: { purpose: "spec" } });
+  assert.deepEqual(ws.references, [{ id: "ref1", purpose: "spec", text: "" }]);
+  ws = editDraftWorkspace(ws, { type: "addReference" });
+  assert.deepEqual(ws.references.map((r) => r.id), ["ref1", "ref2"]);
+  ws = editDraftWorkspace(ws, { type: "updateReference", index: 0, patch: { text: "A", purpose: "fact" } });
+  ws = editDraftWorkspace(ws, { type: "updateReference", index: 1, patch: { text: "B" } });
+  ws = editDraftWorkspace(ws, { type: "addReference" });
+  ws = editDraftWorkspace(ws, { type: "updateReference", index: 2, patch: { purpose: "spec" } });
+  // 清空中间行保留该行与空 spec 行，不撞 ID
+  ws = editDraftWorkspace(ws, { type: "updateReference", index: 1, patch: { text: "" } });
+  assert.equal(ws.references.length, 3);
+  assert.equal(projectReferenceEditor(ws).nonEmptyCount, 1);
+  ws = editDraftWorkspace(ws, { type: "removeReference", index: 1 });
+  assert.deepEqual(ws.references.map((r) => r.id), ["ref1", "ref3"]);
+  ws = editDraftWorkspace(ws, { type: "addReference" });
+  assert.equal(new Set(ws.references.map((r) => r.id)).size, ws.references.length);
+
+  // 负样本：仅含空草稿行（含 spec）不得进入 prepareDraftTurn 请求载荷
+  let blankSpecWs = editDraftWorkspace(newWs("写周报"), { type: "updateReference", index: 0, patch: { purpose: "spec", text: "   " } });
+  const prep = prepareDraftTurn(blankSpecWs, { action: "start", mode: "direct" });
+  assert.equal(prep.ok, true);
+  assert.equal(prep.request.input.references, undefined);
+  assert.equal(projectReferenceEditor(blankSpecWs).nonEmptyCount, 0);
+
+  // 超限标记
+  const overWs = editDraftWorkspace(newWs("超限"), {
+    type: "references",
+    references: [{ id: "ref1", purpose: "background", text: "x".repeat(DRAFT_LIMITS.references + 1) }],
+  });
+  assert.equal(projectReferenceEditor(overWs).exceedsLimit, true);
+  assert.equal(projectReferenceEditor(overWs).canAdd, false);
+});
+
+test("projectReceiverStatus / projectDraftStepTitle / projectResultActions 覆盖全状态分支", () => {
+  assert.deepEqual(projectReceiverStatus({ kind: "ready", target: TARGET }), { kind: "target", text: "demo / chat", tone: "success" });
+  assert.deepEqual(projectReceiverStatus({ kind: "probing" }), { kind: "key", key: "ai.draft.receiverProbing" });
+  assert.deepEqual(projectReceiverStatus({ kind: "not-configured" }), { kind: "key", key: "ai.draft.receiverNotConfigured", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "unavailable", reason: "no-llm" }), { kind: "key", key: "ai.code.noLlm", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "unavailable", reason: "route" }), { kind: "key", key: "ai.code.route", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "incompatible" }), { kind: "key", key: "ai.draft.error.versionIncompatible", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "stale" }), { kind: "key", key: "ai.draft.error.targetStale", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "error", errorKey: "ai.code.timeout" }), { kind: "key", key: "ai.code.timeout", tone: "warn" });
+  assert.deepEqual(projectReceiverStatus({ kind: "idle" }), { kind: "key", key: "ai.draft.receiverSelect" });
+
+  const baseView = { kind: "draft", waiting: false, saving: false, busyKey: null, failedOperation: null };
+  assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "report" }, workspace: newWs() }), "ai.checkReport");
+  assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "template" }, workspace: newWs() }), "ai.refined");
+  assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "error", failedOperation: "check" }, workspace: newWs() }), "ai.check");
+  assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "error", failedOperation: "template" }, workspace: newWs() }), "ai.refine");
+  assert.equal(projectDraftStepTitle({ view: { ...baseView, saving: true }, workspace: newWs() }), "ai.saving");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: newWs() }), "ai.draft.title");
+
+  let resultWs = submitAndCommit(newWs("起草"), { action: "start", mode: "direct" }, makeDraft("模型稿"));
+  resultWs = editDraftWorkspace(resultWs, { type: "body", value: "手改稿" });
+  const readySnap = { view: baseView, workspace: resultWs, targetProbe: { kind: "ready", target: TARGET } };
+  assert.deepEqual(projectResultActions(readySnap), {
+    displayBody: "手改稿",
+    canCheck: true,
+    canRefine: true,
+    canCopyBody: true,
+    canApplyBody: true,
+  });
+
+  const viewingSnap = {
+    view: baseView,
+    workspace: editDraftWorkspace(resultWs, { type: "viewOldDraft" }),
+    targetProbe: { kind: "ready", target: TARGET },
+  };
+  assert.deepEqual(projectResultActions(viewingSnap), {
+    displayBody: "模型稿",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: true,
+    canApplyBody: false,
+  });
+});
+
+test("resolveDraftEscapeAction: 严格遵循 saving 禁关及全部 12 层优先级", () => {
+  const clear = {
+    saving: false,
+    fillTargetOpen: false,
+    composerApplyConfirm: false,
+    hasUndoConfirm: false,
+    viewKind: "draft",
+    pickerOpen: false,
+    moreOpen: false,
+    correctionOpen: false,
+    examplesOpen: false,
+    chatPreviewOpen: false,
+    reauthPending: false,
+    contextOpen: false,
+  };
+  const allOn = {
+    saving: false,
+    fillTargetOpen: true,
+    composerApplyConfirm: true,
+    hasUndoConfirm: true,
+    viewKind: "report",
+    pickerOpen: true,
+    moreOpen: true,
+    correctionOpen: true,
+    examplesOpen: true,
+    chatPreviewOpen: true,
+    reauthPending: true,
+    contextOpen: true,
+  };
+
+  // D52: 存库期间无条件忽略 Escape
+  assert.equal(resolveDraftEscapeAction({ ...allOn, saving: true }), "ignore");
+
+  assert.equal(resolveDraftEscapeAction(allOn), "closeFillTarget");
+  assert.equal(resolveDraftEscapeAction({ ...allOn, fillTargetOpen: false }), "cancelComposerApply");
+  assert.equal(resolveDraftEscapeAction({ ...allOn, fillTargetOpen: false, composerApplyConfirm: false }), "cancelUndo");
+  assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "template", pickerOpen: true }), "backToDraft");
+  assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "error", pickerOpen: true }), "backToDraft");
+  assert.equal(resolveDraftEscapeAction({ ...clear, pickerOpen: true, moreOpen: true }), "closePicker");
+  assert.equal(resolveDraftEscapeAction({ ...clear, moreOpen: true, correctionOpen: true }), "closeMore");
+  assert.equal(resolveDraftEscapeAction({ ...clear, correctionOpen: true, examplesOpen: true }), "closeCorrection");
+  assert.equal(resolveDraftEscapeAction({ ...clear, examplesOpen: true, chatPreviewOpen: true }), "closeExamples");
+  assert.equal(resolveDraftEscapeAction({ ...clear, chatPreviewOpen: true, reauthPending: true }), "cancelChatPreview");
+  assert.equal(resolveDraftEscapeAction({ ...clear, reauthPending: true, contextOpen: true }), "cancelReauth");
+  assert.equal(resolveDraftEscapeAction({ ...clear, contextOpen: true }), "closeContext");
+  assert.equal(resolveDraftEscapeAction(clear), "hideWorkspace");
 });

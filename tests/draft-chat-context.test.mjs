@@ -7,23 +7,9 @@ import {
   subscribeUiConversation,
 } from "../src/client/utils/conversation-targets.ts";
 import {
-  addReferenceDraft,
   createChatSnapshotReader,
   extractOfficialChatSnapshot,
-  initialReferenceDrafts,
-  projectSendScopeSummary,
-  referenceDraftStats,
-  removeReferenceDraft,
-  sameReferenceList,
-  updateReferenceDraft,
 } from "../src/client/utils/draft-chat-context.ts";
-import {
-  authorizeChatFragments,
-  commitDraftTurn,
-  createDraftWorkspace,
-  prepareDraftTurn,
-  revokeDraftAuthorization,
-} from "../src/client/utils/draft-session.ts";
 
 function makeFakeService(sessions, opts = {}) {
   const listeners = new Map();
@@ -229,32 +215,6 @@ test("subscribeUiConversation 在服务切换与卸载时通知监听器", () =>
   }
 });
 
-test("projectSendScopeSummary 如实反映待发接收方、可见正文与已排除引用/派生状态", () => {
-  const target = { provider: "demo", model: "chat", bindingVersion: "v1" };
-  let ws = createDraftWorkspace({ instanceId: "i1", chatId: "c1", entryGeneration: 1 }, "原始想法", { target });
-  ws = authorizeChatFragments(ws, {
-    scope: ws.scope,
-    snapshotId: "snap-1",
-    fragments: [{ id: "chat-1", role: "user", text: "SENSITIVE_CTX" }],
-  }).session;
-  const prep = prepareDraftTurn(ws, { action: "start", mode: "direct" });
-  assert.equal(prep.ok, true);
-  ws = commitDraftTurn(prep.session, prep.guard, {
-    kind: "draft",
-    brief: { goal: "总结", stage: "execute", deliverable: "稿件", items: [{ kind: "quote", quote: "SENSITIVE_CTX", text: "引用", sourceIds: ["chat-1"] }] },
-    body: "手改后的可见正文",
-    assumptions: [],
-  }).session;
-  ws = revokeDraftAuthorization(ws, { removeSourceIds: ["chat-1"] }).session;
-
-  const summary = projectSendScopeSummary(ws);
-  assert.deepEqual(summary.receiver, target);
-  assert.equal(summary.body, "手改后的可见正文");
-  assert.equal(summary.chatFragmentsCount, 0);
-  assert.equal(summary.revokedChatCount, 1);
-  assert.equal(summary.briefExcluded, true);
-});
-
 test("createChatSnapshotReader 评审回归：svc1→svc2 替换清理 failedOwner、重入 subscribeService 不复活绑定、silent swap 被 readFor 拦截", () => {
   const sessions = new Map([
     ["chat-x", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "FRESH_FROM_SVC2" }] }] } }],
@@ -312,28 +272,4 @@ test("createChatSnapshotReader 评审回归：svc1→svc2 替换清理 failedOwn
   assert.equal(reader.getState().kind, "unavailable");
   assert.deepEqual(reader.readFor("inst-1", "chat-x"), { kind: "unavailable", reason: "no-service" });
   reader.dispose();
-});
-
-test("纯手动资料辅助：保留空行/用途、ID 不冲突、超限标记与结构比较", () => {
-  let rows = initialReferenceDrafts([]);
-  assert.deepEqual(rows, [{ id: "ref1", purpose: "background", text: "" }]);
-  rows = updateReferenceDraft(rows, 0, { text: "A", purpose: "fact" });
-  rows = addReferenceDraft(rows);
-  rows = updateReferenceDraft(rows, 1, { text: "B" });
-  rows = addReferenceDraft(rows);
-  rows = updateReferenceDraft(rows, 2, { purpose: "spec" });
-  // 清空中间行保留该行与其用途及空白行
-  rows = updateReferenceDraft(rows, 1, { text: "" });
-  assert.equal(rows.length, 3);
-  assert.equal(rows[2].purpose, "spec");
-  // 移除中间行不丢第 3 行 ID/用途；再次新增不撞 ID
-  rows = removeReferenceDraft(rows, 1);
-  assert.deepEqual(rows.map((r) => r.id), ["ref1", "ref3"]);
-  rows = addReferenceDraft(rows);
-  assert.equal(new Set(rows.map((r) => r.id)).size, rows.length);
-  // 超限统计与值比较
-  const stats = referenceDraftStats([{ id: "ref1", purpose: "background", text: "x".repeat(DRAFT_LIMITS.references + 1) }]);
-  assert.equal(stats.exceedsLimit, true);
-  assert.equal(sameReferenceList([{ id: "ref1", purpose: "fact", text: "A" }], [{ id: "ref1", purpose: "fact", text: "A" }]), true);
-  assert.equal(sameReferenceList([{ id: "ref1", purpose: "fact", text: "A" }], [{ id: "ref1", purpose: "spec", text: "A" }]), false);
 });

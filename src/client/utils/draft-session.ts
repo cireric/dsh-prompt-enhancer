@@ -10,6 +10,7 @@ import {
   deriveEffectiveConstraintSet,
   type ConstraintCheckResult,
   type ConstraintSourceEvidence,
+  type ConstraintWarning,
   type EffectiveConstraintSet,
 } from "../../draft-constraints.ts";
 import { DRAFT_LIMITS, draftJsonBytes, draftPageFits } from "../../draft-limits.ts";
@@ -107,6 +108,7 @@ export interface DraftResultRecord {
   readonly generatedTarget?: DraftTarget;
   readonly reauthorizedFor?: { readonly body: string; readonly target: DraftTarget; readonly authVersion: number };
   readonly basisValid: boolean;
+  readonly warnings: readonly ConstraintWarning[];
 }
 
 export interface DraftUndoSnapshot {
@@ -238,6 +240,9 @@ export type DraftWorkspaceEdit =
   | { readonly type: "executor"; readonly value: string }
   | { readonly type: "fillExample"; readonly value: string }
   | { readonly type: "references"; readonly references: readonly DraftReferenceRecord[] }
+  | { readonly type: "addReference" }
+  | { readonly type: "updateReference"; readonly index: number; readonly patch: Partial<Pick<DraftReferenceRecord, "purpose" | "text">> }
+  | { readonly type: "removeReference"; readonly index: number }
   | { readonly type: "query"; readonly value: string }
   | { readonly type: "searched"; readonly search: PromptDraftSearchResult }
   | { readonly type: "toggleOption"; readonly questionId: string; readonly option: string }
@@ -246,7 +251,17 @@ export type DraftWorkspaceEdit =
   | { readonly type: "body"; readonly value: string }
   | { readonly type: "feedback"; readonly value: string }
   | { readonly type: "addEvidence"; readonly entry: Omit<EvidenceRecord, "id" | "status"> & { readonly id?: string; readonly status?: EvidenceStatus } }
-  | { readonly type: "tightenRestriction"; readonly text: string };
+  | { readonly type: "tightenRestriction"; readonly text: string }
+  | { readonly type: "confirmOverwrite" }
+  | { readonly type: "cancelOverwrite" }
+  | { readonly type: "abandonExplore" }
+  | { readonly type: "abandonRevise" }
+  | { readonly type: "viewOldDraft" }
+  | { readonly type: "exitOldDraft" }
+  | { readonly type: "requestUndo" }
+  | { readonly type: "confirmUndo" }
+  | { readonly type: "cancelUndo" }
+  | { readonly type: "applyCheckSuggestion"; readonly finding: PromptCheckFinding };
 
 export type DraftPrepareError =
   | { readonly ok: false; readonly code: "invalid-input" | "input-limit" | "not-configured" | "target-stale" | "reauth-required" | "busy" | "quote-not-found" | "hard-conflict" | "no-retry" };
@@ -490,6 +505,13 @@ export function canFillWorkspaceExample(session: DraftWorkspaceSession): boolean
   return session.step === "idea" && isBlank(session.idea);
 }
 
+function nextReferenceId(rows: readonly DraftReferenceRecord[]): string {
+  const used = new Set(rows.map((r) => r.id));
+  let n = rows.length + 1;
+  while (used.has(`ref${n}`)) n += 1;
+  return `ref${n}`;
+}
+
 export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWorkspaceEdit): DraftWorkspaceSession {
   const rev = bumpRevision(session);
   switch (edit.type) {
@@ -502,6 +524,66 @@ export function editDraftWorkspace(session: DraftWorkspaceSession, edit: DraftWo
       return { ...session, idea: edit.value, effectiveIdea: edit.value, revision: rev };
     case "references":
       return { ...session, references: [...edit.references], revision: rev };
+    case "addReference": {
+      if (session.references.length === 0) {
+        return {
+          ...session,
+          references: [
+            { id: "ref1", purpose: "background", text: "" },
+            { id: "ref2", purpose: "background", text: "" },
+          ],
+          revision: rev,
+        };
+      }
+      return {
+        ...session,
+        references: [...session.references, { id: nextReferenceId(session.references), purpose: "background", text: "" }],
+        revision: rev,
+      };
+    }
+    case "updateReference": {
+      if (session.references.length === 0 && edit.index === 0) {
+        return {
+          ...session,
+          references: [{ id: "ref1", purpose: "background", text: "", ...edit.patch }],
+          revision: rev,
+        };
+      }
+      if (edit.index < 0 || edit.index >= session.references.length) return session;
+      return {
+        ...session,
+        references: session.references.map((row, idx) => (idx === edit.index ? { ...row, ...edit.patch } : row)),
+        revision: rev,
+      };
+    }
+    case "removeReference": {
+      if (edit.index < 0 || edit.index >= session.references.length) return session;
+      return {
+        ...session,
+        references: session.references.filter((_, idx) => idx !== edit.index),
+        revision: rev,
+      };
+    }
+    case "confirmOverwrite":
+      return confirmWorkspaceOverwrite(session);
+    case "cancelOverwrite":
+      return cancelWorkspaceOverwrite(session);
+    case "abandonExplore":
+      return abandonExplore(session);
+    case "abandonRevise":
+      return abandonRevise(session);
+    case "viewOldDraft":
+      return viewOldDraft(session);
+    case "exitOldDraft":
+      return exitOldDraft(session);
+    case "requestUndo":
+      return requestWorkspaceUndo(session);
+    case "confirmUndo":
+      return confirmWorkspaceUndo(session);
+    case "cancelUndo":
+      return cancelWorkspaceUndo(session);
+    case "applyCheckSuggestion":
+      return applyWorkspaceCheckSuggestion(session, edit.finding);
     case "query":
       return { ...session, query: edit.value, search: undefined, sources: [], revision: rev };
     case "searched": {
@@ -680,7 +762,7 @@ function sourceTextById(session: DraftWorkspaceSession, id: string): string | un
     }
     return ev.effectiveText ?? ev.text;
   }
-  const ref = session.references.find((item) => item.id === id);
+  const ref = session.references.find((item) => item.id === id && item.text.trim().length > 0);
   if (ref) return ref.text;
   const src = session.sources.find((item) => item.id === id);
   if (src) return [src.title, src.snippet, src.url].filter(Boolean).join(" ");
@@ -842,7 +924,7 @@ function applyCorrectionUpdate(
   return { evidence, effectiveIdea, effectiveExecutor, reviewItems };
 }
 
-export function viewOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function viewOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.result || session.viewingOldDraft) return session;
   return {
     ...session,
@@ -853,7 +935,7 @@ export function viewOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSess
   };
 }
 
-export function exitOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function exitOldDraft(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.viewingOldDraft) return session;
   return {
     ...session,
@@ -947,6 +1029,7 @@ function buildResultRecord(
     taintedSourceIds: [...taintedSourceIds],
     ...(generatedTarget ? { generatedTarget: { ...generatedTarget } } : {}),
     basisValid: true,
+    warnings: result.warnings ? [...result.warnings] : [],
   };
 }
 
@@ -980,15 +1063,16 @@ export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTu
   }
 
   let dynamicCount = 0;
-  if (session.references.length > 0) {
+  const nonEmptyRefs = session.references.filter((r) => r.text.trim().length > 0);
+  if (nonEmptyRefs.length > 0) {
     let refTotal = 0;
-    for (const ref of session.references) {
+    for (const ref of nonEmptyRefs) {
       refTotal += ref.text.length;
       if (refTotal > DRAFT_LIMITS.references) return { ok: false, code: "input-limit" };
       allowedIds.add(ref.id);
       dynamicCount += 1;
     }
-    input.references = session.references.map((r) => ({ id: r.id, purpose: r.purpose, text: r.text }));
+    input.references = nonEmptyRefs.map((r) => ({ id: r.id, purpose: r.purpose, text: r.text }));
   }
 
   if (session.auth.chatFragments.length > 0) {
@@ -1614,7 +1698,7 @@ function restoreResultBrief(
   };
 }
 
-export function abandonExplore(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function abandonExplore(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.exploreGroup) return session;
   const dropIds = new Set(session.exploreGroup.evidenceIds);
   return {
@@ -1642,7 +1726,7 @@ export function abandonExplore(session: DraftWorkspaceSession): DraftWorkspaceSe
   };
 }
 
-export function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.pendingRevision && !session.reviseGroup) return session;
   const groupId = session.reviseGroup?.id ?? session.pendingRevision?.groupId;
   const restoredFeedback = session.pendingRevision?.feedback ?? session.feedback;
@@ -1671,7 +1755,7 @@ export function abandonRevise(session: DraftWorkspaceSession): DraftWorkspaceSes
   };
 }
 
-export function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.pendingOverwrite) return session;
   const { candidate } = session.pendingOverwrite;
   const briefSourceIds = [...new Set([...collectBriefSourceIds(candidate.brief), ...candidate.taintedSourceIds])];
@@ -1702,7 +1786,7 @@ export function confirmWorkspaceOverwrite(session: DraftWorkspaceSession): Draft
   };
 }
 
-export function cancelWorkspaceOverwrite(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function cancelWorkspaceOverwrite(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.pendingOverwrite) return session;
   const fromExplore = session.pendingOverwrite.from === "explore";
   return {
@@ -1723,7 +1807,7 @@ export function cancelWorkspaceOverwrite(session: DraftWorkspaceSession): DraftW
   };
 }
 
-export function requestWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function requestWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.undo || !session.result) return session;
   if (session.body !== session.result.modelBody) {
     return { ...session, pendingUndoConfirm: true, revision: bumpRevision(session) };
@@ -1731,12 +1815,12 @@ export function requestWorkspaceUndo(session: DraftWorkspaceSession): DraftWorks
   return applyWorkspaceUndo(session);
 }
 
-export function confirmWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function confirmWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.undo) return session;
   return applyWorkspaceUndo(session);
 }
 
-export function cancelWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function cancelWorkspaceUndo(session: DraftWorkspaceSession): DraftWorkspaceSession {
   if (!session.pendingUndoConfirm) return session;
   return { ...session, pendingUndoConfirm: undefined, revision: bumpRevision(session) };
 }
@@ -1817,7 +1901,7 @@ export function canApplyWorkspaceCheckSuggestion(session: DraftWorkspaceSession,
   return feedback.length <= DRAFT_FEEDBACK_MAX_LENGTH;
 }
 
-export function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): DraftWorkspaceSession {
+function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): DraftWorkspaceSession {
   if (!canApplyWorkspaceCheckSuggestion(session, finding)) return session;
   const previous = session.feedback.trim();
   const feedback = previous ? `${previous}\n\n${finding.suggestion}` : finding.suggestion;
@@ -1850,7 +1934,7 @@ export function deriveWorkspaceEffectiveConstraints(
   return deriveEffectiveConstraintSet({
     idea: session.effectiveIdea,
     executor: effectiveExecutorOf(session),
-    specs: session.references.filter((ref) => ref.purpose === "spec"),
+    specs: session.references.filter((ref) => ref.purpose === "spec" && ref.text.trim().length > 0),
     evidence,
     ...(filledVariables?.length ? { filledVariables } : {}),
   });
@@ -1906,29 +1990,6 @@ export function prepareDraftRetry(session: DraftWorkspaceSession): DraftTurnPrep
 }
 
 // ── T5.2 授权撤回与最小载荷投影（09 / 10 共用） ─────────────────────────────
-
-export function canRetrySubmission(session: DraftWorkspaceSession, guard?: DraftCommitGuard): boolean {
-  if (session.inFlight) return false;
-  const failure = session.lastFailure;
-  const targetGuard = guard ?? failure?.guard;
-  if (!targetGuard) return false;
-  if (targetGuard.instanceId !== session.scope.instanceId
-    || targetGuard.chatId !== session.scope.chatId
-    || targetGuard.entryGeneration !== session.scope.entryGeneration
-    || targetGuard.sessionId !== session.sessionId
-    || targetGuard.authVersion !== session.auth.version) {
-    return false;
-  }
-  if (failure && targetGuard.requestId === failure.guard.requestId) {
-    if (session.revision !== failure.failedAtRevision || !targetsEqual(session.auth.target, failure.request.target)) {
-      return false;
-    }
-  }
-  if (session.auth.target && hasUnreauthorizedTaint(session, session.auth.target, session.body)) {
-    return false;
-  }
-  return true;
-}
 
 function collectChatOriginSourceIds(session: DraftWorkspaceSession): string[] {
   const ids = new Set<string>();
@@ -2193,10 +2254,6 @@ export function reauthorizeDraftBody(
   };
 }
 
-export function projectDraftTurnPayload(session: DraftWorkspaceSession, intent: DraftTurnIntent): DraftTurnPreparation {
-  return prepareDraftTurn(session, intent);
-}
-
 export type DraftCheckPreparation =
   | { readonly ok: true; readonly request: DraftCheckRequest; readonly hasRevocableOrDerived: boolean }
   | DraftPrepareError;
@@ -2269,7 +2326,7 @@ export function createDraftWorkspaceStore(): DraftWorkspaceStore {
   return { byKey: {} };
 }
 
-export function compactWorkspaceSnapshot(session: DraftWorkspaceSession): DraftWorkspaceSession {
+function compactWorkspaceSnapshot(session: DraftWorkspaceSession): DraftWorkspaceSession {
   return {
     ...session,
     inFlight: undefined,
@@ -2322,10 +2379,6 @@ export function abandonWorkspace(store: DraftWorkspaceStore, scope: Pick<DraftSc
   const next = { ...store.byKey };
   delete next[key];
   return { byKey: next };
-}
-
-export function deleteChatWorkspace(store: DraftWorkspaceStore, scope: Pick<DraftScope, "instanceId" | "chatId">): DraftWorkspaceStore {
-  return abandonWorkspace(store, scope);
 }
 
 export function disposeInstanceWorkspaces(store: DraftWorkspaceStore, instanceId: string): DraftWorkspaceStore {

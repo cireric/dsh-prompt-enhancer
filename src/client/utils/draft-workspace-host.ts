@@ -1,7 +1,7 @@
 /**
- * Centered draft workspace host: bridges pure `draft-session.ts` state and
- * `ai-panel-session.ts` view projection to the `shell.overlay` host and
- * `AIPolishButton` entries.
+ * Centered draft workspace host: bridges pure `draft-session.ts` state and its
+ * self-owned sub-view state to the `shell.overlay` host and `AIPolishButton`
+ * entries.
  *
  * No top-level React, DOM, or DSH service imports; React hooks resolve lazily
  * through `./react-hooks.ts` so this module runs directly under `node --test`.
@@ -42,27 +42,19 @@ import {
   type OfficialChatMeta,
 } from "./draft-chat-context.ts";
 import {
-  abandonExplore as abandonExploreSession,
-  abandonRevise as abandonReviseSession,
   abandonWorkspace,
   adoptOldDraft as adoptOldDraftSession,
-  applyWorkspaceCheckSuggestion,
   authorizeChatFragments,
   authorizeDraftTarget,
   canApplyWorkspaceCheckSuggestion,
   cancelDraftTurn,
-  cancelWorkspaceOverwrite,
-  cancelWorkspaceUndo,
   clearDraftTarget,
   commitDraftTurn,
-  confirmWorkspaceOverwrite,
-  confirmWorkspaceUndo,
   createDraftWorkspace,
   createDraftWorkspaceStore,
   deriveWorkspaceEffectiveConstraints,
   disposeInstanceWorkspaces,
   editDraftWorkspace,
-  exitOldDraft as exitOldDraftSession,
   failDraftTurn,
   getWorkspace,
   needsBodyReauthorization,
@@ -74,9 +66,7 @@ import {
   reauthorizeDraftBody,
   rebindWorkspaceEntry,
   recordDraftCheck,
-  requestWorkspaceUndo,
   revokeDraftAuthorization,
-  viewOldDraft as viewOldDraftSession,
   type DraftCommitGuard,
   type DraftComposerSnapshot,
   type DraftScope,
@@ -376,7 +366,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
   let returnFocus: (() => void) | undefined;
   let elapsedSeconds = 0;
   let cancelCopyTimer: (() => void) | undefined;
-  const warningsByResult = new Map<string, readonly ConstraintWarning[]>();
   let snapshotCache: DraftWorkspaceHostSnapshot | undefined;
 
   const chatReader = createChatSnapshotReader({
@@ -416,13 +405,9 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     }
   });
 
-  const warningKey = (ws: DraftWorkspaceSession | null): string | undefined =>
-    ws?.result ? `${ws.sessionId}:${ws.result.generationId}` : undefined;
-
   function buildSnapshot(): DraftWorkspaceHostSnapshot {
     const view = selectView();
     const workspace = currentWorkspace;
-    const wk = warningKey(workspace);
     const canRetry = !!workspace
       && !view.waiting
       && !workspace.inFlight
@@ -452,7 +437,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       canRetryRoundTrip,
       composerApply,
       copyFeedback,
-      warnings: wk ? (warningsByResult.get(wk) ?? []) : [],
+      warnings: workspace?.result?.warnings ?? [],
       errorKey,
       elapsedSeconds,
     };
@@ -505,11 +490,59 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return true;
   }
 
-  function clearWarningsForSession(sessionId: string): void {
-    const prefix = `${sessionId}:`;
-    for (const key of [...warningsByResult.keys()]) {
-      if (key.startsWith(prefix)) warningsByResult.delete(key);
+  type ReauthSyncMode = "auto" | "force" | "idle" | "keep";
+
+  function syncReauthReview(
+    prev: DraftWorkspaceSession | null,
+    next: DraftWorkspaceSession,
+    mode: ReauthSyncMode,
+  ): void {
+    if (mode === "keep") return;
+    if (mode === "idle") {
+      reauthReview = { kind: "idle" };
+      return;
     }
+    const nextNeeds = needsBodyReauthorization(next);
+    if (mode === "force") {
+      reauthReview = nextNeeds ? { kind: "pending" } : { kind: "idle" };
+      return;
+    }
+    // "auto": collapse when reauthorization is no longer needed; open on false → true transition
+    // while preserving a user-dismissed banner when already tainted.
+    if (!nextNeeds) {
+      reauthReview = { kind: "idle" };
+    } else if (!(prev ? needsBodyReauthorization(prev) : false)) {
+      reauthReview = { kind: "pending" };
+    }
+  }
+
+  function commitSession(
+    next: DraftWorkspaceSession,
+    opts: {
+      readonly syncPanel?: boolean;
+      readonly reauth?: ReauthSyncMode;
+      readonly clearComposerApply?: boolean;
+      readonly clearError?: boolean;
+      readonly nextPhase?: DraftHostPhase;
+      readonly emit?: boolean;
+    } = {},
+  ): boolean {
+    const prev = currentWorkspace;
+    if (!persistWorkspace(next, { syncPanel: opts.syncPanel })) return false;
+    if (opts.clearComposerApply !== false && composerApply.kind !== "idle") {
+      resetComposerApply();
+    }
+    if (opts.nextPhase !== undefined) {
+      resetSubView(opts.nextPhase);
+    }
+    syncReauthReview(prev, next, opts.reauth ?? "auto");
+    if (opts.clearError === true) {
+      errorKey = null;
+    }
+    if (opts.emit !== false) {
+      emit();
+    }
+    return true;
   }
 
   function cancelActiveRequest(opts: { silent?: boolean } = {}): void {
@@ -584,11 +617,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       currentWorkspace = null;
       resetSubView("closed");
       targetProbe = { kind: "idle" };
-    }
-    for (const ws of Object.values(store.byKey)) {
-      if (ws.scope.instanceId === instanceId) {
-        clearWarningsForSession(ws.sessionId);
-      }
     }
     store = disposeInstanceWorkspaces(store, instanceId);
     if (currentInstanceId === instanceId) {
@@ -710,7 +738,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
         const next = authorizeDraftTarget(latest, result.target);
         if (!applyTargetTransition(latest, next)) return;
         targetProbe = { kind: "ready", target: { ...result.target } };
-        reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
+        syncReauthReview(latest, next, "force");
       } else if (result.status === "not-configured") {
         const next = clearDraftTarget(latest);
         if (!applyTargetTransition(latest, next)) return;
@@ -775,7 +803,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       emit();
       return { ok: false, reason: "budget" };
     }
-    if (existing) clearWarningsForSession(existing.sessionId);
     resetComposerApply();
     resetChatOverlayState();
     cancelProbe();
@@ -820,15 +847,64 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return { ok: true };
   }
 
-  function editWorkspace(edit: DraftWorkspaceEdit): void {
+  function editWorkspace(edit: DraftWorkspaceEdit): boolean {
     const ws = currentWorkspace;
-    if (!ws || activeRequest?.kind === "turn" || ws.pendingOverwrite || ws.pendingUndoConfirm) return;
-    const next = editDraftWorkspace(ws, edit);
-    if (next === ws) return;
-    if (persistWorkspace(next)) {
-      if (composerApply.kind !== "idle") resetComposerApply();
-      emit();
+    if (!ws) return false;
+    let reauth: ReauthSyncMode = "auto";
+    let clearComposerApply = true;
+    let clearError = false;
+    let nextPhase: DraftHostPhase | undefined;
+
+    switch (edit.type) {
+      case "confirmOverwrite":
+        if (activeRequest || !ws.pendingOverwrite) return false;
+        reauth = "force";
+        clearError = true;
+        break;
+      case "cancelOverwrite":
+        if (activeRequest || !ws.pendingOverwrite) return false;
+        clearError = true;
+        break;
+      case "abandonExplore":
+        if (activeRequest || !ws.exploreGroup) return false;
+        clearError = true;
+        break;
+      case "abandonRevise":
+        if (activeRequest || (!ws.pendingRevision && !ws.reviseGroup)) return false;
+        clearError = true;
+        break;
+      case "viewOldDraft":
+      case "exitOldDraft":
+        if (activeRequest) return false;
+        clearError = true;
+        break;
+      case "requestUndo":
+        if (activeRequest || !ws.undo || ws.pendingOverwrite || ws.viewingOldDraft) return false;
+        reauth = "force";
+        clearError = true;
+        break;
+      case "confirmUndo":
+        if (activeRequest || !ws.undo) return false;
+        reauth = "force";
+        clearError = true;
+        break;
+      case "cancelUndo":
+        if (!ws.pendingUndoConfirm) return false;
+        clearComposerApply = false;
+        break;
+      case "applyCheckSuggestion":
+        if (activeRequest || phase === "saving" || !canApplyWorkspaceCheckSuggestion(ws, edit.finding)) return false;
+        nextPhase = "draft";
+        clearError = true;
+        break;
+      default:
+        if (activeRequest?.kind === "turn" || ws.pendingOverwrite || ws.pendingUndoConfirm) return false;
+        break;
     }
+
+    const next = editDraftWorkspace(ws, edit);
+    if (next === ws) return false;
+    return commitSession(next, { reauth, clearComposerApply, clearError, nextPhase });
   }
 
   async function executePreparedTurn(
@@ -870,11 +946,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
           errorKey = draftErrorKey(committed.code);
           emit();
           return;
-        }
-        const warningGenId = committed.session.pendingOverwrite?.candidate.generationId
-          ?? committed.session.result?.generationId;
-        if (warningGenId && result.warnings?.length) {
-          warningsByResult.set(`${committed.session.sessionId}:${warningGenId}`, result.warnings);
         }
         committedOk = true;
         persistWorkspace(committed.session);
@@ -933,68 +1004,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return executePreparedTurn(ws, prepared);
   }
 
-  function confirmOverwrite(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || !ws.pendingOverwrite) return false;
-    const next = confirmWorkspaceOverwrite(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function cancelOverwrite(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || !ws.pendingOverwrite) return false;
-    const candidateGenId = ws.pendingOverwrite.candidate.generationId;
-    const next = cancelWorkspaceOverwrite(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function abandonExplore(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || !ws.exploreGroup) return false;
-    const candidateGenId = ws.pendingOverwrite?.from === "explore"
-      ? ws.pendingOverwrite.candidate.generationId
-      : undefined;
-    const next = abandonExploreSession(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    if (candidateGenId) warningsByResult.delete(`${ws.sessionId}:${candidateGenId}`);
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function viewOldDraft(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest) return false;
-    const next = viewOldDraftSession(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function exitOldDraft(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest) return false;
-    const next = exitOldDraftSession(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    errorKey = null;
-    emit();
-    return true;
-  }
-
   function adoptOldDraft(): { ok: true } | { ok: false; code: "hard-conflict" | "no-draft" | "reauth-required" | "busy" } {
     const ws = currentWorkspace;
     if (!ws) return { ok: false, code: "no-draft" };
@@ -1005,9 +1014,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       emit();
       return result;
     }
-    if (!persistWorkspace(result.session)) return { ok: false, code: "busy" };
-    errorKey = null;
-    emit();
+    if (!commitSession(result.session, { clearError: true })) return { ok: false, code: "busy" };
     return { ok: true };
   }
 
@@ -1082,54 +1089,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       }
     }
     return ws;
-  }
-
-  function requestUndo(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || !ws.undo || ws.pendingOverwrite || ws.viewingOldDraft) return false;
-    const next = requestWorkspaceUndo(ws);
-    if (next === ws) return false;
-    resetComposerApply();
-    if (!persistWorkspace(next)) return false;
-    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function confirmUndo(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || !ws.undo) return false;
-    const next = confirmWorkspaceUndo(ws);
-    if (next === ws) return false;
-    resetComposerApply();
-    if (!persistWorkspace(next)) return false;
-    reauthReview = needsBodyReauthorization(next) ? { kind: "pending" } : { kind: "idle" };
-    errorKey = null;
-    emit();
-    return true;
-  }
-
-  function cancelUndo(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || !ws.pendingUndoConfirm) return false;
-    const next = cancelWorkspaceUndo(ws);
-    if (next === ws) return false;
-    if (!persistWorkspace(next)) return false;
-    emit();
-    return true;
-  }
-
-  function abandonRevise(): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || (!ws.pendingRevision && !ws.reviseGroup)) return false;
-    const next = abandonReviseSession(ws);
-    if (next === ws) return false;
-    resetComposerApply();
-    if (!persistWorkspace(next)) return false;
-    errorKey = null;
-    emit();
-    return true;
   }
 
   async function runDraftCheck(): Promise<boolean> {
@@ -1296,18 +1255,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return true;
   }
 
-  function useCheckSuggestion(finding: PromptCheckFinding): boolean {
-    const ws = currentWorkspace;
-    if (!ws || activeRequest || phase === "saving") return false;
-    if (!canApplyWorkspaceCheckSuggestion(ws, finding)) return false;
-    const next = applyWorkspaceCheckSuggestion(ws, finding);
-    if (next === ws || !persistWorkspace(next)) return false;
-    resetComposerApply();
-    resetSubView("draft");
-    emit();
-    return true;
-  }
-
   function editTemplate(edit: TemplateRefineEdit): void {
     if (!template || phase === "saving") return;
     resetComposerApply();
@@ -1391,7 +1338,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     });
   }
 
-  function captureChatPreview(): DraftChatPreviewState {
+  function openChatPreview(): DraftChatPreviewState {
     const ws = currentWorkspace;
     if (!ws || !currentInstanceId || !isVisible()) return { kind: "closed" };
     let live = chatReader.readFor(currentInstanceId, ws.scope.chatId);
@@ -1431,14 +1378,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     return chatPreview;
   }
 
-  function openChatPreview(): DraftChatPreviewState {
-    return captureChatPreview();
-  }
-
-  function refreshChatPreview(): DraftChatPreviewState {
-    return captureChatPreview();
-  }
-
   function toggleChatPreviewItem(fragmentId: string): boolean {
     if (chatPreview.kind !== "ready") return false;
     const prevSelected = chatPreview.selectedIds;
@@ -1450,17 +1389,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       : chatPreview.items
           .map((entry) => entry.fragmentId)
           .filter((id) => id === fragmentId || prevSelected.includes(id));
-    chatPreview = { ...chatPreview, selectedIds: nextSelected };
-    emit();
-    return true;
-  }
-
-  function setChatPreviewSelection(selectedIds: readonly string[]): boolean {
-    if (chatPreview.kind !== "ready") return false;
-    const allow = new Set(selectedIds);
-    const nextSelected = chatPreview.items
-      .filter((entry) => !entry.exceedsLimit && allow.has(entry.fragmentId))
-      .map((entry) => entry.fragmentId);
     chatPreview = { ...chatPreview, selectedIds: nextSelected };
     emit();
     return true;
@@ -1549,6 +1477,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       emit();
       return { ok: false, code: "input-limit" };
     }
+    const prev = currentWorkspace;
     if (revoked) {
       settleRevokedSession(revoked);
     }
@@ -1556,7 +1485,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     currentWorkspace = authRes.session;
     chatPreview = { kind: "closed" };
     chatRevokedNotice = false;
-    reauthReview = needsBodyReauthorization(authRes.session) ? { kind: "pending" } : { kind: "idle" };
+    syncReauthReview(prev, authRes.session, "force");
     errorKey = null;
     emit();
     return { ok: true };
@@ -1573,7 +1502,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     settleRevokedSession(revoked);
     chatPreview = { kind: "closed" };
     chatRevokedNotice = true;
-    reauthReview = needsBodyReauthorization(revoked.session) ? { kind: "pending" } : { kind: "idle" };
+    syncReauthReview(ws, revoked.session, "force");
     errorKey = null;
     emit();
     return true;
@@ -1608,10 +1537,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       return false;
     }
     const pending = reauthReview.kind === "pending" ? reauthReview.pendingAction : undefined;
-    if (!persistWorkspace(res.session)) return false;
-    reauthReview = { kind: "idle" };
-    errorKey = null;
-    emit();
+    if (!commitSession(res.session, { reauth: "idle", clearError: true })) return false;
     if (opts.executePending && pending) {
       if (pending.kind === "turn") return submitTurn(pending.intent);
       if (pending.kind === "check") return runDraftCheck();
@@ -1783,7 +1709,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     cancelActiveRequest({ silent: true });
     resetComposerApply();
     resetChatOverlayState();
-    clearWarningsForSession(sessionId);
     store = abandonWorkspace(store, { instanceId, chatId });
     const focusCb = returnFocus;
     returnFocus = undefined;
@@ -1827,21 +1752,11 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     probeTarget,
     submitTurn,
     retryLastTurn,
-    confirmOverwrite,
-    cancelOverwrite,
-    abandonExplore,
-    viewOldDraft,
-    exitOldDraft,
     adoptOldDraft,
-    requestUndo,
-    confirmUndo,
-    cancelUndo,
-    abandonRevise,
     runDraftCheck,
     runDraftRefine,
     retryRoundTripFailure,
     openExistingReport,
-    useCheckSuggestion,
     editTemplate,
     setFillTarget,
     backToDraft,
@@ -1851,9 +1766,7 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
     confirmComposerApply,
     cancelComposerApply,
     openChatPreview,
-    refreshChatPreview,
     toggleChatPreviewItem,
-    setChatPreviewSelection,
     cancelChatPreview,
     confirmChatPreview,
     revokeChatReferences,

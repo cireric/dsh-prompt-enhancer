@@ -3,20 +3,18 @@ import test from "node:test";
 import { DRAFT_FEEDBACK_MAX_LENGTH } from "../src/types.ts";
 import {
   createDraftWorkspace, editDraftWorkspace, prepareDraftTurn, commitDraftTurn,
-  cancelDraftTurn, failDraftTurn, prepareDraftRetry, canRetrySubmission,
-  inspectDraftConflicts, viewOldDraft, exitOldDraft, adoptOldDraft,
-  abandonExplore, abandonRevise, confirmWorkspaceOverwrite, cancelWorkspaceOverwrite,
-  requestWorkspaceUndo, confirmWorkspaceUndo, cancelWorkspaceUndo,
-  recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion, canApplyWorkspaceCheckSuggestion,
+  cancelDraftTurn, failDraftTurn, prepareDraftRetry,
+  inspectDraftConflicts, adoptOldDraft,
+  recordDraftCheck, isWorkspaceCheckStale, canApplyWorkspaceCheckSuggestion,
   deriveWorkspaceEffectiveConstraints,
   authorizeDraftTarget, clearDraftTarget, rebindWorkspaceEntry, canFillWorkspaceExample,
   authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody, needsBodyReauthorization,
-  projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
+  projectDraftCheckPayload, projectDraftRefinePayload,
   createDraftWorkspaceStore, putWorkspace, getWorkspace, abandonWorkspace,
-  deleteChatWorkspace, disposeInstanceWorkspaces, compactWorkspaceSnapshot,
+  disposeInstanceWorkspaces,
   effectiveExecutorOf,
 } from "../src/client/utils/draft-session.ts";
-import { projectCorrectionTargets, projectStoppedDirectIntent } from "../src/client/utils/draft-exploration-view.ts";
+import { projectCorrectionTargets, projectStoppedDirectIntent } from "../src/client/utils/draft-view.ts";
 import { acceptDraftTurnCandidate, readDraftTurn, readDraftCheckRequest, readDraftRefineRequest, matchesDraftQuestions } from "../src/host/draft.ts";
 
 // ── 多轮纯起草会话（06-session） ────────────────────────────────────────────
@@ -312,11 +310,11 @@ test("修正云端为离线：关联 AWS 失效待复核，独立语言保留；
   assert.ok(ws.result);
   assert.equal(ws.result.requirementsRevision, draftReqRev);
   assert.ok(ws.requirementsRevision > draftReqRev);
-  const viewing = viewOldDraft(ws);
+  const viewing = editDraftWorkspace(ws, { type: "viewOldDraft" });
   assert.equal(viewing.viewingOldDraft, true);
   assert.equal(viewing.step, "result");
   assert.equal(viewing.body, "使用云端和中文。");
-  assert.equal(exitOldDraft(viewing).viewingOldDraft, false);
+  assert.equal(editDraftWorkspace(viewing, { type: "exitOldDraft" }).viewingOldDraft, false);
 
   // 下次请求：旧云端与待复核 AWS 不再作为 active 命令发给模型，但否决依然保留不复活
   const regen = prepareDraftTurn(ws, { action: "regenerate", mode: "direct" });
@@ -459,7 +457,7 @@ test("explore 不直接换稿，后续 answer 充分时覆盖手改须确认，�
   assert.equal(ws.body, "第一版（已手改）");
 
   // 放弃探索：回原稿，临时探索不采纳，收紧限制仍生效
-  const abandoned = abandonExplore(editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "开发者" }));
+  const abandoned = editDraftWorkspace(editDraftWorkspace(ws, { type: "toggleOption", questionId: ws.questions[0].id, option: "开发者" }), { type: "abandonExplore" });
   assert.equal(abandoned.step, "result");
   assert.equal(abandoned.exploreGroup, undefined);
   assert.equal(abandoned.body, "第一版（已手改）");
@@ -473,12 +471,12 @@ test("explore 不直接换稿，后续 answer 充分时覆盖手改须确认，�
   assert.equal(ws.body, "第一版（已手改）");
 
   // 取消覆盖保留手改
-  const kept = cancelWorkspaceOverwrite(ws);
+  const kept = editDraftWorkspace(ws, { type: "cancelOverwrite" });
   assert.equal(kept.pendingOverwrite, undefined);
   assert.equal(kept.body, "第一版（已手改）");
 
   // 确认覆盖才替换正文
-  const applied = confirmWorkspaceOverwrite(ws);
+  const applied = editDraftWorkspace(ws, { type: "confirmOverwrite" });
   assert.equal(applied.pendingOverwrite, undefined);
   assert.equal(applied.body, "基于探索的新版提示词");
   assert.equal(applied.result.modelBody, "基于探索的新版提示词");
@@ -518,7 +516,7 @@ test("智能改写按实际返回的 draft/clarify 分流，取消与放弃区�
 
   // 放弃整次改写：回原稿与未提交反馈，收紧限制保留
   const tightWs = editDraftWorkspace(ws, { type: "tightenRestriction", text: "禁止夸大宣传" });
-  const abRev = abandonRevise(tightWs);
+  const abRev = editDraftWorkspace(tightWs, { type: "abandonRevise" });
   assert.equal(abRev.step, "result");
   assert.equal(abRev.body, "初稿");
   assert.equal(abRev.feedback, "重新定义目标");
@@ -544,11 +542,11 @@ test("智能改写按实际返回的 draft/clarify 分流，取消与放弃区�
   ws = editDraftWorkspace(ws, { type: "body", value: "B端产品介绍新版（手改）" });
 
   // 有手改时撤销须先确认，取消不动
-  const askUndo = requestWorkspaceUndo(ws);
+  const askUndo = editDraftWorkspace(ws, { type: "requestUndo" });
   assert.equal(askUndo.pendingUndoConfirm, true);
-  assert.equal(cancelWorkspaceUndo(askUndo).body, "B端产品介绍新版（手改）");
+  assert.equal(editDraftWorkspace(askUndo, { type: "cancelUndo" }).body, "B端产品介绍新版（手改）");
 
-  const undone = confirmWorkspaceUndo(askUndo);
+  const undone = editDraftWorkspace(askUndo, { type: "confirmUndo" });
   assert.equal(undone.undo, undefined);
   assert.equal(undone.body, "初稿");
   assert.equal(undone.feedback, "重新定义目标");
@@ -580,7 +578,7 @@ test("相同正文的新生成身份使旧检查建议失效；correct 返回 re
   ws = submitAndCommit(ws, { action: "regenerate", mode: "direct" }, makeDraft("完全相同的正文")).session;
   assert.notEqual(ws.result.generationId, oldGenId);
   assert.equal(isWorkspaceCheckStale(ws), true);
-  assert.deepEqual(applyWorkspaceCheckSuggestion(ws, findingItem), ws);
+  assert.deepEqual(editDraftWorkspace(ws, { type: "applyCheckSuggestion", finding: findingItem }), ws);
 
   // adoptOldDraft 遇硬冲突拒绝
   ws = editDraftWorkspace(ws, {
@@ -617,14 +615,13 @@ test("相同正文的新生成身份使旧检查建议失效；correct 返回 re
 });
 
 test("失败后编辑输入或切换目标拒绝重试；finishOnly 保留 pendingRevision；独立组检查点与 adoptOldDraft 仍授权片段", () => {
-  // 1) 失败后编辑输入 → canRetrySubmission 为 false 且 prepareDraftRetry 拒绝
+  // 1) 失败后编辑输入 → prepareDraftRetry 拒绝
   let ws = newWorkspace("写周报");
   const p = prepareDraftTurn(ws, { action: "start", mode: "direct" });
   assert.equal(p.ok, true);
   const failed = failDraftTurn(p.session, p.guard, "timeout");
-  assert.equal(canRetrySubmission(failed), true);
+  assert.equal(prepareDraftRetry(failed).ok, true);
   const edited = editDraftWorkspace(failed, { type: "idea", value: "写月报" });
-  assert.equal(canRetrySubmission(edited), false);
   assert.deepEqual(prepareDraftRetry(edited), { ok: false, code: "target-stale" });
 
   // 2) reviseGroup 内 3 轮独立计检查点，且检查点 finishOnly 保留 pendingRevision
@@ -759,8 +756,8 @@ test("T5.2 授权撤回先于取消、旧快照不可授权、派生内容阻止
   assert.equal(ws.body, "预算内总结需求。");
   assert.deepEqual(projectDraftCheckPayload(ws), { ok: false, code: "reauth-required" });
   assert.deepEqual(projectDraftRefinePayload(ws), { ok: false, code: "reauth-required" });
-  assert.deepEqual(projectDraftTurnPayload(ws, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
-  assert.equal(canRetrySubmission(ws), false);
+  assert.deepEqual(prepareDraftTurn(ws, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
+  assert.equal(prepareDraftRetry(ws).ok, false);
 
   // 仅针对当前可见正文重授权，不恢复原 chat-1
   const reauth = reauthorizeDraftBody(ws, ws.body, wsTarget);
@@ -803,20 +800,19 @@ test("T2.2 多聊天长历史达到 20 MiB 预算时不自动丢稿，实例卸�
     assert.ok(getWorkspace(over.store, { instanceId: "inst-1", chatId: `c${i}`, entryGeneration: 1 }), `c${i} must not be evicted`);
   }
 
-  // compactWorkspaceSnapshot 去除失败/临时载荷
-  const withFail = failDraftTurn(
-    prepareDraftTurn(newWorkspace("短需求"), { action: "start", mode: "direct" }).session,
-    prepareDraftTurn(newWorkspace("短需求"), { action: "start", mode: "direct" }).guard,
-    "timeout",
-  );
-  assert.equal(compactWorkspaceSnapshot(withFail).inFlight, undefined);
+  // putWorkspace 落库压缩去除失败/临时载荷
+  const withFailPrep = prepareDraftTurn(newWorkspace("短需求"), { action: "start", mode: "direct" });
+  const withFail = failDraftTurn(withFailPrep.session, withFailPrep.guard, "timeout");
+  const storedFail = putWorkspace(createDraftWorkspaceStore(), withFail);
+  assert.equal(storedFail.ok, true);
+  assert.equal(getWorkspace(storedFail.store, withFail.scope)?.inFlight, undefined);
 
   // 删除单个聊天与卸载实例隔离
   const otherInst = newWorkspace("另一实例", { scope: { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 } });
   const withOther = putWorkspace(createDraftWorkspaceStore(), otherInst);
   assert.equal(withOther.ok, true);
   let multi = putWorkspace(withOther.store, newWorkspace("实例1聊天1")).store;
-  multi = deleteChatWorkspace(multi, { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 });
+  multi = abandonWorkspace(multi, { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 });
   assert.equal(getWorkspace(multi, { instanceId: "inst-1", chatId: "chat-a", entryGeneration: 1 }), undefined);
   assert.ok(getWorkspace(multi, { instanceId: "inst-2", chatId: "c1", entryGeneration: 1 }));
   multi = disposeInstanceWorkspaces(multi, "inst-2");
@@ -839,13 +835,13 @@ test("评审回归：pendingOverwrite/explore/reviseGroup/stopped 撤回隔离�
   ow = submitAndCommit(ow, { action: "answer", mode: "smart" }, makeDraft("探索候选稿", wsBrief("秘密预算100万"))).session;
   assert.ok(ow.pendingOverwrite);
   // Major #7: 取消覆盖应回到 result，不滞留已答 questions
-  const cancelledOw = cancelWorkspaceOverwrite(ow);
+  const cancelledOw = editDraftWorkspace(ow, { type: "cancelOverwrite" });
   assert.equal(cancelledOw.step, "result");
   assert.equal(cancelledOw.questions.length, 0);
   assert.equal(cancelledOw.pendingOverwrite, undefined);
   // 撤回后确认覆盖：不可清除 tainted 状态或放行未重授权 check
   const revOw = revokeDraftAuthorization(ow, { removeSourceIds: ["chat-ow"] }).session;
-  const confirmedOw = confirmWorkspaceOverwrite(revOw);
+  const confirmedOw = editDraftWorkspace(revOw, { type: "confirmOverwrite" });
   assert.equal(confirmedOw.briefTainted, true);
   assert.equal(confirmedOw.brief, undefined);
   assert.equal(confirmedOw.result.basisValid, false);
@@ -939,7 +935,7 @@ test("评审回归：pendingOverwrite/explore/reviseGroup/stopped 撤回隔离�
   }).session;
   u = editDraftWorkspace(u, { type: "feedback", value: "结合对话改写" });
   u = submitAndCommit(u, { action: "revise", mode: "direct" }, makeDraft("对话改稿", wsBrief("改写目标"))).session;
-  const undoneU = requestWorkspaceUndo(u);
+  const undoneU = editDraftWorkspace(u, { type: "requestUndo" });
   assert.deepEqual(undoneU.briefSourceIds, []);
   const afterRevOnlyNew = revokeDraftAuthorization(undoneU, { removeSourceIds: ["chat-u"] }).session;
   assert.equal(afterRevOnlyNew.briefTainted, false);
@@ -1060,18 +1056,18 @@ test("08 探索状态加固：EvidenceRecord.round/turnId、viewOldDraft/exitOld
   assert.equal(ws.step, "checkpoint");
 
   // 从 checkpoint 进入 viewOldDraft，编辑 body 被拒（严格只读），exitOldDraft 恢复 checkpoint
-  const viewing = viewOldDraft(ws);
+  const viewing = editDraftWorkspace(ws, { type: "viewOldDraft" });
   assert.equal(viewing.step, "result");
   assert.equal(viewing.viewingOldDraft, true);
   assert.equal(viewing.viewingOldDraftFrom, "checkpoint");
   assert.strictEqual(editDraftWorkspace(viewing, { type: "body", value: "试图改旧稿" }), viewing);
-  const exited = exitOldDraft(viewing);
+  const exited = editDraftWorkspace(viewing, { type: "exitOldDraft" });
   assert.equal(exited.step, "checkpoint");
   assert.equal(exited.viewingOldDraft, false);
   assert.equal(exited.viewingOldDraftFrom, undefined);
 
   // abandonExplore 清除 viewingOldDraft / viewingOldDraftFrom
-  const abandoned = abandonExplore(viewing);
+  const abandoned = editDraftWorkspace(viewing, { type: "abandonExplore" });
   assert.equal(abandoned.viewingOldDraft, false);
   assert.equal(abandoned.viewingOldDraftFrom, undefined);
 
@@ -1079,8 +1075,8 @@ test("08 探索状态加固：EvidenceRecord.round/turnId、viewOldDraft/exitOld
   let revWs = submitAndCommit(newWorkspace("改写回看"), { action: "start", mode: "direct" }, makeDraft("初稿")).session;
   revWs = editDraftWorkspace(revWs, { type: "feedback", value: "精简" });
   revWs = submitAndCommit(revWs, { action: "revise", mode: "smart" }, makeClarify([makeChoice("删哪？")])).session;
-  const revViewing = viewOldDraft(revWs);
-  const revAbandoned = abandonRevise(revViewing);
+  const revViewing = editDraftWorkspace(revWs, { type: "viewOldDraft" });
+  const revAbandoned = editDraftWorkspace(revViewing, { type: "abandonRevise" });
   assert.equal(revAbandoned.viewingOldDraft, false);
   assert.equal(revAbandoned.viewingOldDraftFrom, undefined);
 
@@ -1174,13 +1170,13 @@ test("10 撤销保护与检查报告：手改后撤销需确认、撤销不复�
   const revoked = revokeDraftAuthorization(ws, { revokeAllChat: true }).session;
   assert.ok(revoked.auth.revokedSourceIds.includes("chat-1"));
   const edited = editDraftWorkspace(revoked, { type: "body", value: "第二稿手改" });
-  const asked = requestWorkspaceUndo(edited);
+  const asked = editDraftWorkspace(edited, { type: "requestUndo" });
   assert.equal(asked.pendingUndoConfirm, true);
-  const cancelled = cancelWorkspaceUndo(asked);
+  const cancelled = editDraftWorkspace(asked, { type: "cancelUndo" });
   assert.equal(cancelled.pendingUndoConfirm, undefined);
   assert.equal(cancelled.body, "第二稿手改");
 
-  const undone = confirmWorkspaceUndo(asked);
+  const undone = editDraftWorkspace(asked, { type: "confirmUndo" });
   assert.equal(undone.body, "第一稿");
   assert.equal(undone.feedback, "补充步骤");
   assert.equal(undone.undo, undefined);
@@ -1198,8 +1194,10 @@ test("10 撤销保护与检查报告：手改后撤销需确认、撤销不复�
   const chkEdited = editDraftWorkspace(chk, { type: "body", value: "固定正文（已改）" });
   assert.equal(isWorkspaceCheckStale(chkEdited), true);
   assert.equal(canApplyWorkspaceCheckSuggestion(chkEdited, checkFinding), false);
-  assert.ok(compactWorkspaceSnapshot(chkEdited).checked, "非撤回的过期报告应保留只读查看");
-  assert.strictEqual(applyWorkspaceCheckSuggestion(chkEdited, checkFinding), chkEdited);
+  const storedChk = putWorkspace(createDraftWorkspaceStore(), chkEdited);
+  assert.equal(storedChk.ok, true);
+  assert.ok(getWorkspace(storedChk.store, chkEdited.scope)?.checked, "非撤回的过期报告应保留只读查看");
+  assert.strictEqual(editDraftWorkspace(chkEdited, { type: "applyCheckSuggestion", finding: checkFinding }), chkEdited);
 
   // 同文新 generationId 同样使旧建议失效
   const regen = submitAndCommit(chk, { action: "regenerate", mode: "direct" }, makeDraft("固定正文")).session;
@@ -1207,9 +1205,11 @@ test("10 撤销保护与检查报告：手改后撤销需确认、撤销不复�
   assert.equal(isWorkspaceCheckStale(regen), true);
   assert.equal(canApplyWorkspaceCheckSuggestion(regen, checkFinding), false);
 
-  // 授权撤回导致 basisValid=false 时，compactWorkspaceSnapshot 必须清除 checked
+  // 授权撤回导致 basisValid=false 时，putWorkspace 必须清除 checked
   const tainted = { ...chk, checked: { ...chk.checked, basisValid: false } };
-  assert.equal(compactWorkspaceSnapshot(tainted).checked, undefined);
+  const storedTainted = putWorkspace(createDraftWorkspaceStore(), tainted);
+  assert.equal(storedTainted.ok, true);
+  assert.equal(getWorkspace(storedTainted.store, tainted.scope)?.checked, undefined);
 });
 
 test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 保留 superseded、executor/spec 局部修正对齐宿主", () => {
@@ -1219,7 +1219,7 @@ test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 
   ws = editDraftWorkspace(ws, { type: "feedback", value: "临时调整" });
   ws = submitAndCommit(ws, { action: "revise", mode: "smart" }, makeClarify([makeChoice("调整点？", ["A", "B"])], tempBrief)).session;
   assert.equal(ws.brief.goal, "临时反馈目标");
-  const abandonedRev = abandonRevise(ws);
+  const abandonedRev = editDraftWorkspace(ws, { type: "abandonRevise" });
   assert.equal(abandonedRev.brief.goal, "原始目标");
   assert.equal(abandonedRev.feedback, "临时调整");
 
@@ -1227,7 +1227,7 @@ test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 
   let expWs = submitAndCommit(newWorkspace("探索起草"), { action: "start", mode: "direct" }, makeDraft("原稿", originalBrief)).session;
   expWs = submitAndCommit(expWs, { action: "explore", mode: "smart" }, makeClarify([makeChoice("深入？", ["X", "Y"])], tempBrief)).session;
   assert.equal(expWs.brief.goal, "临时反馈目标");
-  assert.equal(abandonExplore(expWs).brief.goal, "原始目标");
+  assert.equal(editDraftWorkspace(expWs, { type: "abandonExplore" }).brief.goal, "原始目标");
 
   // undo 不得把 superseded 改写成 undone
   let uWs = submitAndCommit(newWorkspace("撤销保留替代"), { action: "start", mode: "direct" }, makeDraft("初稿")).session;
@@ -1240,7 +1240,7 @@ test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 
     ...uWs,
     evidence: uWs.evidence.map((ev) => ev.id === ansId ? { ...ev, status: "superseded", supersededBy: "c-ind" } : ev),
   };
-  const undone = requestWorkspaceUndo(uWs);
+  const undone = editDraftWorkspace(uWs, { type: "requestUndo" });
   assert.equal(undone.evidence.find((ev) => ev.id === ansId)?.status, "superseded");
 
   // executor / spec 局部引文修正后，写前硬限制不再被已取代片段误拦
@@ -1307,7 +1307,7 @@ test("09 authorizeChatFragments 绑定接收方、拒绝空片段/错目标；�
   assert.equal(switched.auth.chatAuthorizedTarget, undefined);
   assert.ok(switched.auth.revokedSnapshotIds.includes("snap-t1"));
   assert.equal(needsBodyReauthorization(switched), true);
-  assert.deepEqual(projectDraftTurnPayload(switched, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
+  assert.deepEqual(prepareDraftTurn(switched, { action: "regenerate", mode: "direct" }), { ok: false, code: "reauth-required" });
   assert.deepEqual(projectDraftCheckPayload(switched), { ok: false, code: "reauth-required" });
   assert.deepEqual(projectDraftRefinePayload(switched), { ok: false, code: "reauth-required" });
 
@@ -1455,7 +1455,7 @@ test("审查回归 P2-2：explore 出稿清除陈旧 undo；correct->stopped 走
   ow = editDraftWorkspace(ow, { type: "answerText", questionId: ow.questions[0].id, text: "要V3" });
   ow = submitAndCommit(ow, { action: "answer", mode: "direct" }, makeDraft("V3", wsBrief("v3"))).session;
   assert.ok(ow.pendingOverwrite);
-  ow = confirmWorkspaceOverwrite(ow);
+  ow = editDraftWorkspace(ow, { type: "confirmOverwrite" });
   assert.equal(ow.body, "V3");
   assert.equal(ow.undo, undefined);
 
@@ -1511,4 +1511,21 @@ test("D69 统一硬规则：adoptOldDraft 拦截全 7 条规则、未落位局�
   const tightCheck = inspectDraftConflicts(tightWs);
   assert.equal(tightCheck.ok, true);
   assert.ok(tightCheck.warnings.some((w) => w.code === "hard-constraint-paraphrased"));
+});
+
+test("D72 DraftResultRecord.warnings 随结果记录流转：挂起覆盖不污染旧稿，撤销恢复旧稿 warnings", () => {
+  const warn1 = [{ code: "material-self-claimed-confirmation", sourceId: "r1" }];
+  const warn2 = [{ code: "unverified-inference-upgrade", sourceId: "r2" }];
+  let ws = submitAndCommit(newWorkspace("方案起草"), { action: "start", mode: "direct" }, makeDraft("初稿", wsBrief("v1"), { warnings: warn1 })).session;
+  assert.deepEqual(ws.result.warnings, warn1);
+
+  // revise 产出带 warn2 的新版
+  ws = editDraftWorkspace(ws, { type: "feedback", value: "精简" });
+  ws = submitAndCommit(ws, { action: "revise", mode: "direct" }, makeDraft("第二稿", wsBrief("v2"), { warnings: warn2 })).session;
+  assert.deepEqual(ws.result.warnings, warn2);
+  assert.deepEqual(ws.undo.previousResult.warnings, warn1);
+
+  // undo 恢复初稿时同步恢复 warn1
+  const undone = editDraftWorkspace(ws, { type: "requestUndo" });
+  assert.deepEqual(undone.result.warnings, warn1);
 });

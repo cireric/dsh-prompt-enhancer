@@ -1,6 +1,6 @@
 import * as React from "react";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
-import { type ConstraintWarning, type HardRuleId, type LowConfidenceWarningCode } from "../../draft-constraints.ts";
+import { type HardRuleId, type LowConfidenceWarningCode } from "../../draft-constraints.ts";
 import type { DraftBrief, PromptDraftSearchResult, PromptDraftSource } from "../../types.ts";
 import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { DRAFT_LIMITS } from "../../draft-limits.ts";
@@ -15,24 +15,21 @@ import {
   previewCorrectionImpact,
   projectBriefSummary,
   projectCorrectionTargets,
+  projectDraftStepTitle,
   projectHistoryGroups,
   projectOldDraftDiff,
   projectQuestionControls,
+  projectReauthScopeSummary,
+  projectReceiverStatus,
+  projectReferenceEditor,
+  projectResultActions,
   projectRoundBadge,
   projectStoppedDirectIntent,
+  resolveDraftEscapeAction,
   type BriefSummaryStatus,
   type HistoryEntry,
-} from "../utils/draft-exploration-view.ts";
-import {
-  addReferenceDraft,
-  initialReferenceDrafts,
-  projectSendScopeSummary,
-  referenceDraftStats,
-  removeReferenceDraft,
-  sameReferenceList,
-  updateReferenceDraft,
-  type ChatUnavailableReason,
-} from "../utils/draft-chat-context.ts";
+} from "../utils/draft-view.ts";
+import type { ChatUnavailableReason } from "../utils/draft-chat-context.ts";
 import {
   canApplyWorkspaceCheckSuggestion,
   canFillWorkspaceExample,
@@ -161,24 +158,12 @@ const CHAT_UNAVAILABLE_KEYS: Record<ChatUnavailableReason, PromptEnhancerKey> = 
 };
 
 function receiverSummary(t: TranslateNS<"prompt-enhancer">, probe: DraftTargetProbeState): { text: string; tone?: string } {
-  switch (probe.kind) {
-    case "ready":
-      return { text: `${probe.target.provider} / ${probe.target.model}`, tone: TONE.success };
-    case "probing":
-      return { text: t("ai.draft.receiverProbing") };
-    case "not-configured":
-      return { text: t("ai.draft.receiverNotConfigured"), tone: TONE.warn };
-    case "unavailable":
-      return { text: t(probe.reason === "no-llm" ? "ai.code.noLlm" : "ai.code.route"), tone: TONE.warn };
-    case "incompatible":
-      return { text: t("ai.draft.error.versionIncompatible"), tone: TONE.warn };
-    case "stale":
-      return { text: t("ai.draft.error.targetStale"), tone: TONE.warn };
-    case "error":
-      return { text: t(probe.errorKey), tone: TONE.warn };
-    case "idle":
-      return { text: t("ai.draft.receiverSelect") };
-  }
+  const status = projectReceiverStatus(probe);
+  const tone = status.tone === "success" ? TONE.success : status.tone === "warn" ? TONE.warn : undefined;
+  return {
+    text: status.kind === "target" ? status.text : t(status.key),
+    ...(tone ? { tone } : {}),
+  };
 }
 
 export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.ReactElement | null {
@@ -266,16 +251,8 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
   const roundBadge = projectRoundBadge(ws);
   const stoppedDirectIntent = projectStoppedDirectIntent(ws);
   const hasPendingCorrectionDraft = correctionOpen && Boolean(correctionDraft && correctionDraft.text.trim().length > 0);
-  const stepTitle: PromptEnhancerKey =
-    viewKind === "report" ? "ai.checkReport"
-    : viewKind === "template" ? "ai.refined"
-    : viewKind === "error" ? (snapshot.view.failedOperation === "check" ? "ai.check" : "ai.refine")
-    : saving ? "ai.saving"
-    : ws.step === "questions" ? "ai.draft.stepQuestions"
-    : ws.step === "checkpoint" ? "ai.draft.stepCheckpoint"
-    : ws.step === "stopped" ? "ai.draft.stepStopped"
-    : ws.step === "result" ? "ai.draft.result"
-    : "ai.draft.title";
+  const stepTitle = projectDraftStepTitle(snapshot);
+  const resultActions = projectResultActions(snapshot);
 
   const openCorrection = (targetId?: string): void => {
     const targets = projectCorrectionTargets(ws);
@@ -336,31 +313,34 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
     if (ev.key !== "Escape") return;
     ev.preventDefault();
     ev.stopPropagation();
-    if (saving) return;
-    if (fillTarget !== null) {
-      draftWorkspaceHost.setFillTarget(null);
-    } else if (snapshot.composerApply.kind === "confirm") {
-      draftWorkspaceHost.cancelComposerApply();
-    } else if (hasUndoConfirm) {
-      draftWorkspaceHost.cancelUndo();
-    } else if (viewKind === "report" || viewKind === "template" || viewKind === "error") {
-      draftWorkspaceHost.backToDraft();
-    } else if (pickerOpen) {
-      setPickerOpen(false);
-    } else if (moreOpen) {
-      setMoreOpen(false);
-    } else if (correctionOpen) {
-      setCorrectionOpen(false);
-    } else if (examplesOpen) {
-      setExamplesOpen(false);
-    } else if (snapshot.chatPreview.kind !== "closed") {
-      draftWorkspaceHost.cancelChatPreview();
-    } else if (snapshot.reauthReview.kind === "pending") {
-      draftWorkspaceHost.cancelBodyReauthorization();
-    } else if (contextOpen) {
-      setContextOpen(false);
-    } else {
-      draftWorkspaceHost.hideWorkspace();
+    const escAction = resolveDraftEscapeAction({
+      saving,
+      fillTargetOpen: fillTarget !== null,
+      composerApplyConfirm: snapshot.composerApply.kind === "confirm",
+      hasUndoConfirm,
+      viewKind,
+      pickerOpen,
+      moreOpen,
+      correctionOpen,
+      examplesOpen,
+      chatPreviewOpen: snapshot.chatPreview.kind !== "closed",
+      reauthPending: snapshot.reauthReview.kind === "pending",
+      contextOpen,
+    });
+    switch (escAction) {
+      case "ignore": return;
+      case "closeFillTarget": draftWorkspaceHost.setFillTarget(null); break;
+      case "cancelComposerApply": draftWorkspaceHost.cancelComposerApply(); break;
+      case "cancelUndo": draftWorkspaceHost.editWorkspace({ type: "cancelUndo" }); break;
+      case "backToDraft": draftWorkspaceHost.backToDraft(); break;
+      case "closePicker": setPickerOpen(false); break;
+      case "closeMore": setMoreOpen(false); break;
+      case "closeCorrection": setCorrectionOpen(false); break;
+      case "closeExamples": setExamplesOpen(false); break;
+      case "cancelChatPreview": draftWorkspaceHost.cancelChatPreview(); break;
+      case "cancelReauth": draftWorkspaceHost.cancelBodyReauthorization(); break;
+      case "closeContext": setContextOpen(false); break;
+      case "hideWorkspace": draftWorkspaceHost.hideWorkspace(); break;
     }
   };
 
@@ -374,7 +354,6 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
       <BriefSummaryPanel
         t={t}
         ws={ws}
-        warnings={snapshot.warnings}
         busy={busy}
         hasOverwrite={hasOverwrite}
         hasPendingCorrectionDraft={hasPendingCorrectionDraft}
@@ -386,7 +365,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
         onCloseCorrection={() => setCorrectionOpen(false)}
         onSubmitCorrection={submitCorrection}
         targetReady={isDraftReceiverReady(snapshot)}
-        onViewOldDraft={() => { draftWorkspaceHost.viewOldDraft(); }}
+        onViewOldDraft={() => { draftWorkspaceHost.editWorkspace({ type: "viewOldDraft" }); }}
         onGenerateFromNew={() => submit({ action: "regenerate", mode: "direct" })}
         onContinueExplore={() => submit({ action: "explore", mode: "smart" })}
         canRegenerate={canSubmitDraftTurn(snapshot, { action: "regenerate", mode: "direct" })}
@@ -538,8 +517,8 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             currentBody={ws.body}
             candidateBody={ws.pendingOverwrite.candidate.modelBody}
             busy={busy}
-            onKeep={() => { draftWorkspaceHost.cancelOverwrite(); }}
-            onConfirm={() => { draftWorkspaceHost.confirmOverwrite(); }}
+            onKeep={() => { draftWorkspaceHost.editWorkspace({ type: "cancelOverwrite" }); }}
+            onConfirm={() => { draftWorkspaceHost.editWorkspace({ type: "confirmOverwrite" }); }}
           />
         )}
 
@@ -581,7 +560,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             actions={{
               kind: "draft",
               canUseSuggestion: (finding) => canApplyWorkspaceCheckSuggestion(ws, finding),
-              onUseSuggestion: (finding) => { draftWorkspaceHost.useCheckSuggestion(finding); },
+              onUseSuggestion: (finding) => { draftWorkspaceHost.editWorkspace({ type: "applyCheckSuggestion", finding }); },
             }}
           />
         )}
@@ -663,7 +642,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             canDirect={canAnswerDirect}
             onDirect={() => submit({ action: "answer", mode: "direct" })}
             onContinue={() => draftWorkspaceHost.editWorkspace({ type: "continueCheckpoint" })}
-            onViewOldDraft={() => { draftWorkspaceHost.viewOldDraft(); }}
+            onViewOldDraft={() => { draftWorkspaceHost.editWorkspace({ type: "viewOldDraft" }); }}
             primaryRef={primaryRef as React.MutableRefObject<HTMLButtonElement | null>}
           />,
         )}
@@ -676,7 +655,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             canDirect={canSubmitDraftTurn(snapshot, stoppedDirectIntent)}
             onDirect={() => submit(stoppedDirectIntent)}
             onOpenCorrection={() => openCorrection()}
-            onViewOldDraft={() => { draftWorkspaceHost.viewOldDraft(); }}
+            onViewOldDraft={() => { draftWorkspaceHost.editWorkspace({ type: "viewOldDraft" }); }}
             primaryRef={primaryRef as React.MutableRefObject<HTMLButtonElement | null>}
           />,
         )}
@@ -694,11 +673,11 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             setCompareSide={setCompareSide}
             moreOpen={moreOpen}
             setMoreOpen={setMoreOpen}
-            canCheck={isDraftReceiverReady(snapshot) && !ws.viewingOldDraft && Boolean(ws.body.trim())}
-            canRefine={isDraftReceiverReady(snapshot) && !ws.viewingOldDraft && Boolean(ws.body.trim())}
+            canCheck={resultActions.canCheck}
+            canRefine={resultActions.canRefine}
             canRevise={canSubmitDraftTurn(snapshot, { action: "revise", mode: "smart" })}
             canRegenerate={canSubmitDraftTurn(snapshot, { action: "regenerate", mode: "direct" })}
-            onExitOldDraft={() => { draftWorkspaceHost.exitOldDraft(); }}
+            onExitOldDraft={() => { draftWorkspaceHost.editWorkspace({ type: "exitOldDraft" }); }}
             onAdoptOldDraft={() => { draftWorkspaceHost.adoptOldDraft(); }}
             onGenerateFromNew={() => submit({ action: "regenerate", mode: "direct" })}
             onRunCheck={() => void draftWorkspaceHost.runDraftCheck()}
@@ -707,9 +686,9 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             onRegenerate={() => { setMoreOpen(false); submit({ action: "regenerate", mode: "direct" }); }}
             onAbandon={() => { setMoreOpen(false); void draftWorkspaceHost.abandonCurrentWorkspace({ confirm: true }); }}
             onRevise={() => submit({ action: "revise", mode: "smart" })}
-            onRequestUndo={() => { draftWorkspaceHost.requestUndo(); }}
-            onConfirmUndo={() => { draftWorkspaceHost.confirmUndo(); }}
-            onCancelUndo={() => { draftWorkspaceHost.cancelUndo(); }}
+            onRequestUndo={() => { draftWorkspaceHost.editWorkspace({ type: "requestUndo" }); }}
+            onConfirmUndo={() => { draftWorkspaceHost.editWorkspace({ type: "confirmUndo" }); }}
+            onCancelUndo={() => { draftWorkspaceHost.editWorkspace({ type: "cancelUndo" }); }}
             editorRef={primaryRef as React.MutableRefObject<HTMLTextAreaElement | null>}
           />,
         )}
@@ -764,13 +743,13 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
               <>
                 {(ws.pendingRevision || ws.reviseGroup) && (
                   <button type="button" style={button} disabled={busy}
-                    onClick={() => { draftWorkspaceHost.abandonRevise(); }}>
+                    onClick={() => { draftWorkspaceHost.editWorkspace({ type: "abandonRevise" }); }}>
                     {t("ai.draft.abandonRevise")}
                   </button>
                 )}
                 {ws.exploreGroup && (
                   <button type="button" style={button} disabled={busy}
-                    onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
+                    onClick={() => { draftWorkspaceHost.editWorkspace({ type: "abandonExplore" }); }}>
                     {t("ai.draft.abandonExplore")}
                   </button>
                 )}
@@ -794,13 +773,13 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
               <>
                 {(ws.pendingRevision || ws.reviseGroup) && (
                   <button type="button" style={button} disabled={busy}
-                    onClick={() => { draftWorkspaceHost.abandonRevise(); }}>
+                    onClick={() => { draftWorkspaceHost.editWorkspace({ type: "abandonRevise" }); }}>
                     {t("ai.draft.abandonRevise")}
                   </button>
                 )}
                 {ws.exploreGroup && (
                   <button type="button" style={button} disabled={busy}
-                    onClick={() => { draftWorkspaceHost.abandonExplore(); }}>
+                    onClick={() => { draftWorkspaceHost.editWorkspace({ type: "abandonExplore" }); }}>
                     {t("ai.draft.abandonExplore")}
                   </button>
                 )}
@@ -813,13 +792,13 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
             {ws.step === "result" && (
               <>
                 <button type="button" style={button}
-                  disabled={busy || !(ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body).trim()}
+                  disabled={!resultActions.canCopyBody}
                   onClick={() => void draftWorkspaceHost.copyBody()}>
                   <span aria-live="polite">{t(copyLabel)}</span>
                 </button>
                 {!ws.viewingOldDraft && (
                   <button type="button" style={primaryButton}
-                    disabled={busy || hasOverwrite || hasUndoConfirm || !ws.body.trim()}
+                    disabled={!resultActions.canApplyBody}
                     onClick={() => draftWorkspaceHost.requestApplyToComposer({ source: "draft", text: ws.body })}>
                     {t("ai.apply")}
                   </button>
@@ -845,7 +824,7 @@ function ReauthReviewBanner({
   onConfirm: () => void;
 }): React.ReactElement {
   const id = React.useId();
-  const scope = projectSendScopeSummary(ws);
+  const scope = projectReauthScopeSummary(ws);
   const receiver = receiverSummary(t, targetProbe);
   const canConfirm = !busy && isDraftReceiverReady({ workspace: ws, targetProbe }) && Boolean(ws.body.trim());
   const excludedText = t("ai.draft.reauthExcludedSummary")
@@ -992,14 +971,13 @@ function PendingOverwritePanel({
 }
 
 function BriefSummaryPanel({
-  t, ws, warnings, busy, hasOverwrite, hasPendingCorrectionDraft,
+  t, ws, busy, hasOverwrite, hasPendingCorrectionDraft,
   correctionOpen, correctionDraft, setCorrectionDraft, correctionInputRef,
   onOpenCorrection, onCloseCorrection, onSubmitCorrection, targetReady,
   onViewOldDraft, onGenerateFromNew, onContinueExplore, canRegenerate, canExplore,
 }: {
   t: TranslateNS<"prompt-enhancer">;
   ws: DraftWorkspaceSession;
-  warnings: readonly ConstraintWarning[];
   busy: boolean;
   hasOverwrite: boolean;
   hasPendingCorrectionDraft: boolean;
@@ -1017,7 +995,7 @@ function BriefSummaryPanel({
   canRegenerate: boolean;
   canExplore: boolean;
 }): React.ReactElement {
-  const summary = projectBriefSummary(ws, warnings, { hasPendingCorrectionDraft });
+  const summary = projectBriefSummary(ws, { hasPendingCorrectionDraft });
   const history = projectHistoryGroups(ws);
   const statusKey = STATUS_KEYS[summary.status];
   const understandingLabel: PromptEnhancerKey = summary.understanding?.isGenerationBasis
@@ -1394,7 +1372,7 @@ function ChatContextSection({
         <div role="status" style={WARN_BOX}>
           <span>{t(CHAT_UNAVAILABLE_KEYS[chatPreview.reason])}</span>
           <div style={actions}>
-            <button type="button" style={button} onClick={() => draftWorkspaceHost.refreshChatPreview()}>
+            <button type="button" style={button} onClick={() => draftWorkspaceHost.openChatPreview()}>
               {t("ai.draft.chatRefresh")}
             </button>
             <button type="button" style={button} onClick={() => draftWorkspaceHost.cancelChatPreview()}>
@@ -1408,7 +1386,7 @@ function ChatContextSection({
         <div role="status" style={CHAT_NOTICE_ROW}>
           <span style={muted}>{t("ai.draft.chatEmpty")}</span>
           <div style={actions}>
-            <button type="button" style={button} onClick={() => draftWorkspaceHost.refreshChatPreview()}>
+            <button type="button" style={button} onClick={() => draftWorkspaceHost.openChatPreview()}>
               {t("ai.draft.chatRefresh")}
             </button>
             <button type="button" style={button} onClick={() => draftWorkspaceHost.cancelChatPreview()}>
@@ -1479,7 +1457,7 @@ function ChatContextSection({
             <span style={{ ...muted, color: TONE.warn }}>{t("ai.draft.chatNeedSelection")}</span>
           )}
           <div style={actions}>
-            <button type="button" style={button} disabled={busy} onClick={() => draftWorkspaceHost.refreshChatPreview()}>
+            <button type="button" style={button} disabled={busy} onClick={() => draftWorkspaceHost.openChatPreview()}>
               {t("ai.draft.chatRefresh")}
             </button>
             <button type="button" style={button} onClick={() => draftWorkspaceHost.cancelChatPreview()}>
@@ -1526,28 +1504,10 @@ function IdeaScreen({
   inputRef: React.MutableRefObject<HTMLTextAreaElement | null>;
 }): React.ReactElement {
   const id = React.useId();
-  const [refDrafts, setRefDrafts] = React.useState<DraftReferenceRecord[]>(() => initialReferenceDrafts(ws.references));
-  const lastRefSessionRef = React.useRef(ws.sessionId);
-  const lastSyncedRefsRef = React.useRef<readonly DraftReferenceRecord[]>(ws.references);
-  React.useEffect(() => {
-    const sessionChanged = lastRefSessionRef.current !== ws.sessionId;
-    lastRefSessionRef.current = ws.sessionId;
-    if (sessionChanged || !sameReferenceList(ws.references, lastSyncedRefsRef.current)) {
-      lastSyncedRefsRef.current = ws.references;
-      setRefDrafts(initialReferenceDrafts(ws.references));
-    }
-  }, [ws.sessionId, ws.references]);
-
   const canFill = canFillWorkspaceExample(ws);
   const searchNotice = ws.search && SEARCH_NOTICES[ws.search.status];
-  const syncReferences = (nextDrafts: DraftReferenceRecord[]): void => {
-    const { nonEmpty } = referenceDraftStats(nextDrafts);
-    lastSyncedRefsRef.current = nonEmpty;
-    setRefDrafts(nextDrafts);
-    draftWorkspaceHost.editWorkspace({ type: "references", references: nonEmpty });
-  };
-  const { totalChars: totalRefChars, exceedsLimit: refExceedsLimit } = referenceDraftStats(refDrafts);
-  const hasChips = !!ws.executor.trim() || ws.references.length > 0 || ws.sources.length > 0 || ws.auth.chatFragments.length > 0;
+  const refEditor = projectReferenceEditor(ws);
+  const hasChips = !!ws.executor.trim() || refEditor.nonEmptyCount > 0 || ws.sources.length > 0 || ws.auth.chatFragments.length > 0;
 
   return (
     <div style={CENTER_BLOCK}>
@@ -1588,10 +1548,10 @@ function IdeaScreen({
               {t("ai.draft.chatChip")} ({ws.auth.chatFragments.length}) ×
             </button>
           )}
-          {ws.references.length > 0 && (
+          {refEditor.nonEmptyCount > 0 && (
             <button type="button" style={CHIP} disabled={busy}
-              onClick={() => syncReferences(initialReferenceDrafts([]))}>
-              {t("ai.draft.referencesChip")} ({ws.references.length}) ×
+              onClick={() => draftWorkspaceHost.editWorkspace({ type: "references", references: [] })}>
+              {t("ai.draft.referencesChip")} ({refEditor.nonEmptyCount}) ×
             </button>
           )}
           {ws.sources.length > 0 && (
@@ -1657,11 +1617,11 @@ function IdeaScreen({
               <label htmlFor={`${id}-ref-0`} style={LABEL}>{t("ai.draft.references")}</label>
               <span style={muted}>
                 {t("ai.draft.refCount")
-                  .replace("{used}", String(totalRefChars))
+                  .replace("{used}", String(refEditor.totalChars))
                   .replace("{limit}", String(DRAFT_LIMITS.references))}
               </span>
             </div>
-            {refDrafts.map((refItem, idx) => (
+            {refEditor.rows.map((refItem, idx) => (
               <div key={refItem.id} style={FIELD}>
                 <div style={HEADER_TITLE}>
                   <select
@@ -1671,19 +1631,19 @@ function IdeaScreen({
                     disabled={busy}
                     onChange={(ev) => {
                       const nextPurpose = ev.currentTarget.value as DraftReferenceRecord["purpose"];
-                      syncReferences(updateReferenceDraft(refDrafts, idx, { purpose: nextPurpose }));
+                      draftWorkspaceHost.editWorkspace({ type: "updateReference", index: idx, patch: { purpose: nextPurpose } });
                     }}
                   >
                     {REFERENCE_PURPOSES.map(({ value, label }) => (
                       <option key={value} value={value}>{t(label)}</option>
                     ))}
                   </select>
-                  {refDrafts.length > 1 && (
+                  {refEditor.rows.length > 1 && (
                     <button
                       type="button"
                       style={button}
                       disabled={busy}
-                      onClick={() => syncReferences(removeReferenceDraft(refDrafts, idx))}
+                      onClick={() => draftWorkspaceHost.editWorkspace({ type: "removeReference", index: idx })}
                     >
                       {t("ai.draft.refRemove")}
                     </button>
@@ -1698,12 +1658,12 @@ function IdeaScreen({
                   style={textArea}
                   onChange={(ev) => {
                     const nextText = ev.currentTarget.value;
-                    syncReferences(updateReferenceDraft(refDrafts, idx, { text: nextText }));
+                    draftWorkspaceHost.editWorkspace({ type: "updateReference", index: idx, patch: { text: nextText } });
                   }}
                 />
               </div>
             ))}
-            {refExceedsLimit && (
+            {refEditor.exceedsLimit && (
               <div role="alert" style={ERROR_BOX}>
                 <span>{t("ai.draft.error.inputLimit")}</span>
               </div>
@@ -1712,8 +1672,8 @@ function IdeaScreen({
               <button
                 type="button"
                 style={button}
-                disabled={busy || refExceedsLimit || totalRefChars >= DRAFT_LIMITS.references}
-                onClick={() => setRefDrafts(addReferenceDraft(refDrafts))}
+                disabled={busy || !refEditor.canAdd}
+                onClick={() => draftWorkspaceHost.editWorkspace({ type: "addReference" })}
               >
                 {t("ai.draft.refAdd")}
               </button>

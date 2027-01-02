@@ -686,13 +686,13 @@ test("08 U6c 修正与旧稿回看/采纳 + U6i 第 5 轮改历史第 6 轮检�
   assert.equal(host.getSnapshot().workspace?.step, "questions");
 
   // 回看旧稿与返回原步骤（U6c），硬冲突旧稿拒绝采纳
-  assert.equal(host.viewOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "viewOldDraft" }), true);
   assert.equal(host.getSnapshot().workspace?.step, "result");
   assert.equal(host.getSnapshot().workspace?.viewingOldDraft, true);
   const badAdopt = host.adoptOldDraft();
   assert.deepEqual(badAdopt, { ok: false, code: "hard-conflict" });
   assert.equal(host.getSnapshot().errorKey, "ai.draft.error.hardConflict");
-  assert.equal(host.exitOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "exitOldDraft" }), true);
   assert.equal(host.getSnapshot().workspace?.step, "questions");
 
   // U6i: 第 6 轮提交进入检查点（绝不展示第 7 轮），直出失败后重试保持 finishOnly 且不重复计轮
@@ -747,7 +747,7 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
 
   // abandonExplore 保留手改稿与原结果
-  assert.equal(host.abandonExplore(), true);
+  assert.equal(host.editWorkspace({ type: "abandonExplore" }), true);
   assert.equal(host.getSnapshot().workspace?.step, "result");
   assert.equal(host.getSnapshot().workspace?.exploreGroup, undefined);
   assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
@@ -764,7 +764,7 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   assert.equal(canSubmitDraftTurn(host.getSnapshot(), { action: "regenerate", mode: "direct" }), false);
 
   // 取消覆盖保留手改稿并清理候选 warnings
-  assert.equal(host.cancelOverwrite(), true);
+  assert.equal(host.editWorkspace({ type: "cancelOverwrite" }), true);
   assert.equal(host.getSnapshot().workspace?.pendingOverwrite, undefined);
   assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
   assert.equal(host.getSnapshot().warnings.length, 0);
@@ -776,7 +776,7 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   host.editWorkspace({ type: "toggleOption", questionId: qid2, option: "管理" });
   turnImpl = async () => makeDraftResult("确认后的新版正文", { warnings: warnCandidate });
   assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
-  assert.equal(host.confirmOverwrite(), true);
+  assert.equal(host.editWorkspace({ type: "confirmOverwrite" }), true);
   assert.equal(host.getSnapshot().workspace?.body, "确认后的新版正文");
   assert.equal(host.getSnapshot().warnings.length, 1);
 
@@ -787,7 +787,7 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   const p1 = host.submitTurn({ action: "explore", mode: "smart" });
   const p2 = host.submitTurn({ action: "explore", mode: "smart" });
   assert.equal(await p2, false);
-  assert.equal(host.viewOldDraft(), false);
+  assert.equal(host.editWorkspace({ type: "viewOldDraft" }), false);
   assert.equal(calls.turn.length, beforeDouble + 1);
   deferred.resolve({ kind: "clarify", brief: BRIEF, questions: [{ type: "text", question: "补充？", impact: "细节" }] });
   assert.equal(await p1, true);
@@ -816,10 +816,10 @@ test("08 评审回归：viewingOldDraft 复制 modelBody、correct quote-not-fou
   host.editWorkspace({ type: "body", value: "已手改的正文内容" });
 
   // viewingOldDraft 时复制按钮必须复制画面展示的旧稿 modelBody 而非手改的 ws.body
-  assert.equal(host.viewOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "viewOldDraft" }), true);
   await host.copyBody();
   assert.equal(calls.clipboard.at(-1), "旧稿正文内容");
-  assert.equal(host.exitOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "exitOldDraft" }), true);
 
   // quote-not-found 经 submitTurn 返回 false 并暴露 errorKey
   const okBadQuote = await host.submitTurn({
@@ -959,15 +959,15 @@ test("10 改写对照与撤销、放弃改写、重生与失败重试语义分�
   assert.ok(host.getSnapshot().workspace?.undo);
   host.editWorkspace({ type: "body", value: "第二稿（已手改）" });
 
-  assert.equal(host.requestUndo(), true);
+  assert.equal(host.editWorkspace({ type: "requestUndo" }), true);
   assert.equal(host.getSnapshot().workspace?.pendingUndoConfirm, true);
   assert.equal(canSubmitDraftTurn(host.getSnapshot(), { action: "regenerate", mode: "direct" }), false);
-  assert.equal(host.cancelUndo(), true);
+  assert.equal(host.editWorkspace({ type: "cancelUndo" }), true);
   assert.equal(host.getSnapshot().workspace?.pendingUndoConfirm, undefined);
   assert.equal(host.getSnapshot().workspace?.body, "第二稿（已手改）");
 
-  assert.equal(host.requestUndo(), true);
-  assert.equal(host.confirmUndo(), true);
+  assert.equal(host.editWorkspace({ type: "requestUndo" }), true);
+  assert.equal(host.editWorkspace({ type: "confirmUndo" }), true);
   assert.equal(host.getSnapshot().workspace?.body, "第一稿");
   assert.equal(host.getSnapshot().workspace?.feedback, "精简为三点");
   assert.equal(host.getSnapshot().workspace?.undo, undefined);
@@ -977,7 +977,7 @@ test("10 改写对照与撤销、放弃改写、重生与失败重试语义分�
   turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "删哪段？", impact: "范围", options: ["开头", "结尾"] }] });
   assert.equal(await host.submitTurn({ action: "revise", mode: "smart" }), true);
   assert.ok(host.getSnapshot().workspace?.pendingRevision);
-  assert.equal(host.abandonRevise(), true);
+  assert.equal(host.editWorkspace({ type: "abandonRevise" }), true);
   assert.equal(host.getSnapshot().workspace?.step, "result");
   assert.equal(host.getSnapshot().workspace?.body, "第一稿");
   assert.equal(host.getSnapshot().workspace?.feedback, "精简为三点");
@@ -1030,7 +1030,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   assert.equal(host.getSnapshot().view.kind, "report");
   assert.ok(host.getSnapshot().workspace.checked);
   const finding = host.getSnapshot().workspace.checked.report.findings[0];
-  assert.equal(host.useCheckSuggestion(finding), true);
+  assert.equal(host.editWorkspace({ type: "applyCheckSuggestion", finding }), true);
   assert.equal(host.getSnapshot().view.kind, "draft");
   assert.equal(host.getSnapshot().workspace.feedback, "补充交付格式。");
   assert.equal(host.getSnapshot().workspace.body, "初始正文");
@@ -1040,7 +1040,7 @@ test("10 起草检查与模板增强往返：同文新稿旧建议失效、带�
   await host.submitTurn({ action: "regenerate", mode: "direct" });
   assert.equal(host.openExistingReport(), true);
   assert.equal(host.getSnapshot().view.kind, "report");
-  assert.equal(host.useCheckSuggestion(finding), false);
+  assert.equal(host.editWorkspace({ type: "applyCheckSuggestion", finding }), false);
   host.backToDraft();
 
   // 进入模板增强并返回不丢起草会话
@@ -1185,11 +1185,11 @@ test("10 React ref 写后未同步重渲染返回 unconfirmed 保稿而不误判
   await host.submitTurn({ action: "start", mode: "direct" });
 
   // 回看旧稿期间：禁止发起检查、增强与应用
-  assert.equal(host.viewOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "viewOldDraft" }), true);
   assert.equal(await host.runDraftCheck(), false);
   assert.equal(await host.runDraftRefine(), false);
   assert.deepEqual(host.requestApplyToComposer({ source: "draft", text: "待写入正文" }), { kind: "ignored" });
-  assert.equal(host.exitOldDraft(), true);
+  assert.equal(host.editWorkspace({ type: "exitOldDraft" }), true);
 
   // 打开填窗后触发 blocked-constraint / confirm / unconfirmed，均自动收起 fillTarget 以展示横幅
   host.setFillTarget("v");
@@ -1409,7 +1409,7 @@ test("09 新增消息不自动混入预览或已授权片段；刷新重捕后�
   assert.deepEqual(host.getSnapshot().workspace.auth.chatFragments.map((f) => f.text), ["MSG_A1"]);
 
   // 刷新选择看到新消息，但取消刷新不改变原授权
-  const refreshed = host.refreshChatPreview();
+  const refreshed = host.openChatPreview();
   assert.equal(refreshed.kind, "ready");
   assert.equal(refreshed.items.length, 2);
   host.cancelChatPreview();
@@ -1512,7 +1512,7 @@ test("09 在途撤回先升 authVersion 再 abort；撤回后拒绝重授权零�
 });
 
 test("09 单条移除、切聊后旧预览失效及模型建议不进入 confirmed 列表", async () => {
-  const { projectBriefSummary } = await import("../src/client/utils/draft-exploration-view.ts");
+  const { projectBriefSummary } = await import("../src/client/utils/draft-view.ts");
   const sessions = new Map([
     ["chat-a", {
       legacy: {
@@ -1545,7 +1545,7 @@ test("09 单条移除、切聊后旧预览失效及模型建议不进入 confirm
   assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
 
   // 已引用对话与模型建议均不得出现在 confirmed 中
-  const summary = projectBriefSummary(host.getSnapshot().workspace, host.getSnapshot().warnings);
+  const summary = projectBriefSummary(host.getSnapshot().workspace);
   assert.equal(summary.confirmed.length, 0);
 
   // 单条排除 assistant 片段后，仅保留 user 片段
@@ -1677,7 +1677,7 @@ test("09 预览恢复回归：晚注入或首次 binding 瞬态失败后点击�
   await lateSvc.host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
   assert.deepEqual(lateSvc.host.openChatPreview(), { kind: "unavailable", reason: "no-service" });
   lateSvc.setServiceActiveSilently(true);
-  const recoveredLate = lateSvc.host.refreshChatPreview();
+  const recoveredLate = lateSvc.host.openChatPreview();
   assert.equal(recoveredLate.kind, "ready");
   assert.deepEqual(recoveredLate.items.map((i) => i.text), ["RECOVERED_MSG"]);
   // 服务再次卸载后不得误恢复或保留旧快照
@@ -1695,7 +1695,7 @@ test("09 预览恢复回归：晚注入或首次 binding 瞬态失败后点击�
   await transient.host.startNewWorkspace({ chatId: "chat-a", entryGeneration: 1, composerDraft: "总结" });
   assert.deepEqual(transient.host.openChatPreview(), { kind: "unavailable", reason: "binding-error" });
   shouldThrow = false;
-  const recoveredTransient = transient.host.refreshChatPreview();
+  const recoveredTransient = transient.host.openChatPreview();
   assert.equal(recoveredTransient.kind, "ready");
   assert.deepEqual(recoveredTransient.items.map((i) => i.text), ["RECOVERED_MSG"]);
   transient.host.dispose();
@@ -1718,7 +1718,7 @@ test("09 预览恢复回归：晚注入或首次 binding 瞬态失败后点击�
     },
   });
   assert.deepEqual(mismatch.host.openChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
-  assert.deepEqual(mismatch.host.refreshChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
+  assert.deepEqual(mismatch.host.openChatPreview(), { kind: "unavailable", reason: "ownership-mismatch" });
   mismatch.host.dispose();
 });
 
@@ -1785,6 +1785,63 @@ test("审查回归 P2-3：probeTarget 非就绪/失败清空过期 reauthReview�
   await savePromise;
   assert.equal(host.getSnapshot().view.kind, "closed");
   assert.equal(host.getSnapshot().view.kind, "closed");
+
+  host.dispose();
+});
+
+test("D72 commitSession 统一同步：body 编辑自动对齐 reauthReview、undo 恢复旧 warnings、viewOldDraft/confirmOverwrite 清理 composerApply", async () => {
+  const warnV1 = [{ code: "material-self-claimed-confirmation", sourceId: "r1" }];
+  const warnV2 = [{ code: "unverified-inference-upgrade", sourceId: "r2" }];
+  let turnIndex = 0;
+  const composer = makeComposerEntry({ draft: "已有草稿", draftRev: 2 });
+  const sessions = new Map([
+    ["chat-a", { legacy: { nodes: [{ kind: "user", seq: 1, content: [{ type: "text", text: "秘密上下文" }] }] } }],
+  ]);
+  const { host } = makeTicket09Harness(sessions, {
+    draftTurn: async () => {
+      turnIndex += 1;
+      if (turnIndex === 1) return makeDraftResult("V1", { warnings: warnV1 });
+      if (turnIndex === 2) return makeDraftResult("V2", { warnings: warnV2 });
+      return makeDraftResult("V3");
+    },
+  });
+  host.activateInstance();
+  host.bindEntry("chat-a", 1, composer.entry);
+  await host.startNewWorkspace({
+    chatId: "chat-a",
+    entryGeneration: 1,
+    composerDraft: "写方案",
+    composerSnapshot: { chatId: "chat-a", entryGeneration: 1, draft: "写方案", draftRev: 1, occurrencesCount: 0, hasClaim: false },
+  });
+  await host.probeTarget();
+  host.openChatPreview();
+  assert.deepEqual(host.confirmChatPreview(), { ok: true });
+  assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
+  assert.deepEqual(host.getSnapshot().warnings, warnV1);
+
+  // 改写产出 V2（warnV2），撤销回 V1 后恢复 warnV1
+  host.editWorkspace({ type: "feedback", value: "改成 V2" });
+  assert.equal(await host.submitTurn({ action: "revise", mode: "direct" }), true);
+  assert.deepEqual(host.getSnapshot().warnings, warnV2);
+  assert.equal(host.editWorkspace({ type: "requestUndo" }), true);
+  assert.deepEqual(host.getSnapshot().warnings, warnV1);
+
+  // 撤回引用并重授权 V1 正文；再次修改正文自动拉起 reauthReview，改回原正文自动归 idle
+  assert.equal(host.revokeChatReferences(), true);
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  assert.equal(await host.confirmBodyReauthorization(), true);
+  assert.equal(host.getSnapshot().reauthReview.kind, "idle");
+  host.editWorkspace({ type: "body", value: "V1 已修改" });
+  assert.equal(host.getSnapshot().reauthReview.kind, "pending");
+  host.editWorkspace({ type: "body", value: "V1" });
+  assert.equal(host.getSnapshot().reauthReview.kind, "idle");
+
+  // viewOldDraft 重置挂起的 composerApply confirm 横幅
+  const applyRes = host.requestApplyToComposer({ source: "draft", text: "V1" });
+  assert.equal(applyRes.kind, "confirm");
+  assert.equal(host.getSnapshot().composerApply.kind, "confirm");
+  assert.equal(host.editWorkspace({ type: "viewOldDraft" }), true);
+  assert.equal(host.getSnapshot().composerApply.kind, "idle");
 
   host.dispose();
 });

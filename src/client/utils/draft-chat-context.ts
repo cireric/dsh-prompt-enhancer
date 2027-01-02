@@ -1,19 +1,17 @@
 /**
- * Official chat snapshot reader, visible message extractor, and send-scope
- * summary projection for Ticket 09 (S4, S6 / U1, U6g / T5.2).
+ * Official chat snapshot reader and visible message extractor for Ticket 09
+ * (S4, S6 / U1, U6g / T5.2).
  *
  * Reuses `conversation-targets.ts` for the host `uiConversation` service
  * without borrowing the recommendation strip's 3-message truncation assumptions.
  * No React, DOM, or DSH runtime imports.
  */
 import { DRAFT_LIMITS } from "../../draft-limits.ts";
-import type { DraftTarget } from "../../types.ts";
 import {
   getUiConversation,
   subscribeUiConversation,
   type UiConversationService,
 } from "./conversation-targets.ts";
-import { effectiveExecutorOf, type DraftReferenceRecord, type DraftWorkspaceSession } from "./draft-session.ts";
 
 export type ChatUnavailableReason =
   | "no-service"
@@ -49,19 +47,6 @@ export type ChatReaderState =
   | { readonly kind: "unavailable"; readonly reason: ChatUnavailableReason }
   | { readonly kind: "empty"; readonly meta: OfficialChatMeta }
   | { readonly kind: "ready"; readonly messages: readonly OfficialChatMessage[]; readonly meta: OfficialChatMeta };
-
-export interface SendScopeSummary {
-  readonly receiver: DraftTarget | undefined;
-  readonly body: string;
-  readonly idea: string;
-  readonly executor: string;
-  readonly referencesCount: number;
-  readonly sourcesCount: number;
-  readonly chatFragmentsCount: number;
-  readonly revokedChatCount: number;
-  readonly briefExcluded: boolean;
-  readonly revokedEvidenceCount: number;
-}
 
 interface RawBlock {
   readonly type?: unknown;
@@ -373,60 +358,4 @@ export function createChatSnapshotReader(opts: ChatSnapshotReaderOptions = {}) {
     subscribe,
     dispose,
   };
-}
-
-export function projectSendScopeSummary(ws: DraftWorkspaceSession): SendScopeSummary {
-  return {
-    receiver: ws.auth.target,
-    body: ws.body,
-    idea: ws.effectiveIdea,
-    executor: effectiveExecutorOf(ws),
-    referencesCount: ws.references.length,
-    sourcesCount: ws.sources.length,
-    chatFragmentsCount: ws.auth.chatFragments.length,
-    revokedChatCount: ws.auth.revokedSourceIds.length,
-    briefExcluded: ws.briefTainted || (ws.result !== undefined && !ws.result.basisValid),
-    revokedEvidenceCount: ws.evidence.filter((ev) => ev.status === "revoked").length,
-  };
-}
-
-// ── 纯多条手动资料编辑辅助（避免在 .tsx 内写归一化与 ID 分配） ──────────────
-
-export function initialReferenceDrafts(refs: readonly DraftReferenceRecord[]): DraftReferenceRecord[] {
-  return refs.length > 0 ? refs.map((r) => ({ ...r })) : [{ id: "ref1", purpose: "background", text: "" }];
-}
-
-export function addReferenceDraft(rows: readonly DraftReferenceRecord[]): DraftReferenceRecord[] {
-  const used = new Set(rows.map((r) => r.id));
-  let n = rows.length + 1;
-  while (used.has(`ref${n}`)) n += 1;
-  return [...rows, { id: `ref${n}`, purpose: "background", text: "" }];
-}
-
-export function updateReferenceDraft(
-  rows: readonly DraftReferenceRecord[],
-  index: number,
-  patch: Partial<Pick<DraftReferenceRecord, "purpose" | "text">>,
-): DraftReferenceRecord[] {
-  return rows.map((row, idx) => (idx === index ? { ...row, ...patch } : row));
-}
-
-export function removeReferenceDraft(rows: readonly DraftReferenceRecord[], index: number): DraftReferenceRecord[] {
-  const next = rows.filter((_, idx) => idx !== index);
-  return next.length > 0 ? next : [{ id: "ref1", purpose: "background", text: "" }];
-}
-
-export function referenceDraftStats(rows: readonly DraftReferenceRecord[]): {
-  readonly nonEmpty: DraftReferenceRecord[];
-  readonly totalChars: number;
-  readonly exceedsLimit: boolean;
-} {
-  const nonEmpty = rows.filter((r) => r.text.trim().length > 0);
-  const totalChars = rows.reduce((sum, r) => sum + r.text.length, 0);
-  return { nonEmpty, totalChars, exceedsLimit: totalChars > DRAFT_LIMITS.references };
-}
-
-export function sameReferenceList(a: readonly DraftReferenceRecord[], b: readonly DraftReferenceRecord[]): boolean {
-  return a.length === b.length
-    && a.every((item, idx) => item.id === b[idx].id && item.purpose === b[idx].purpose && item.text === b[idx].text);
 }

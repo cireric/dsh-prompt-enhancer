@@ -264,11 +264,11 @@ test("U6k + T5.2 全链路：排除→生成→改写→失败→移除→撤销
   assert.equal(await host.confirmBodyReauthorization(), true);
   assert.equal(host.getSnapshot().reauthReview.kind, "idle");
   host.editWorkspace({ type: "body", value: "v2 手改稿" });
-  assert.equal(host.requestUndo(), true);
+  assert.equal(host.editWorkspace({ type: "requestUndo" }), true);
   assert.equal(host.getSnapshot().workspace.pendingUndoConfirm, true);
   host.cancelBodyReauthorization();
   assert.equal(host.getSnapshot().reauthReview.kind, "idle");
-  assert.equal(host.confirmUndo(), true);
+  assert.equal(host.editWorkspace({ type: "confirmUndo" }), true);
   const afterUndo = host.getSnapshot();
   assert.equal(afterUndo.workspace.body, "v1 稿：包含 REVOCABLE_SECRET 与核心步骤。");
   assert.equal(afterUndo.workspace.auth.chatFragments.length, 0);

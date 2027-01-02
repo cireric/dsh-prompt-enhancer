@@ -1,15 +1,20 @@
 /**
- * Pure exploration, checkpoint, brief summary, history folding, correction
- * impact preview, and old-draft diff projections for Ticket 08 (U1–U3).
+ * Pure view projections and testable UI decisions for the draft workspace
+ * (`PromptDraftForm.tsx`): round badges, question controls, brief summary,
+ * history folding, correction impact preview, old-draft diff, reference editor
+ * projection, receiver status, step title, result action gates, and Escape
+ * priority chain.
  *
  * No React, DOM, or DSH imports; all logic runs directly under `node --test`.
  */
 import type { ConstraintViolation, ConstraintWarning } from "../../draft-constraints.ts";
+import { DRAFT_LIMITS } from "../../draft-limits.ts";
 import type { DraftBrief, DraftCorrection } from "../../types.ts";
 import {
   effectiveExecutorOf,
   inspectDraftConflicts,
   needsBodyReauthorization,
+  type DraftReferenceRecord,
   type DraftReviewItem,
   type DraftSourceRecord,
   type DraftTurnIntent,
@@ -17,6 +22,13 @@ import {
   type EvidenceRecord,
   type EvidenceStatus,
 } from "./draft-session.ts";
+import {
+  isDraftReceiverReady,
+  type DraftHostViewKind,
+  type DraftTargetProbeState,
+  type DraftWorkspaceHostSnapshot,
+} from "./draft-workspace-host.ts";
+import type { PromptEnhancerKey } from "./i18n.ts";
 
 export interface RoundBadge {
   readonly kind: "active" | "completed";
@@ -40,7 +52,7 @@ export function projectStoppedDirectIntent(ws: DraftWorkspaceSession): DraftTurn
   return { action: "start", mode: "direct" };
 }
 
-export function hasUnsubmittedQuestionDraft(ws: DraftWorkspaceSession): boolean {
+function hasUnsubmittedQuestionDraft(ws: DraftWorkspaceSession): boolean {
   if (ws.step !== "questions") return false;
   for (const q of ws.questions) {
     const draft = ws.answerDrafts[q.id];
@@ -51,16 +63,7 @@ export function hasUnsubmittedQuestionDraft(ws: DraftWorkspaceSession): boolean 
   return false;
 }
 
-export interface QuestionControlItem {
-  readonly id: string;
-  readonly selected: readonly string[];
-  readonly text: string;
-  readonly hasValidAnswer: boolean;
-}
-
 export interface QuestionControlsProjection {
-  readonly items: readonly QuestionControlItem[];
-  readonly hasAnyAnswer: boolean;
   readonly canContinue: boolean;
   readonly canGenerateDirect: boolean;
   readonly mayGenerateNotice: "explore" | "revise" | "initial";
@@ -71,27 +74,13 @@ export function projectQuestionControls(
   canSubmitSmart: boolean,
   canSubmitDirect: boolean,
 ): QuestionControlsProjection {
-  const items: QuestionControlItem[] = ws.questions.map((q) => {
-    const draft = ws.answerDrafts[q.id] ?? { selected: [], text: "" };
-    const selected = q.type === "text"
-      ? []
-      : draft.selected.filter((opt) => q.options.includes(opt));
-    const trimmed = draft.text.trim();
-    const hasValidAnswer = q.type === "text"
-      ? trimmed.length > 0
-      : selected.length > 0 || trimmed.length > 0;
-    return { id: q.id, selected, text: draft.text, hasValidAnswer };
-  });
-  const hasAnyAnswer = items.some((item) => item.hasValidAnswer);
   const mayGenerateNotice = ws.exploreGroup
     ? "explore"
     : ws.pendingRevision
       ? "revise"
       : "initial";
   return {
-    items,
-    hasAnyAnswer,
-    canContinue: canSubmitSmart && hasAnyAnswer,
+    canContinue: canSubmitSmart && hasUnsubmittedQuestionDraft(ws),
     canGenerateDirect: canSubmitDirect,
     mayGenerateNotice,
   };
@@ -141,15 +130,6 @@ export interface BriefSummaryProjection {
   };
   readonly toVerify: readonly string[];
   readonly sources: readonly DraftSourceRecord[];
-  readonly defaultExpanded: {
-    readonly understanding: true;
-    readonly attention: true;
-    readonly confirmed: false;
-    readonly assumptionsAndMissing: false;
-    readonly toVerify: false;
-    readonly sources: false;
-    readonly history: false;
-  };
 }
 
 const CONFIRMED_ORIGINS = new Set<EvidenceRecord["origin"]>([
@@ -166,7 +146,6 @@ function isEditableEvidence(ev: EvidenceRecord): boolean {
 
 export function projectBriefSummary(
   ws: DraftWorkspaceSession,
-  warnings: readonly ConstraintWarning[],
   opts?: { readonly hasPendingCorrectionDraft?: boolean },
 ): BriefSummaryProjection {
   const diverged = ws.result !== undefined && ws.result.requirementsRevision !== ws.requirementsRevision;
@@ -226,9 +205,10 @@ export function projectBriefSummary(
   const constraintCheck = ws.result
     ? inspectDraftConflicts(ws, inspectedBody)
     : { ok: true, violations: [] as readonly ConstraintViolation[], warnings: [] as readonly ConstraintWarning[] };
+  const resultWarnings = ws.result?.warnings ?? [];
   const mergedWarnings: ConstraintWarning[] = [];
   const seenWarnings = new Set<string>();
-  for (const w of [...warnings, ...constraintCheck.warnings]) {
+  for (const w of [...resultWarnings, ...constraintCheck.warnings]) {
     const key = `${w.code}:${w.sourceId}`;
     if (!seenWarnings.has(key)) {
       seenWarnings.add(key);
@@ -281,15 +261,6 @@ export function projectBriefSummary(
     },
     toVerify,
     sources: ws.sources,
-    defaultExpanded: {
-      understanding: true,
-      attention: true,
-      confirmed: false,
-      assumptionsAndMissing: false,
-      toVerify: false,
-      sources: false,
-      history: false,
-    },
   };
 }
 
@@ -398,7 +369,6 @@ export interface CorrectionImpactPreview {
   readonly directlyAffected: readonly EvidenceRecord[];
   readonly subsequentAnswers: readonly EvidenceRecord[];
   readonly willDivergeFromDraft: boolean;
-  readonly preservesRoundCount: boolean;
 }
 
 export function previewCorrectionImpact(ws: DraftWorkspaceSession, targetId: string): CorrectionImpactPreview {
@@ -448,7 +418,6 @@ export function previewCorrectionImpact(ws: DraftWorkspaceSession, targetId: str
     directlyAffected,
     subsequentAnswers,
     willDivergeFromDraft: ws.result !== undefined,
-    preservesRoundCount: ws.roundCount > 0,
   };
 }
 
@@ -458,9 +427,6 @@ export interface OldDraftDiffProjection {
   readonly oldDeliverable: string | null;
   readonly currentGoal: string | null;
   readonly currentDeliverable: string | null;
-  readonly supersededItems: readonly EvidenceRecord[];
-  readonly needsReviewItems: readonly EvidenceRecord[];
-  readonly newCorrections: readonly EvidenceRecord[];
   readonly violations: readonly ConstraintViolation[];
   readonly reauthRequired: boolean;
   readonly canAdopt: boolean;
@@ -471,9 +437,6 @@ export function projectOldDraftDiff(ws: DraftWorkspaceSession): OldDraftDiffProj
   const diverged = result !== undefined && result.requirementsRevision !== ws.requirementsRevision;
   const violations = result ? inspectDraftConflicts(ws, result.modelBody).violations : [];
   const reauthRequired = result !== undefined && needsBodyReauthorization(ws, result.modelBody);
-  const supersededItems = ws.evidence.filter((ev) => ev.status === "superseded");
-  const needsReviewItems = ws.evidence.filter((ev) => ev.status === "needs-review");
-  const newCorrections = ws.evidence.filter((ev) => ev.origin === "correction" && ev.status === "active");
 
   return {
     diverged,
@@ -481,11 +444,176 @@ export function projectOldDraftDiff(ws: DraftWorkspaceSession): OldDraftDiffProj
     oldDeliverable: result?.basisValid ? result.basis.deliverable : null,
     currentGoal: ws.brief ? ws.brief.goal : null,
     currentDeliverable: ws.brief ? ws.brief.deliverable : null,
-    supersededItems,
-    needsReviewItems,
-    newCorrections,
     violations,
     reauthRequired,
     canAdopt: result !== undefined && violations.length === 0 && !reauthRequired,
   };
+}
+
+// ── Reauthorization scope summary ───────────────────────────────────────────
+
+export interface ReauthScopeSummary {
+  readonly revokedChatCount: number;
+  readonly revokedEvidenceCount: number;
+  readonly briefExcluded: boolean;
+}
+
+export function projectReauthScopeSummary(ws: DraftWorkspaceSession): ReauthScopeSummary {
+  return {
+    revokedChatCount: ws.auth.revokedSourceIds.length,
+    revokedEvidenceCount: ws.evidence.filter((ev) => ev.status === "revoked").length,
+    briefExcluded: ws.briefTainted || (ws.result !== undefined && !ws.result.basisValid),
+  };
+}
+
+// ── Reference material editor projection ────────────────────────────────────
+
+export interface ReferenceEditorProjection {
+  readonly rows: readonly DraftReferenceRecord[];
+  readonly nonEmptyCount: number;
+  readonly totalChars: number;
+  readonly exceedsLimit: boolean;
+  readonly canAdd: boolean;
+}
+
+export function projectReferenceEditor(ws: Pick<DraftWorkspaceSession, "references">): ReferenceEditorProjection {
+  const rows: readonly DraftReferenceRecord[] = ws.references.length > 0
+    ? ws.references
+    : [{ id: "ref1", purpose: "background", text: "" }];
+  const nonEmptyCount = ws.references.filter((r) => r.text.trim().length > 0).length;
+  const totalChars = rows.reduce((sum, r) => sum + r.text.length, 0);
+  const exceedsLimit = totalChars > DRAFT_LIMITS.references;
+  return {
+    rows,
+    nonEmptyCount,
+    totalChars,
+    exceedsLimit,
+    canAdd: !exceedsLimit && totalChars < DRAFT_LIMITS.references,
+  };
+}
+
+// ── Receiver status & step title ────────────────────────────────────────────
+
+export type ReceiverStatusProjection =
+  | { readonly kind: "target"; readonly text: string; readonly tone: "success" }
+  | { readonly kind: "key"; readonly key: PromptEnhancerKey; readonly tone?: "warn" };
+
+export function projectReceiverStatus(probe: DraftTargetProbeState): ReceiverStatusProjection {
+  switch (probe.kind) {
+    case "ready":
+      return { kind: "target", text: `${probe.target.provider} / ${probe.target.model}`, tone: "success" };
+    case "probing":
+      return { kind: "key", key: "ai.draft.receiverProbing" };
+    case "not-configured":
+      return { kind: "key", key: "ai.draft.receiverNotConfigured", tone: "warn" };
+    case "unavailable":
+      return { kind: "key", key: probe.reason === "no-llm" ? "ai.code.noLlm" : "ai.code.route", tone: "warn" };
+    case "incompatible":
+      return { kind: "key", key: "ai.draft.error.versionIncompatible", tone: "warn" };
+    case "stale":
+      return { kind: "key", key: "ai.draft.error.targetStale", tone: "warn" };
+    case "error":
+      return { kind: "key", key: probe.errorKey, tone: "warn" };
+    case "idle":
+      return { kind: "key", key: "ai.draft.receiverSelect" };
+  }
+}
+
+export function projectDraftStepTitle(
+  snapshot: Pick<DraftWorkspaceHostSnapshot, "view" | "workspace">,
+): PromptEnhancerKey {
+  const { view, workspace: ws } = snapshot;
+  if (view.kind === "report") return "ai.checkReport";
+  if (view.kind === "template") return "ai.refined";
+  if (view.kind === "error") return view.failedOperation === "check" ? "ai.check" : "ai.refine";
+  if (view.saving) return "ai.saving";
+  if (!ws) return "ai.draft.title";
+  if (ws.step === "questions") return "ai.draft.stepQuestions";
+  if (ws.step === "checkpoint") return "ai.draft.stepCheckpoint";
+  if (ws.step === "stopped") return "ai.draft.stepStopped";
+  if (ws.step === "result") return "ai.draft.result";
+  return "ai.draft.title";
+}
+
+// ── Result action gates ─────────────────────────────────────────────────────
+
+export interface ResultActionsProjection {
+  readonly displayBody: string;
+  readonly canCheck: boolean;
+  readonly canRefine: boolean;
+  readonly canCopyBody: boolean;
+  readonly canApplyBody: boolean;
+}
+
+export function projectResultActions(
+  snapshot: Pick<DraftWorkspaceHostSnapshot, "view" | "workspace" | "targetProbe">,
+): ResultActionsProjection {
+  const ws = snapshot.workspace;
+  if (!ws) {
+    return { displayBody: "", canCheck: false, canRefine: false, canCopyBody: false, canApplyBody: false };
+  }
+  const displayBody = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
+  const receiverReady = isDraftReceiverReady(snapshot);
+  const canCheck = receiverReady && !ws.viewingOldDraft && Boolean(ws.body.trim());
+  return {
+    displayBody,
+    canCheck,
+    canRefine: canCheck,
+    canCopyBody: !snapshot.view.waiting && Boolean(displayBody.trim()),
+    canApplyBody: !snapshot.view.waiting
+      && !ws.viewingOldDraft
+      && !ws.pendingOverwrite
+      && !ws.pendingUndoConfirm
+      && Boolean(ws.body.trim()),
+  };
+}
+
+// ── Escape key priority chain ───────────────────────────────────────────────
+
+export interface DraftEscapeState {
+  readonly saving: boolean;
+  readonly fillTargetOpen: boolean;
+  readonly composerApplyConfirm: boolean;
+  readonly hasUndoConfirm: boolean;
+  readonly viewKind: DraftHostViewKind;
+  readonly pickerOpen: boolean;
+  readonly moreOpen: boolean;
+  readonly correctionOpen: boolean;
+  readonly examplesOpen: boolean;
+  readonly chatPreviewOpen: boolean;
+  readonly reauthPending: boolean;
+  readonly contextOpen: boolean;
+}
+
+export type DraftEscapeAction =
+  | "ignore"
+  | "closeFillTarget"
+  | "cancelComposerApply"
+  | "cancelUndo"
+  | "backToDraft"
+  | "closePicker"
+  | "closeMore"
+  | "closeCorrection"
+  | "closeExamples"
+  | "cancelChatPreview"
+  | "cancelReauth"
+  | "closeContext"
+  | "hideWorkspace";
+
+export function resolveDraftEscapeAction(state: DraftEscapeState): DraftEscapeAction {
+  if (state.saving) return "ignore";
+  if (state.fillTargetOpen) return "closeFillTarget";
+  if (state.composerApplyConfirm) return "cancelComposerApply";
+  if (state.hasUndoConfirm) return "cancelUndo";
+  if (state.viewKind === "report" || state.viewKind === "template" || state.viewKind === "error") {
+    return "backToDraft";
+  }
+  if (state.pickerOpen) return "closePicker";
+  if (state.moreOpen) return "closeMore";
+  if (state.correctionOpen) return "closeCorrection";
+  if (state.examplesOpen) return "closeExamples";
+  if (state.chatPreviewOpen) return "cancelChatPreview";
+  if (state.reauthPending) return "cancelReauth";
+  if (state.contextOpen) return "closeContext";
+  return "hideWorkspace";
 }
