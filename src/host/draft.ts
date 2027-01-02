@@ -20,7 +20,7 @@ import {
   type EffectiveHardConstraint,
   type HardRuleId,
 } from "../draft-constraints.ts";
-import { readDraftSources } from "./draft-search.ts";
+import { parseDraftSourceUrl } from "./draft-search.ts";
 import { readJsonObject } from "./structured-output.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -216,7 +216,12 @@ function readTurnInput(value: unknown, ids: Set<string>): DraftTurnInput {
         ...(s.title === undefined ? {} : { title: bounded(s.title, limits.title) }),
         ...(s.snippet === undefined ? {} : { snippet: bounded(s.snippet, limits.snippet) }) };
     });
-    if (readDraftSources(sources).length !== sources.length) throw invalid;
+    const seenUrls = new Set<string>();
+    for (const source of sources) {
+      const href = parseDraftSourceUrl(source.url);
+      if (!href || seenUrls.has(href)) throw invalid;
+      seenUrls.add(href);
+    }
     input.sources = sources;
   }
   if (raw.evidence !== undefined) input.evidence = list(raw.evidence).map((entry): DraftEvidence => {

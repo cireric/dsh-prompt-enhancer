@@ -281,3 +281,18 @@ test('检查只带最小依据，增强只带目标与正文；请求错误仍�
     assert.deepEqual(draft.readDraftRefineRequest({ ...refine, ...extra }), { ok: false, code: 'invalid-input' });
   }
 });
+
+test('readDraftTurn sources 严格校验无凭据 http(s) URL 与规范化去重，超长不截断', () => {
+  accepts(withInput({ sources: [{ id: 's1', url: 'https://example.com', title: 'OK' }] }));
+  rejects(withInput({ sources: [{ id: 's1', url: 'https://user:pass@example.com' }] }));
+  rejects(withInput({ sources: [{ id: 's1', url: 'file:///etc/passwd' }] }));
+  rejects(withInput({
+    sources: [
+      { id: 's1', url: 'https://example.com' },
+      { id: 's2', url: 'https://example.com/' },
+    ],
+  }));
+  rejects(withInput({
+    sources: [{ id: 's1', url: 'https://example.com', title: 'x'.repeat(181) }],
+  }), limit);
+});

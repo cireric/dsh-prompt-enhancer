@@ -34,7 +34,7 @@ import { getSettings, isSettingsAvailable, updateSettings } from "./settings.ts"
 import { safeErrorCode, startReviewTrace, type ReviewTrace } from "./review-trace.ts";
 import { readTemplateVariables } from "../template-variables.ts";
 import { IMPORT_REQUEST_OVERHEAD, MAX_REQUEST_BODY_BYTES } from "../backup-transfer.ts";
-import { API_PREFIX, type DraftTurnRequest, type Prompt, type PromptSort, type PromptWritablePatch } from "../types.ts";
+import { API_PREFIX, type DraftTarget, type DraftTurnRequest, type Prompt, type PromptSort, type PromptWritablePatch } from "../types.ts";
 
 /** 路由注册对象（与 `@deepseek-ai/dsh-host-webserver` 的 `WebRoute` 对齐）。 */
 export interface PromptEnhancerRoute {
@@ -122,12 +122,10 @@ function failDraft(res: ServerResponse, code: DraftFailureCode, detail?: string,
 
 /** 仅宿主明确确认无任何可撤回材料或派生状态时允许同目标诊断一次（T5.1）。 */
 function isNonRevocableTurn(request: DraftTurnRequest): boolean {
+  if (request.action !== "start") return false;
   const { input } = request;
-  if (input.chat?.length || input.references?.length || input.sources?.length) return false;
-  if (input.brief !== undefined || input.evidence?.length) return false;
-  if (request.action === "explore" || request.action === "revise") return false;
-  if ("revision" in request && request.revision !== undefined) return false;
-  return request.action === "start";
+  return !input.chat?.length && !input.references?.length && !input.sources?.length
+    && input.brief === undefined && !input.evidence?.length;
 }
 
 function isDraftProtocolPath(seg: string[]): boolean {
@@ -143,17 +141,23 @@ function isDraftNoStoreRoute(method: string, seg: string[]): boolean {
 
 function draftAuthFromHost(host: HostBinding, target: unknown, material?: "non-revocable"): ai.DraftAuthResult {
   if (!host.draft) return { ok: false, code: "no-llm" };
-  return host.draft.authorizeDetailed(target, material);
+  return host.draft.authorize(target, material);
 }
 
-function resolveDraftFailureCode(host: HostBinding, code: string, call?: ai.DraftCall): DraftFailureCode {
-  if (code === "route" && call && !call.current()) {
-    const status = host.draft?.status() ?? { status: "unavailable" as const, reason: "no-llm" as const };
-    if (status.status === "not-configured") return "not-configured";
-    if (status.status === "unavailable") return status.reason;
-    return "target-stale";
-  }
-  return Object.hasOwn(DRAFT_FAILURE_STATUS, code) ? (code as DraftFailureCode) : "unknown";
+async function handleDraftPost<TReq extends { readonly target: DraftTarget }, TRes>(
+  ctx: RouteContext,
+  read: (body: unknown) => { readonly ok: true; readonly value: TReq } | { readonly ok: false; readonly code: "invalid-input" | "input-limit" },
+  run: (value: TReq, call: ai.DraftCall) => Promise<{ ok: true; value: TRes } | { ok: false; code: string; detail?: string }>,
+  materialOf?: (value: TReq) => "non-revocable" | undefined,
+): Promise<void> {
+  const { req, res, host, trace, signal } = ctx;
+  const parsed = read(await readBody(req, res, signal));
+  if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
+  const auth = draftAuthFromHost(host, parsed.value.target, materialOf?.(parsed.value));
+  if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
+  const outcome = await run(parsed.value, auth.call);
+  if (!outcome.ok) return failDraft(res, auth.call.resolveFailure(outcome.code), outcome.detail, trace);
+  return ok(res, outcome.value);
 }
 
 /**
@@ -618,7 +622,6 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     pattern: "GET /ai/draft/target",
     match: shape("ai", "draft", "target"),
     handle: ({ res, host, trace }) => {
-      res.setHeader("Cache-Control", "no-store");
       const status = host.draft?.status() ?? { status: "unavailable" as const, reason: "no-llm" as const };
       trace?.("target-probe", {
         result: status.status,
@@ -631,55 +634,38 @@ export const ROUTE_SPECS: readonly RouteSpec[] = [
     method: "POST",
     pattern: "POST /ai/draft",
     match: shape("ai", "draft"),
-    handle: ({ res, trace }) => {
-      res.setHeader("Cache-Control", "no-store");
-      return failDraft(res, "version-incompatible", undefined, trace);
-    },
+    handle: ({ res, trace }) => failDraft(res, "version-incompatible", undefined, trace),
   },
   {
     method: "POST",
     pattern: "POST /ai/draft/turn",
     match: shape("ai", "draft", "turn"),
-    handle: async ({ req, res, host, trace, signal }) => {
-      res.setHeader("Cache-Control", "no-store");
-      const parsed = readDraftTurn(await readBody(req, res, signal));
-      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
-      const auth = draftAuthFromHost(host, parsed.value.target, isNonRevocableTurn(parsed.value) ? "non-revocable" : undefined);
-      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
-      const result = await ai.draftTurnCore(parsed.value, getSettings(host), trace, signal, auth.call);
-      if (!result.ok) return failDraft(res, resolveDraftFailureCode(host, result.code, auth.call), result.detail, trace);
-      return ok(res, result.value);
-    },
+    handle: (ctx) => handleDraftPost(
+      ctx,
+      readDraftTurn,
+      (v, call) => ai.draftTurnCore(v, getSettings(ctx.host), ctx.trace, ctx.signal, call),
+      (v) => (isNonRevocableTurn(v) ? "non-revocable" : undefined),
+    ),
   },
   {
     method: "POST",
     pattern: "POST /ai/draft/check",
     match: shape("ai", "draft", "check"),
-    handle: async ({ req, res, host, trace, signal }) => {
-      res.setHeader("Cache-Control", "no-store");
-      const parsed = readDraftCheckRequest(await readBody(req, res, signal));
-      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
-      const auth = draftAuthFromHost(host, parsed.value.target);
-      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
-      const checked = await ai.draftCheckCore(parsed.value, getSettings(host), trace, signal, auth.call);
-      if (!checked.ok) return failDraft(res, resolveDraftFailureCode(host, checked.code, auth.call), checked.detail, trace);
-      return ok(res, checked.value);
-    },
+    handle: (ctx) => handleDraftPost(
+      ctx,
+      readDraftCheckRequest,
+      (v, call) => ai.draftCheckCore(v, getSettings(ctx.host), ctx.trace, ctx.signal, call),
+    ),
   },
   {
     method: "POST",
     pattern: "POST /ai/draft/refine",
     match: shape("ai", "draft", "refine"),
-    handle: async ({ req, res, host, trace, signal }) => {
-      res.setHeader("Cache-Control", "no-store");
-      const parsed = readDraftRefineRequest(await readBody(req, res, signal));
-      if (!parsed.ok) return failDraft(res, parsed.code, undefined, trace);
-      const auth = draftAuthFromHost(host, parsed.value.target);
-      if (!auth.ok) return failDraft(res, auth.code, undefined, trace);
-      const refined = await ai.draftRefineCore(parsed.value, getSettings(host), trace, signal, auth.call);
-      if (!refined.ok) return failDraft(res, resolveDraftFailureCode(host, refined.code, auth.call), refined.detail, trace);
-      return ok(res, refined.value);
-    },
+    handle: (ctx) => handleDraftPost(
+      ctx,
+      readDraftRefineRequest,
+      (v, call) => ai.refinePromptCore(v.body, getSettings(ctx.host), [], { trace: ctx.trace, signal: ctx.signal, restricted: call }),
+    ),
   },
   {
     method: "POST",
@@ -900,7 +886,6 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     if (lifetime?.aborted && e === lifetime.reason) return fail(res, 503, "插件已卸载");
     if (e instanceof BadRequest) {
       if (method === "POST" && isDraftProtocolPath(seg)) {
-        res.setHeader("Cache-Control", "no-store");
         return failDraft(res, e.code ?? "invalid-input", undefined, trace);
       }
       return fail(res, 400, e.message);
@@ -913,7 +898,6 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
     if (trace) trace("request-threw", { code: safeErrorCode(e) });
     else console.error("[prompt-enhancer] 未预期错误 " + method + " " + url.pathname, e);
     if (method === "POST" && isDraftProtocolPath(seg)) {
-      res.setHeader("Cache-Control", "no-store");
       return failDraft(res, "unknown", undefined, trace);
     }
     return fail(res, 500, "internal error");

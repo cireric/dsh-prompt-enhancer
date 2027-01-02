@@ -65,8 +65,12 @@ test("起草、重生、带依据检查绕过旧缓存且不回填，追踪不�
       } };
     },
   }, host, () => 1));
-  const call = host.draft.authorize(host.draft.target());
-  const target = host.draft.target();
+  const status = host.draft.status();
+  assert.equal(status.status, "ready");
+  const target = status.target;
+  const auth = host.draft.authorize(target);
+  assert.equal(auth.ok, true);
+  const call = auth.call;
   const brief = { goal: "g", stage: "execute", deliverable: "d", items: [] };
   const turn = { action: "start", mode: "direct", target, input: { idea: "PRIVATE_INPUT" } };
   const checkReq = { target, body: "PRIVATE_BODY", basis: { idea: "PRIVATE_INPUT" } };
@@ -75,7 +79,7 @@ test("起草、重生、带依据检查绕过旧缓存且不回填，追踪不�
   assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
   assert.equal((await run()).value.body, "PRIVATE_OUTPUT");
   assert.deepEqual((await ai.draftCheckCore(checkReq, host.config, trace, undefined, call)).value, { findings: [] });
-  assert.equal((await ai.draftRefineCore(refineReq, host.config, trace, undefined, call)).ok, false);
+  assert.equal((await ai.refinePromptCore(refineReq.body, host.config, [], { trace, restricted: call })).ok, false);
   assert.equal(received.length, 4);
   assert.equal(reads.mock.callCount(), 0);
   assert.equal(writes.mock.callCount(), 0);

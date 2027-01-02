@@ -26,7 +26,7 @@ const store = await import("../src/host/store.ts");
 const { api, ApiError, AI_PROBE_TIMEOUT_MS } = await import("../src/client/utils/api.ts");
 const { STRUCTURED_AI_TOTAL_BUDGET_MS } = await import("../src/host/ai-budget.ts");
 const { fakeReq, fakeRes, makeDispatch } = await import("./helpers/fake-http.mjs");
-const { bindDraft } = await import("./helpers/draft-runtime.mjs");
+const { authCall, bindDraft, readyTarget } = await import("./helpers/draft-runtime.mjs");
 const { MAX_REQUEST_BODY_BYTES } = await import("../src/backup-transfer.ts");
 
 const stop = { type: "finish", reason: { kind: "stop" } };
@@ -228,7 +228,7 @@ test("POST /ai/draft/turn：剥离 target 后发给模型，返回结果与 acce
     },
   }, host);
   t.after(binding.release);
-  const target = host.draft.target();
+  const target = readyTarget(host);
   const req = { action: "start", mode: "direct", target, input: { idea: "只读分析构建日志", executor: "只读代理" } };
   const expected = acceptDraftTurnCandidate(raw, req);
   assert.equal(expected.ok, true);
@@ -262,7 +262,7 @@ test("POST /ai/draft/turn：低置信 warnings 随结果独立返回，不改写
   const req = {
     action: "start",
     mode: "direct",
-    target: host.draft.target(),
+    target: readyTarget(host),
     input: {
       idea: "整理方案",
       references: [{ id: "r1", purpose: "background", text: "已确认采用 Next.js" }],
@@ -331,7 +331,7 @@ test("POST /ai/draft/turn：验收拒绝发生于 candidate-accepted 之前（�
     },
   }, host);
   t.after(binding.release);
-  const target = host.draft.target();
+  const target = readyTarget(host);
 
   for (let i = 0; i < badOutputs.length; i++) {
     idx = i;
@@ -361,7 +361,7 @@ test("POST /ai/draft/turn：无材料初生可在同目标 A 内诊断一次；�
     },
   }, host);
   t.after(binding.release);
-  const target = host.draft.target();
+  const target = readyTarget(host);
 
   // 无可撤回材料的 fresh start → 同目标诊断一次（共 2 次，B 为 0）
   const fresh = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "direct", target, input: { idea: "写邮件" } });
@@ -431,7 +431,7 @@ test("授权失败/未配置/无 LLM/输入非法/超限：零模型调用且按
   host.config = { aiProvider: "A", aiModel: "chat" };
   binding = bindDraft(runtime, host);
   t.after(binding.release);
-  const valid = host.draft.target();
+  const valid = readyTarget(host);
   for (const bad of [{ ...valid, bindingVersion: "old" }, { ...valid, provider: "B" }, { ...valid, model: "other" }]) {
     const res = await dispatch("POST", "/ai/draft/turn", baseBody(bad));
     assert.equal(res.status, 409);
@@ -500,7 +500,7 @@ test("途中换绑返回 409 target-stale，取消中止流且无后续调用，
   // ① 途中换绑 → 409 target-stale
   swapOnStream = true;
   const stale = await dispatch("POST", "/ai/draft/turn", {
-    action: "start", mode: "direct", target: host.draft.target(), input: { idea: "PRIVATE_IDEA" },
+    action: "start", mode: "direct", target: readyTarget(host), input: { idea: "PRIVATE_IDEA" },
   });
   assert.equal(stale.status, 409);
   assert.equal(stale.headers["Cache-Control"], "no-store");
@@ -509,7 +509,7 @@ test("途中换绑返回 409 target-stale，取消中止流且无后续调用，
 
   // ② 超时 → 503 timeout
   const timedOut = await dispatch("POST", "/ai/draft/turn", {
-    action: "start", mode: "direct", target: host.draft.target(), input: { idea: "PRIVATE_IDEA" },
+    action: "start", mode: "direct", target: readyTarget(host), input: { idea: "PRIVATE_IDEA" },
   });
   assert.equal(timedOut.status, 503);
   assert.equal(timedOut.headers["Cache-Control"], "no-store");
@@ -520,7 +520,7 @@ test("途中换绑返回 409 target-stale，取消中止流且无后续调用，
   const beforeCancel = calls;
   const res = Object.assign(new EventEmitter(), fakeRes());
   const pending = makeRoutes(host)[0].handler(fakeReq("POST", API_PREFIX + "/ai/draft/turn", {
-    action: "start", mode: "direct", target: host.draft.target(), input: { idea: "PRIVATE_CANCEL_IDEA" },
+    action: "start", mode: "direct", target: readyTarget(host), input: { idea: "PRIVATE_CANCEL_IDEA" },
   }), res);
   const signal = await started.promise;
   res.emit("close");
@@ -550,7 +550,7 @@ test("POST /ai/draft/check 仅附最小依据；POST /ai/draft/refine 不附词�
     },
   }, host);
   t.after(binding.release);
-  const target = host.draft.target();
+  const target = readyTarget(host);
 
   // draft/check 拒绝夹带 chat / references / sources / history
   for (const extra of [{ chat: [] }, { references: [] }, { sources: [] }, { history: [] }]) {
@@ -599,7 +599,7 @@ test("T6 兼容矩阵：旧 /ai/draft 与带 draftContext 的 /ai/check 即使 t
     stream() { calls++; return fakeStream([JSON.stringify({ findings: [] }), stop])(); },
   }, host);
   t.after(binding.release);
-  const valid = host.draft.target();
+  const valid = readyTarget(host);
 
   for (const [path, body] of [
     ["/ai/draft", { idea: "写邮件" }],
@@ -667,8 +667,8 @@ test("draftTurnCore parse 失败时在 trace 记录安全静态 reason 并在第
     },
   }, host);
   t.after(binding.release);
-  const valid = host.draft.target();
-  const call = host.draft.authorize(valid, "non-revocable");
+  const valid = readyTarget(host);
+  const call = authCall(host, valid, "non-revocable");
   const outcome = await ai.draftTurnCore(
     { action: "start", mode: "smart", target: valid, input: { idea: "PRIVATE_IDEA" } },
     host.config,
@@ -711,8 +711,8 @@ test("draftTurnCore evidence 失败时在 retryDiagnosis 携带静态中文说�
     },
   }, host);
   t.after(binding.release);
-  const valid = host.draft.target();
-  const call = host.draft.authorize(valid, "non-revocable");
+  const valid = readyTarget(host);
+  const call = authCall(host, valid, "non-revocable");
   const outcome = await ai.draftTurnCore(
     { action: "start", mode: "smart", target: valid, input: { idea: "PRIVATE_IDEA" } },
     host.config,
@@ -744,7 +744,7 @@ test("09 POST /ai/draft/turn 中 assistant 聊天消息自称确认不得提升�
     },
   }, host);
   t.after(binding.release);
-  const target = host.draft.target();
+  const target = readyTarget(host);
   const res = await dispatch("POST", "/ai/draft/turn", {
     action: "start",
     mode: "direct",

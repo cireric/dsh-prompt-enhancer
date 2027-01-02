@@ -29,13 +29,13 @@ const { API_PREFIX } = await import("../src/types.ts");
 const ai = await import("../src/host/ai.ts");
 const { fakeReq, fakeRes, makeDispatch } = await import("./helpers/fake-http.mjs");
 
-const { bindDraft } = await import("./helpers/draft-runtime.mjs");
+const { bindDraft, readyTarget } = await import("./helpers/draft-runtime.mjs");
 const host = {};
 const send = makeDispatch({ makeRoutes: () => makeRoutes(host), API_PREFIX });
 const TEST_BRIEF = { goal: "测试目标", stage: "execute", deliverable: "提示词", items: [] };
 function dispatch(method, path, body) {
   if (path === "/ai/draft/turn" || path === "/ai/draft/check" || path === "/ai/draft/refine") {
-    return send(method, path, { ...body, target: host.draft?.target() });
+    return send(method, path, { ...body, target: readyTarget(host) });
   }
   return send(method, path, body);
 }
@@ -51,7 +51,7 @@ test("旧起草和带依据检查即使有合法目标也返回 409 version-inco
     calls.push(provider);
     return fakeStream(["invalid", { type: "finish", reason: { kind: "stop" } }])();
   } }, host);
-  const valid = host.draft.target();
+  const valid = readyTarget(host);
   for (const [path, body] of [["draft", { idea: "idea" }], ["check", { body: "body", draftContext: { idea: "idea" } }]]) {
     for (const target of [undefined, valid, { ...valid, bindingVersion: "old" }]) {
       const result = await send("POST", "/ai/" + path, { ...body, target });
@@ -79,7 +79,7 @@ test("可撤回材料即使断连迟到也只发 A 一次；A 不可用不发现
   const input = {
     action: "start",
     mode: "direct",
-    target: targetHost.draft.target(),
+    target: readyTarget(targetHost),
     input: { idea: "idea", references: [{ id: "r1", purpose: "background", text: "material" }] },
   };
   for (const code of ["schema-mismatch", "route"]) {
@@ -458,7 +458,7 @@ test("起草只在同一目标诊断，180 秒首试扣除后余 35 秒", async 
       return fakeStream([{ type: "finish", reason: { kind: "aborted" } }])();
     },
   }, host);
-  const target = host.draft.target();
+  const target = readyTarget(host);
   const result = await ai.draftTurnCore({ action: "start", mode: "direct", target, input: { idea: "test" } }, host.config, undefined, undefined, call());
   assert.equal(result.code, "timeout");
   assert.deepEqual(calls, [["fake", 8192], ["fake", 8192]]);
@@ -689,7 +689,7 @@ test("从想法起草：第二步恢复被截断的 JSON 并保留澄清回答",
   }, host);
   const first = await dispatch("POST", "/ai/draft/turn", { action: "start", mode: "smart", input: { idea } });
   assert.deepEqual(first.envelope, { ok: true, data: clarify });
-  const target = host.draft.target();
+  const target = readyTarget(host);
   const second = await ai.draftTurnCore(
     { action: "answer", mode: "direct", target, input: { idea }, turn: { id: "t1", answers } },
     host.config, undefined, undefined, call(),
@@ -731,7 +731,7 @@ test("起草与改写：向模型传入执行环境，反馈基于当前编辑�
   assert.deepEqual(seen[0].input, { action: "start", mode: "direct", input: { idea, executor } });
   assert.match(seen[0].system, /执行者实际可见的信息、可用的工具与权限/);
 
-  const target = host.draft.target();
+  const target = readyTarget(host);
   const second = await ai.draftTurnCore(
     { action: "revise", mode: "direct", target, input: { idea, executor }, revision },
     host.config, undefined, undefined, call(),

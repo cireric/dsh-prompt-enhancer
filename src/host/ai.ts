@@ -54,8 +54,9 @@ import { parseCheckRevision, parsePromptCheck } from "./check.ts";
 import { acceptDraftTurnCandidate } from "./draft.ts";
 import { buildDraftSystemPrompt } from "./draft-prompt.ts";
 import { executionLiterals, extractVariables, preservesLiterals, placeholderLiterals, stripAiFillerDetailed } from "../text.ts";
+import { DRAFT_FAILURE_STATUS, type DraftFailureCode } from "../draft-limits.ts";
 import type {
-  AiSelectable, DraftCheckRequest, DraftRefineRequest, DraftTarget, DraftTargetStatus, DraftTurnRequest,
+  AiSelectable, DraftCheckRequest, DraftTarget, DraftTargetStatus, DraftTurnRequest,
   DraftTurnResult, PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, SkillDescriptor,
 } from "../types.ts";
 
@@ -101,6 +102,7 @@ export interface DraftCall {
   readonly execution: CandidateExecution;
   readonly route: AiRoute;
   current(): boolean;
+  resolveFailure(code: string): DraftFailureCode;
   readonly allowDiagnosis: boolean;
 }
 export type DraftAuthCode = "no-llm" | "not-configured" | "route" | "target-stale";
@@ -110,10 +112,8 @@ export type DraftAuthResult =
 export interface DraftOwner extends SettingsHostLike {
   draft?: {
     status(): DraftTargetStatus;
-    target(): DraftTarget | undefined;
     invalidate(): void;
-    authorizeDetailed(snapshot: unknown, material?: "non-revocable"): DraftAuthResult;
-    authorize(snapshot: unknown, material?: "non-revocable"): DraftCall | undefined;
+    authorize(snapshot: unknown, material?: "non-revocable"): DraftAuthResult;
   };
 }
 
@@ -186,27 +186,37 @@ export function registerLlm(
       }
       return { status: "ready", target: version };
     },
-    target(): DraftTarget | undefined {
-      const current = draft.status();
-      return current.status === "ready" ? current.target : undefined;
-    },
-    authorizeDetailed(snapshot: unknown, material?: "non-revocable"): DraftAuthResult {
-      const current = draft.status();
-      if (current.status === "not-configured") return { ok: false, code: "not-configured" };
-      if (current.status === "unavailable") return { ok: false, code: current.reason };
-      const target = current.target;
+    authorize(snapshot: unknown, material?: "non-revocable"): DraftAuthResult {
+      const currentStatus = draft.status();
+      if (currentStatus.status === "not-configured") return { ok: false, code: "not-configured" };
+      if (currentStatus.status === "unavailable") return { ok: false, code: currentStatus.reason };
+      const target = currentStatus.target;
       const seen = snapshot as Partial<DraftTarget> | undefined;
       if (seen?.bindingVersion !== target.bindingVersion || seen.provider !== target.provider || seen.model !== target.model) {
         return { ok: false, code: "target-stale" };
       }
+      let staleCode: DraftAuthCode | undefined;
+      const current = (): boolean => {
+        if (staleCode !== undefined) return false;
+        const next = draft.status();
+        if (next.status === "ready" && next.target === target) return true;
+        staleCode = next.status === "not-configured"
+          ? "not-configured"
+          : next.status === "unavailable"
+            ? next.reason
+            : "target-stale";
+        return false;
+      };
+      const resolveFailure = (code: string): DraftFailureCode => {
+        if (code === "route" && (staleCode !== undefined || !current())) {
+          return staleCode ?? "target-stale";
+        }
+        return Object.hasOwn(DRAFT_FAILURE_STATUS, code) ? (code as DraftFailureCode) : "unknown";
+      };
       return {
         ok: true,
-        call: Object.freeze({ execution, route: target, current: () => draft.target() === target, allowDiagnosis: material === "non-revocable" }),
+        call: Object.freeze({ execution, route: target, current, resolveFailure, allowDiagnosis: material === "non-revocable" }),
       };
-    },
-    authorize(snapshot: unknown, material?: "non-revocable"): DraftCall | undefined {
-      const auth = draft.authorizeDetailed(snapshot, material);
-      return auth.ok ? auth.call : undefined;
     },
   };
   if (owner) owner.draft = draft;
@@ -464,13 +474,6 @@ export async function draftCheckCore(
     { preset: "structured", maxTokens: 2048, restricted: draft },
     { trace, signal },
   );
-}
-
-export async function draftRefineCore(
-  request: DraftRefineRequest, settings: PluginSettings, trace?: ReviewTrace, signal?: AbortSignal, draft?: DraftCall,
-): Promise<AiOutcome<AiRefineResult>> {
-  if (!draft) return { ok: false, code: "route" };
-  return refinePromptCore(request.body, settings, [], { trace, signal, restricted: draft });
 }
 
 const CHECK_REVISION_SYSTEM = [

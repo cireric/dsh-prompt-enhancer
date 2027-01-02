@@ -61,7 +61,7 @@ test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route)
   assert.equal(unproven.status, 200);
   assert.equal(unproven.headers["Cache-Control"], "no-store");
   assert.deepEqual(unproven.envelope, { ok: true, data: { status: "unavailable", reason: "route" } });
-  assert.deepEqual(owner.draft.authorizeDetailed({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "route" });
+  assert.deepEqual(owner.draft.authorize({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "route" });
   release();
 
   // ③ 自动发现（空/空）与不完整配置（仅 provider / 仅 model）→ not-configured
@@ -81,7 +81,7 @@ test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route)
     assert.equal(res.status, 200);
     assert.equal(res.headers["Cache-Control"], "no-store");
     assert.deepEqual(res.envelope, { ok: true, data: { status: "not-configured" } });
-    assert.deepEqual(owner.draft.authorizeDetailed({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "not-configured" });
+    assert.deepEqual(owner.draft.authorize({ provider: "demo", model: "chat", bindingVersion: "x" }), { ok: false, code: "not-configured" });
   }
 
   // ③b 非有限代次（如 NaN）→ unavailable / route，不得签发 ready
@@ -93,7 +93,7 @@ test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route)
   assert.deepEqual(nanRev.envelope, { ok: true, data: { status: "unavailable", reason: "route" } });
   revision = 1;
 
-  // ④ 明确配置 + 稳定代次 → ready；旧快照 authorizeDetailed 返回 target-stale
+  // ④ 明确配置 + 稳定代次 → ready；旧快照 authorize 返回 target-stale
   owner.config = { aiProvider: "demo", aiModel: "chat" };
   const ready = await dispatch("GET", "/ai/draft/target");
   assert.equal(ready.status, 200);
@@ -103,10 +103,10 @@ test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route)
   assert.equal(ready.envelope.data.target.model, "chat");
   assert.ok(ready.envelope.data.target.bindingVersion);
   const target = ready.envelope.data.target;
-  assert.equal(owner.draft.authorizeDetailed(target).ok, true);
-  assert.deepEqual(owner.draft.authorizeDetailed({ ...target, bindingVersion: "stale" }), { ok: false, code: "target-stale" });
-  assert.deepEqual(owner.draft.authorizeDetailed({ ...target, provider: "other" }), { ok: false, code: "target-stale" });
-  assert.deepEqual(owner.draft.authorizeDetailed(undefined), { ok: false, code: "target-stale" });
+  assert.equal(owner.draft.authorize(target).ok, true);
+  assert.deepEqual(owner.draft.authorize({ ...target, bindingVersion: "stale" }), { ok: false, code: "target-stale" });
+  assert.deepEqual(owner.draft.authorize({ ...target, provider: "other" }), { ok: false, code: "target-stale" });
+  assert.deepEqual(owner.draft.authorize(undefined), { ok: false, code: "target-stale" });
 
   // ⑤ 卸载后 → unavailable / no-llm
   release();
@@ -118,6 +118,7 @@ test("GET /ai/draft/target：区分 no-llm / not-configured / unavailable(route)
 
 test("起草目标只属于本次注入，连接、设置或注册代次失效不能复活", async (t) => {
   const { registerLlm } = await import("../src/host/ai.ts");
+  const { readyTarget } = await import("./helpers/draft-runtime.mjs");
   const runtime = catalogRuntime("demo");
   const config = { aiProvider: "demo", aiModel: "chat" };
   const a = { config }, b = { config };
@@ -129,41 +130,53 @@ test("起草目标只属于本次注入，连接、设置或注册代次失效�
   };
   const unproven = { config };
   t.after(registerLlm(runtime, unproven));
-  assert.equal(unproven.draft.target(), undefined);
+  assert.equal(readyTarget(unproven), undefined);
   const releaseA = bind(a);
   bind(b);
   for (const field of ["aiProvider", "aiModel"]) {
     const original = config[field];
     for (const value of ["", "  ", { get() { throw new Error("PRIVATE"); } }]) {
       config[field] = value;
-      assert.equal(a.draft.target(), undefined);
+      assert.equal(readyTarget(a), undefined);
     }
     config[field] = original;
   }
-  const first = a.draft.target();
+  const first = readyTarget(a);
   assert.equal(first.provider, "demo");
-  assert.equal(b.draft.authorize(first), undefined);
-  const other = b.draft.target();
+  assert.equal(b.draft.authorize(first).ok, false);
+  const other = readyTarget(b);
   releaseA();
-  assert.deepEqual(b.draft.target(), other);
+  assert.deepEqual(readyTarget(b), other);
   bind(a);
-  assert.equal(a.draft.authorize(first), undefined);
+  assert.equal(a.draft.authorize(first).ok, false);
   for (const change of [() => revision++, () => a.draft.invalidate(), () => {
     delete a.config;
-    assert.equal(a.draft.target(), undefined);
+    assert.equal(readyTarget(a), undefined);
     a.config = config;
   }, () => {
     config.aiModel = "";
-    assert.equal(a.draft.target(), undefined);
+    assert.equal(readyTarget(a), undefined);
     config.aiModel = "chat";
   }]) {
-    const target = a.draft.target();
-    const call = a.draft.authorize(target);
+    const target = readyTarget(a);
+    const auth = a.draft.authorize(target);
+    assert.equal(auth.ok, true);
+    const call = auth.call;
     assert.equal(call.current(), true);
     change();
     assert.equal(call.current(), false);
-    assert.equal(a.draft.authorize(target), undefined);
+    assert.equal(a.draft.authorize(target).ok, false);
   }
+
+  // D74 负样本：current() 首次观测到 not-configured 后立即恢复配置，resolveFailure 仍锁定首次失效码
+  const raceTarget = readyTarget(a);
+  const raceAuth = a.draft.authorize(raceTarget);
+  assert.equal(raceAuth.ok, true);
+  config.aiModel = "";
+  assert.equal(raceAuth.call.current(), false);
+  config.aiModel = "chat";
+  assert.equal(raceAuth.call.current(), false);
+  assert.equal(raceAuth.call.resolveFailure("route"), "not-configured");
 });
 
 test("rc.5 实例解锁后：显式配置签发 ready、伪造/过期 target 返回 409、adapters-updated 失效、空配置拒发", async (t) => {
@@ -291,12 +304,13 @@ test("同一 Runtime 排队或准备时实际替换同名 Adapter：旧请求不
   const releaseA = ctx.llm.registerAdapter(["demo"], new Adapter("A"));
   t.after(registerLlm(ctx.llm, owner, () => revision));
   const queued = Promise.withResolvers();
+  const { readyTarget, authCall } = await import("./helpers/draft-runtime.mjs");
   const run = () => {
-    const target = owner.draft.target();
+    const target = readyTarget(owner);
     return draftTurnCore({ action: "start", mode: "direct", target, input: { idea: "same" } }, config, (event, fields) => {
       events.push([event, fields]);
       if (event === "queue-enter" && events.filter(([e]) => e === event).length === 2) queued.resolve();
-    }, undefined, owner.draft.authorize(target));
+    }, undefined, authCall(owner, target));
   };
   const first = run();
   await preparing.promise;

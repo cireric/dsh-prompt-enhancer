@@ -71,10 +71,10 @@ test("改写缺失正文假设时沿用诊断重试，原始需求、反馈和�
       yield { type: "finish", reason: { kind: "stop" } };
     },
   }, { config: settings });
-  const actualTarget = binding.host.draft.target();
+  const actualTarget = binding.target();
   const actualReq = { ...request, target: actualTarget };
   assert.deepEqual(
-    await ai.draftTurnCore(actualReq, settings, undefined, undefined, binding.host.draft.authorize(actualTarget, "non-revocable")),
+    await ai.draftTurnCore(actualReq, settings, undefined, undefined, binding.call()),
     { ok: true, value: complete },
   );
   assert.equal(calls.length, 2);
@@ -106,7 +106,7 @@ test("两轮仍未把假设写进正文时失败，不缓存不完整稿", async
       yield { type: "finish", reason: { kind: "stop" } };
     },
   }, { config: settings });
-  const target = binding.host.draft.target();
+  const target = binding.target();
   const request = { action: "start", mode: "direct", target, input: { idea: "构建很慢" } };
   const rejected = { ok: false, code: "schema-mismatch", detail: "pre-merge:assumption-missing-in-body" };
   assert.deepEqual(await ai.draftTurnCore(request, settings, undefined, undefined, binding.call()), rejected);

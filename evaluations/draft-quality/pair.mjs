@@ -521,7 +521,8 @@ async function runRealCandidateCase(mods, card, track, ctx) {
   let body = null;
 
   try {
-    const target = host.draft.target();
+    const targetStatus = host.draft.status();
+    const target = targetStatus.status === 'ready' ? targetStatus.target : undefined;
     let ws = ds.createDraftWorkspace({ instanceId: 'eval', chatId: `${track}-${card.id}`, entryGeneration: 1 }, '', { target });
     ws = ds.editDraftWorkspace(ws, { type: 'idea', value: input.idea });
     ws = ds.editDraftWorkspace(ws, { type: 'executor', value: input.executor });
@@ -548,12 +549,13 @@ async function runRealCandidateCase(mods, card, track, ctx) {
       if (!parsed.ok) return { ok: false, code: 'schema-mismatch' };
       let aiRes;
       try {
+        const authCallRes = host.draft.authorize(target, input.chat ? undefined : 'non-revocable');
         aiRes = await ai.draftTurnCore(
           parsed.value,
           settings,
           undefined,
           caseController.signal,
-          host.draft.authorize(target, input.chat ? undefined : 'non-revocable'),
+          authCallRes.ok ? authCallRes.call : undefined,
         );
       } catch (err) {
         return { ok: false, code: err?.name === 'AbortError' ? 'aborted' : 'unknown' };
@@ -884,7 +886,8 @@ async function runCandidateCase(mods, card, track) {
     },
   }, host, () => 1);
   try {
-    const target = host.draft.target();
+    const targetStatus = host.draft.status();
+    const target = targetStatus.status === 'ready' ? targetStatus.target : undefined;
     let ws = ds.createDraftWorkspace({ instanceId: 'eval', chatId: `${track}-${card.id}`, entryGeneration: 1 }, '', { target });
     ws = ds.editDraftWorkspace(ws, { type: 'idea', value: input.idea });
     ws = ds.editDraftWorkspace(ws, { type: 'executor', value: input.executor });
@@ -906,7 +909,8 @@ async function runCandidateCase(mods, card, track) {
       assert.equal(prep.ok, true, `prepare failed for ${card.id}/${track}: ${JSON.stringify(prep)}`);
       const parsed = readDraftTurn(prep.request);
       assert.equal(parsed.ok, true, `readDraftTurn failed for ${card.id}/${track}`);
-      const outcome = await ai.draftTurnCore(parsed.value, settings, undefined, undefined, host.draft.authorize(target, input.chat ? undefined : 'non-revocable'));
+      const authCallRes = host.draft.authorize(target, input.chat ? undefined : 'non-revocable');
+      const outcome = await ai.draftTurnCore(parsed.value, settings, undefined, undefined, authCallRes.ok ? authCallRes.call : undefined);
       assert.equal(outcome.ok, true, `draftTurnCore failed for ${card.id}/${track}: ${outcome.ok ? '' : outcome.code}`);
       const committed = ds.commitDraftTurn(prep.session, prep.guard, outcome.value);
       assert.equal(committed.ok, true);
