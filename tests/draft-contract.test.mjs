@@ -92,6 +92,12 @@ test('错误状态码表、反馈长度上限与共享动作结果矩阵', () =>
   assert.deepEqual(wire.allowedDraftResultKinds('regenerate', 'direct'), ['draft']);
 
   // 负样本：非法 (action, mode, kind) 组合必须拒绝
+  assert.deepEqual(wire.allowedDraftResultKinds('correct', 'direct'), []);
+  assert.deepEqual(wire.allowedDraftResultKinds('explore', 'direct'), []);
+  assert.deepEqual(wire.allowedDraftResultKinds('regenerate', 'smart'), []);
+  assert.equal(wire.isDraftResultKindAllowed('correct', 'direct', 'draft'), false);
+  assert.equal(wire.isDraftResultKindAllowed('explore', 'direct', 'draft'), false);
+  assert.equal(wire.isDraftResultKindAllowed('regenerate', 'smart', 'clarify'), false);
   assert.equal(wire.isDraftResultKindAllowed('correct', 'smart', 'draft'), false);
   assert.equal(wire.isDraftResultKindAllowed('explore', 'smart', 'draft'), false);
   assert.equal(wire.isDraftResultKindAllowed('start', 'direct', 'clarify'), false);

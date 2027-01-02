@@ -346,7 +346,7 @@ test("Slice D: 取消先于 abort；迟到响应（取消/隐藏/切聊/重挂�
   turnResolver = undefined;
   await host.submitTurn({ action: "start", mode: "direct" });
   assert.equal(host.getSnapshot().workspace?.body, "成功正文");
-  assert.equal(host.getSnapshot().warnings.length, 1);
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 1);
 
   // 搜索：先修改 query，异步迟到搜索结果在隐藏后不覆盖
   host.editWorkspace({ type: "query", value: "dsh" });
@@ -507,7 +507,7 @@ test("评审回归：单调 entryGeneration、预算超限保留原稿与 warnin
   // 3) 写入想法并出稿（带 warnings），随后新建 21 MiB 触发 page-budget-exceeded：原稿与 warnings 完好保留
   host.editWorkspace({ type: "idea", value: "原想法" });
   await host.submitTurn({ action: "start", mode: "direct" });
-  assert.equal(host.getSnapshot().warnings.length, 1);
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 1);
   const huge = "x".repeat(21 * 1024 * 1024);
   confirmImpl = async () => true;
   assert.deepEqual(
@@ -516,7 +516,7 @@ test("评审回归：单调 entryGeneration、预算超限保留原稿与 warnin
   );
   assert.equal(host.getSnapshot().errorKey, "ai.draft.pageBudgetExceeded");
   assert.equal(host.getChatWorkspace("chat-r")?.idea, "原想法");
-  assert.equal(host.getSnapshot().warnings.length, 1);
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 1);
 
   // 4) 重试提交新正文（不同于原正文）证实重试结果真正提交
   const retryErr = Promise.withResolvers();
@@ -760,14 +760,14 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
   assert.ok(host.getSnapshot().workspace?.pendingOverwrite);
   assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
-  assert.equal(host.getSnapshot().warnings.length, 0, "candidate warnings must not attach to old draft");
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 0, "candidate warnings must not attach to old draft");
   assert.equal(canSubmitDraftTurn(host.getSnapshot(), { action: "regenerate", mode: "direct" }), false);
 
   // 取消覆盖保留手改稿并清理候选 warnings
   assert.equal(host.editWorkspace({ type: "cancelOverwrite" }), true);
   assert.equal(host.getSnapshot().workspace?.pendingOverwrite, undefined);
   assert.equal(host.getSnapshot().workspace?.body, "手改初稿");
-  assert.equal(host.getSnapshot().warnings.length, 0);
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 0);
 
   // 再次产生覆盖并确认：新稿生效且候选 warnings 可见
   turnImpl = async () => ({ kind: "clarify", brief: BRIEF, questions: [{ type: "single", question: "受众？", impact: "语气", options: ["技术", "管理"] }] });
@@ -778,7 +778,7 @@ test("08 explore 不直接换稿、覆盖确认与候选 warnings 归属、aband
   assert.equal(await host.submitTurn({ action: "answer", mode: "smart" }), true);
   assert.equal(host.editWorkspace({ type: "confirmOverwrite" }), true);
   assert.equal(host.getSnapshot().workspace?.body, "确认后的新版正文");
-  assert.equal(host.getSnapshot().warnings.length, 1);
+  assert.equal((host.getSnapshot().workspace?.result?.warnings ?? []).length, 1);
 
   // 双击保护：在途时 confirmOverwrite/viewOldDraft/submitTurn 均被拒绝
   const deferred = Promise.withResolvers();
@@ -1779,11 +1779,9 @@ test("审查回归 P2-3：probeTarget 非就绪/失败清空过期 reauthReview�
     actions: { setDraft: () => {} },
   });
   assert.equal(host.getSnapshot().view.kind, "closed");
-  assert.equal(host.getSnapshot().view.kind, "closed");
 
   saveDeferred.resolve({ kind: "cancelled" });
   await savePromise;
-  assert.equal(host.getSnapshot().view.kind, "closed");
   assert.equal(host.getSnapshot().view.kind, "closed");
 
   host.dispose();
@@ -1817,14 +1815,14 @@ test("D72 commitSession 统一同步：body 编辑自动对齐 reauthReview、un
   host.openChatPreview();
   assert.deepEqual(host.confirmChatPreview(), { ok: true });
   assert.equal(await host.submitTurn({ action: "start", mode: "direct" }), true);
-  assert.deepEqual(host.getSnapshot().warnings, warnV1);
+  assert.deepEqual(host.getSnapshot().workspace?.result?.warnings, warnV1);
 
   // 改写产出 V2（warnV2），撤销回 V1 后恢复 warnV1
   host.editWorkspace({ type: "feedback", value: "改成 V2" });
   assert.equal(await host.submitTurn({ action: "revise", mode: "direct" }), true);
-  assert.deepEqual(host.getSnapshot().warnings, warnV2);
+  assert.deepEqual(host.getSnapshot().workspace?.result?.warnings, warnV2);
   assert.equal(host.editWorkspace({ type: "requestUndo" }), true);
-  assert.deepEqual(host.getSnapshot().warnings, warnV1);
+  assert.deepEqual(host.getSnapshot().workspace?.result?.warnings, warnV1);
 
   // 撤回引用并重授权 V1 正文；再次修改正文自动拉起 reauthReview，改回原正文自动归 idle
   assert.equal(host.revokeChatReferences(), true);

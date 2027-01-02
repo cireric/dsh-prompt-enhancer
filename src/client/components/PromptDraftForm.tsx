@@ -663,6 +663,7 @@ export function PromptDraftForm({ t, snapshot, confirmOpen }: Props): React.Reac
           <ResultScreen
             t={t}
             ws={ws}
+            displayBody={resultActions.displayBody}
             wide={wide}
             busy={busy || hasOverwrite || hasUndoConfirm}
             hasUndoConfirm={hasUndoConfirm}
@@ -1853,13 +1854,14 @@ function StoppedScreen({
 }
 
 function ResultScreen({
-  t, ws, wide, busy, hasUndoConfirm, compareOpen, setCompareOpen, compareSide, setCompareSide,
+  t, ws, displayBody, wide, busy, hasUndoConfirm, compareOpen, setCompareOpen, compareSide, setCompareSide,
   moreOpen, setMoreOpen, canCheck, canRefine, canRevise, canRegenerate,
   onExitOldDraft, onAdoptOldDraft, onGenerateFromNew, onRunCheck, onRunRefine,
   onOpenReport, onRegenerate, onAbandon, onRevise, onRequestUndo, onConfirmUndo, onCancelUndo, editorRef,
 }: {
   t: TranslateNS<"prompt-enhancer">;
   ws: DraftWorkspaceSession;
+  displayBody: string;
   wide: boolean;
   busy: boolean;
   hasUndoConfirm: boolean;
@@ -1890,7 +1892,6 @@ function ResultScreen({
   const editorId = React.useId();
   const feedbackId = React.useId();
   const diff = projectOldDraftDiff(ws);
-  const displayBody = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
 
   return (
     <div style={EDITOR_COL}>

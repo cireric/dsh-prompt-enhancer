@@ -205,7 +205,6 @@ export interface DraftWorkspaceHostSnapshot {
   readonly canRetryRoundTrip: boolean;
   readonly composerApply: DraftComposerApplyState;
   readonly copyFeedback: DraftCopyFeedback | null;
-  readonly warnings: readonly ConstraintWarning[];
   readonly errorKey: PromptEnhancerKey | null;
   readonly elapsedSeconds: number;
 }
@@ -437,7 +436,6 @@ export function createDraftWorkspaceHost(deps: DraftWorkspaceHostDeps) {
       canRetryRoundTrip,
       composerApply,
       copyFeedback,
-      warnings: workspace?.result?.warnings ?? [],
       errorKey,
       elapsedSeconds,
     };

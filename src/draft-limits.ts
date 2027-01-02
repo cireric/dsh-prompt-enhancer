@@ -25,8 +25,9 @@ export function allowedDraftResultKinds(
   action: DraftTurnRequest["action"],
   mode: DraftTurnRequest["mode"],
 ): readonly DraftTurnResult["kind"][] {
+  if (action === "correct" || action === "explore") return mode === "smart" ? ["clarify", "reviewed"] : [];
+  if (action === "regenerate") return mode === "direct" ? ["draft"] : [];
   if (mode === "direct") return ["draft"];
-  if (action === "correct" || action === "explore") return ["clarify", "reviewed"];
   if (action === "answer") return ["draft", "clarify", "reviewed"];
   return ["draft", "clarify"];
 }

@@ -15,7 +15,7 @@ export function parseDraftSourceUrl(raw: string): string | undefined {
   return url.href;
 }
 
-export function readDraftSources(value: unknown): PromptDraftSource[] {
+function readDraftSources(value: unknown): PromptDraftSource[] {
   if (!Array.isArray(value)) return [];
   const sources = new Map<string, PromptDraftSource>();
   for (const source of value.slice(0, limits.sources)) {

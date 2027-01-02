@@ -880,7 +880,6 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, host: HostBin
   } catch (e) {
     if (requestCancellation?.signal.aborted) return;
     if (requestCancellation && lifetime?.aborted) {
-      if (isDraftNoStoreRoute(method, seg)) res.setHeader("Cache-Control", "no-store");
       return failWithCode(res, 503, { code: "no-llm" }, trace);
     }
     if (lifetime?.aborted && e === lifetime.reason) return fail(res, 503, "插件已卸载");

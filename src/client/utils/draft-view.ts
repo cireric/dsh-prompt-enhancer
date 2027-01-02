@@ -488,7 +488,7 @@ export function projectReferenceEditor(ws: Pick<DraftWorkspaceSession, "referenc
     nonEmptyCount,
     totalChars,
     exceedsLimit,
-    canAdd: !exceedsLimit && totalChars < DRAFT_LIMITS.references,
+    canAdd: totalChars < DRAFT_LIMITS.references,
   };
 }
 
@@ -554,17 +554,18 @@ export function projectResultActions(
   }
   const displayBody = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
   const receiverReady = isDraftReceiverReady(snapshot);
-  const canCheck = receiverReady && !ws.viewingOldDraft && Boolean(ws.body.trim());
+  const editableReady = !snapshot.view.waiting
+    && !ws.viewingOldDraft
+    && !ws.pendingOverwrite
+    && !ws.pendingUndoConfirm
+    && Boolean(ws.body.trim());
+  const canCheck = receiverReady && editableReady;
   return {
     displayBody,
     canCheck,
     canRefine: canCheck,
     canCopyBody: !snapshot.view.waiting && Boolean(displayBody.trim()),
-    canApplyBody: !snapshot.view.waiting
-      && !ws.viewingOldDraft
-      && !ws.pendingOverwrite
-      && !ws.pendingUndoConfirm
-      && Boolean(ws.body.trim()),
+    canApplyBody: editableReady,
   };
 }
 

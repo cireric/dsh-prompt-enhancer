@@ -391,6 +391,14 @@ test("projectReferenceEditor + editDraftWorkspace: 单一事实源支持空草�
   assert.equal(prep.request.input.references, undefined);
   assert.equal(projectReferenceEditor(blankSpecWs).nonEmptyCount, 0);
 
+  // 边界：恰好等于上限时不标超限，但禁止继续新增
+  const exactWs = editDraftWorkspace(newWs("边界"), {
+    type: "references",
+    references: [{ id: "ref1", purpose: "background", text: "x".repeat(DRAFT_LIMITS.references) }],
+  });
+  assert.equal(projectReferenceEditor(exactWs).exceedsLimit, false);
+  assert.equal(projectReferenceEditor(exactWs).canAdd, false);
+
   // 超限标记
   const overWs = editDraftWorkspace(newWs("超限"), {
     type: "references",
@@ -417,7 +425,20 @@ test("projectReceiverStatus / projectDraftStepTitle / projectResultActions 覆�
   assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "error", failedOperation: "check" }, workspace: newWs() }), "ai.check");
   assert.equal(projectDraftStepTitle({ view: { ...baseView, kind: "error", failedOperation: "template" }, workspace: newWs() }), "ai.refine");
   assert.equal(projectDraftStepTitle({ view: { ...baseView, saving: true }, workspace: newWs() }), "ai.saving");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: null }), "ai.draft.title");
   assert.equal(projectDraftStepTitle({ view: baseView, workspace: newWs() }), "ai.draft.title");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: { ...newWs(), step: "questions" } }), "ai.draft.stepQuestions");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: { ...newWs(), step: "checkpoint" } }), "ai.draft.stepCheckpoint");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: { ...newWs(), step: "stopped" } }), "ai.draft.stepStopped");
+  assert.equal(projectDraftStepTitle({ view: baseView, workspace: { ...newWs(), step: "result" } }), "ai.draft.result");
+
+  assert.deepEqual(projectResultActions({ view: baseView, workspace: null, targetProbe: { kind: "ready", target: TARGET } }), {
+    displayBody: "",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: false,
+    canApplyBody: false,
+  });
 
   let resultWs = submitAndCommit(newWs("起草"), { action: "start", mode: "direct" }, makeDraft("模型稿"));
   resultWs = editDraftWorkspace(resultWs, { type: "body", value: "手改稿" });
@@ -426,6 +447,43 @@ test("projectReceiverStatus / projectDraftStepTitle / projectResultActions 覆�
     displayBody: "手改稿",
     canCheck: true,
     canRefine: true,
+    canCopyBody: true,
+    canApplyBody: true,
+  });
+
+  // 负样本：waiting / pendingOverwrite / pendingUndoConfirm / 空白正文 / 未就绪接收方
+  assert.deepEqual(projectResultActions({ ...readySnap, view: { ...baseView, waiting: true } }), {
+    displayBody: "手改稿",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: false,
+    canApplyBody: false,
+  });
+  assert.deepEqual(projectResultActions({ ...readySnap, workspace: { ...resultWs, pendingOverwrite: { from: "explore", candidate: resultWs.result } } }), {
+    displayBody: "手改稿",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: true,
+    canApplyBody: false,
+  });
+  assert.deepEqual(projectResultActions({ ...readySnap, workspace: { ...resultWs, pendingUndoConfirm: true } }), {
+    displayBody: "手改稿",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: true,
+    canApplyBody: false,
+  });
+  assert.deepEqual(projectResultActions({ ...readySnap, workspace: editDraftWorkspace(resultWs, { type: "body", value: "   " }) }), {
+    displayBody: "   ",
+    canCheck: false,
+    canRefine: false,
+    canCopyBody: false,
+    canApplyBody: false,
+  });
+  assert.deepEqual(projectResultActions({ ...readySnap, targetProbe: { kind: "not-configured" } }), {
+    displayBody: "手改稿",
+    canCheck: false,
+    canRefine: false,
     canCopyBody: true,
     canApplyBody: true,
   });
@@ -480,8 +538,10 @@ test("resolveDraftEscapeAction: 严格遵循 saving 禁关及全部 12 层优先
   assert.equal(resolveDraftEscapeAction(allOn), "closeFillTarget");
   assert.equal(resolveDraftEscapeAction({ ...allOn, fillTargetOpen: false }), "cancelComposerApply");
   assert.equal(resolveDraftEscapeAction({ ...allOn, fillTargetOpen: false, composerApplyConfirm: false }), "cancelUndo");
+  assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "report", pickerOpen: true }), "backToDraft");
   assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "template", pickerOpen: true }), "backToDraft");
   assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "error", pickerOpen: true }), "backToDraft");
+  assert.equal(resolveDraftEscapeAction({ ...clear, viewKind: "working" }), "hideWorkspace");
   assert.equal(resolveDraftEscapeAction({ ...clear, pickerOpen: true, moreOpen: true }), "closePicker");
   assert.equal(resolveDraftEscapeAction({ ...clear, moreOpen: true, correctionOpen: true }), "closeMore");
   assert.equal(resolveDraftEscapeAction({ ...clear, correctionOpen: true, examplesOpen: true }), "closeCorrection");

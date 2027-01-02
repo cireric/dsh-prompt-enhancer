@@ -472,7 +472,6 @@ interface SourceEntry {
   readonly unselectedOptions: readonly string[];
   readonly selectedOptions: readonly string[];
   readonly answerTexts: readonly string[];
-  readonly isUserOrigin: boolean;
   readonly isNonSpecMaterial: boolean;
   readonly supersededWhole: boolean;
   readonly supersededQuotes: readonly string[];
@@ -501,7 +500,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
     unselectedOptions: [],
     selectedOptions: [],
     answerTexts: [],
-    isUserOrigin: true,
     isNonSpecMaterial: false,
     supersededWhole: wholeIds.has("idea"),
     supersededQuotes: ideaQuotes,
@@ -517,7 +515,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has("executor"),
       supersededQuotes: quotes,
@@ -535,7 +532,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: isSpec,
       isNonSpecMaterial: !isSpec,
       supersededWhole: wholeIds.has(ref.id),
       supersededQuotes: quotes,
@@ -553,7 +549,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: false,
       isNonSpecMaterial: true,
       supersededWhole: wholeIds.has(source.id),
       supersededQuotes: quotes,
@@ -571,7 +566,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: !isAssistant,
       isNonSpecMaterial: isAssistant,
       supersededWhole: wholeIds.has(msg.id),
       supersededQuotes: quotes,
@@ -599,7 +593,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: unselected,
       selectedOptions: selected,
       answerTexts: effectiveAnswerText ? [effectiveAnswerText] : [],
-      isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has(answer.id),
       supersededQuotes: quotes,
@@ -620,7 +613,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has(ev.id),
       supersededQuotes: quotes,
@@ -638,7 +630,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: false,
       supersededQuotes: [],
@@ -653,7 +644,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: false,
       supersededQuotes: [],
