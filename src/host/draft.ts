@@ -5,11 +5,16 @@ import { DRAFT_FEEDBACK_MAX_LENGTH, type DraftAnswer, type DraftBrief, type Draf
   type DraftCheckRequest, type DraftRefineRequest } from "../types.ts";
 import {
   checkEffectiveHardConstraints,
+  collectSupersessions,
+  deriveEffectiveConstraintSet,
   deriveSelfConstraints,
   extractRejectedTarget,
   findAffirmativeMatch,
   isClauseNegated,
+  stripUniqueQuotes,
   targetPattern,
+  type ConstraintReplacement,
+  type ConstraintSourceEvidence,
   type ConstraintWarning,
   type EffectiveConstraintSet,
   type EffectiveHardConstraint,
@@ -515,50 +520,22 @@ interface SourceEntry {
   readonly supersededQuotes: readonly string[];
 }
 
-function collectSupersessions(request: DraftTurnRequest): {
-  wholeIds: Set<string>;
-  quotesById: Map<string, string[]>;
-} {
-  const wholeIds = new Set<string>();
-  const quotesById = new Map<string, string[]>();
-  const addReplace = (replaces: { id: string; quote?: string } | undefined) => {
-    if (!replaces) return;
-    if (replaces.quote === undefined) {
-      wholeIds.add(replaces.id);
-      return;
-    }
-    const existing = quotesById.get(replaces.id);
-    if (existing) existing.push(replaces.quote);
-    else quotesById.set(replaces.id, [replaces.quote]);
-  };
+function requestSupersessions(request: DraftTurnRequest) {
+  const replacements: (ConstraintReplacement | undefined)[] = [];
   for (const ev of request.input.evidence ?? []) {
-    if (ev.origin === "correction") addReplace(ev.replaces);
+    if (ev.origin === "correction") replacements.push(ev.replaces);
   }
-  if (request.action === "correct") addReplace(request.correction.replaces);
-  return { wholeIds, quotesById };
-}
-
-function stripQuotes(text: string, quotes: readonly string[] | undefined): string {
-  if (!quotes?.length) return text;
-  let result = text;
-  for (const quote of quotes) {
-    if (!quote) continue;
-    // 按 T2.1 #1：仅当局部引文唯一命中时才剥离，避免重复片段误删。
-    const first = result.indexOf(quote);
-    if (first !== -1 && result.indexOf(quote, first + quote.length) === -1) {
-      result = result.slice(0, first) + result.slice(first + quote.length);
-    }
-  }
-  return result.trim();
+  if (request.action === "correct") replacements.push(request.correction.replaces);
+  return collectSupersessions(replacements);
 }
 
 function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
-  const { wholeIds, quotesById } = collectSupersessions(request);
+  const { wholeIds, quotesById } = requestSupersessions(request);
   const map = new Map<string, SourceEntry>();
   const add = (entry: SourceEntry) => { map.set(entry.id, entry); };
 
   const ideaQuotes = quotesById.get("idea") ?? [];
-  const effectiveIdea = wholeIds.has("idea") ? "" : stripQuotes(request.input.idea, ideaQuotes);
+  const effectiveIdea = wholeIds.has("idea") ? "" : stripUniqueQuotes(request.input.idea, ideaQuotes);
   add({
     id: "idea",
     kind: "idea",
@@ -575,7 +552,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
 
   if (request.input.executor !== undefined) {
     const quotes = quotesById.get("executor") ?? [];
-    const effective = wholeIds.has("executor") ? "" : stripQuotes(request.input.executor, quotes);
+    const effective = wholeIds.has("executor") ? "" : stripUniqueQuotes(request.input.executor, quotes);
     add({
       id: "executor",
       kind: "executor",
@@ -593,7 +570,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
 
   for (const ref of request.input.references ?? []) {
     const quotes = quotesById.get(ref.id) ?? [];
-    const effective = wholeIds.has(ref.id) ? "" : stripQuotes(ref.text, quotes);
+    const effective = wholeIds.has(ref.id) ? "" : stripUniqueQuotes(ref.text, quotes);
     const isSpec = ref.purpose === "spec";
     add({
       id: ref.id,
@@ -613,7 +590,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
   for (const source of request.input.sources ?? []) {
     const quotes = quotesById.get(source.id) ?? [];
     const rawTexts = [source.url, source.title, source.snippet].filter((item): item is string => !!item);
-    const effective = wholeIds.has(source.id) ? [] : rawTexts.map((t) => stripQuotes(t, quotes)).filter(Boolean);
+    const effective = wholeIds.has(source.id) ? [] : rawTexts.map((t) => stripUniqueQuotes(t, quotes)).filter(Boolean);
     add({
       id: source.id,
       kind: "source",
@@ -631,7 +608,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
 
   for (const msg of request.input.chat ?? []) {
     const quotes = quotesById.get(msg.id) ?? [];
-    const effective = wholeIds.has(msg.id) ? "" : stripQuotes(msg.text, quotes);
+    const effective = wholeIds.has(msg.id) ? "" : stripUniqueQuotes(msg.text, quotes);
     const isAssistant = msg.role === "assistant";
     add({
       id: msg.id,
@@ -657,11 +634,11 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
         : answer.selected.filter((opt) => !quotes.some((sq) => sq && opt.includes(sq)));
     const unselected = answer.type === "text" ? [] : answer.options.filter((opt) => !answer.selected.includes(opt));
     const rawAnswerText = answer.type === "text" ? answer.text : (answer.text ?? "");
-    const effectiveAnswerText = wholeIds.has(answer.id) || !rawAnswerText ? "" : stripQuotes(rawAnswerText, quotes);
+    const effectiveAnswerText = wholeIds.has(answer.id) || !rawAnswerText ? "" : stripUniqueQuotes(rawAnswerText, quotes);
     const rawParts = answer.type === "text"
       ? [answer.text]
       : [...answer.selected, ...(answer.text ? [answer.text] : [])];
-    const effective = wholeIds.has(answer.id) ? [] : rawParts.map((t) => stripQuotes(t, quotes)).filter(Boolean);
+    const effective = wholeIds.has(answer.id) ? [] : rawParts.map((t) => stripUniqueQuotes(t, quotes)).filter(Boolean);
     add({
       id: answer.id,
       kind: "answer",
@@ -683,7 +660,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       continue;
     }
     const quotes = quotesById.get(ev.id) ?? [];
-    const effective = wholeIds.has(ev.id) ? "" : stripQuotes(ev.text, quotes);
+    const effective = wholeIds.has(ev.id) ? "" : stripUniqueQuotes(ev.text, quotes);
     add({
       id: ev.id,
       kind: ev.origin,
@@ -737,57 +714,39 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
   return map;
 }
 
-/** 从多轮请求中派生当前仍有效的硬约束与明确否决集（供验收与工单 10 复用）。 */
+/** 从多轮请求中派生当前仍有效的硬约束与明确否决集。 */
 export function deriveEffectiveConstraints(request: DraftTurnRequest): EffectiveConstraintSet {
-  const { wholeIds, quotesById } = collectSupersessions(request);
-  const constraints: EffectiveHardConstraint[] = [];
-  const rejections: Array<{ id: string; text: string }> = [];
-
-  if (!wholeIds.has("idea")) {
-    const ideaText = stripQuotes(request.input.idea, quotesById.get("idea"));
-    if (ideaText) constraints.push({ id: "idea", origin: "idea", text: ideaText, preserveLiterals: true });
-  }
-  if (request.input.executor !== undefined && !wholeIds.has("executor")) {
-    const execText = stripQuotes(request.input.executor, quotesById.get("executor"));
-    if (execText) constraints.push({ id: "executor", origin: "executor", text: execText, preserveLiterals: false });
-  }
-  for (const ref of request.input.references ?? []) {
-    if (ref.purpose !== "spec" || wholeIds.has(ref.id)) continue;
-    const specText = stripQuotes(ref.text, quotesById.get(ref.id));
-    if (specText) constraints.push({ id: ref.id, origin: "spec", text: specText, preserveLiterals: true });
-  }
-  for (const ev of request.input.evidence ?? []) {
-    if (wholeIds.has(ev.id)) continue;
-    const quotes = quotesById.get(ev.id);
-    if (ev.origin === "rejection") {
-      const textValue = stripQuotes(ev.text, quotes);
-      if (textValue) rejections.push({ id: ev.id, text: textValue });
-      continue;
-    }
+  const evidence: ConstraintSourceEvidence[] = (request.input.evidence ?? []).map((ev) => {
     if (ev.origin === "answer") {
-      const raw = ev.type === "text" ? ev.text : [...ev.selected, ...(ev.text ? [ev.text] : [])].join("\n");
-      const textValue = stripQuotes(raw, quotes);
-      if (textValue) constraints.push({ id: ev.id, origin: "answer", text: textValue, preserveLiterals: true });
-      continue;
+      const text = ev.type === "text" ? ev.text : [...ev.selected, ...(ev.text ? [ev.text] : [])].join("\n");
+      return { id: ev.id, origin: ev.origin, text };
     }
-    const textValue = stripQuotes(ev.text, quotes);
-    // 修正与反馈常引用要删除/替换的旧命令或路径，不做字面保留校验，但仍守护只读/离线/否决硬规则。
-    const preserveLiterals = ev.origin !== "correction" && ev.origin !== "feedback";
-    if (textValue) constraints.push({ id: ev.id, origin: ev.origin, text: textValue, preserveLiterals });
-  }
+    if (ev.origin === "correction") {
+      return { id: ev.id, origin: ev.origin, text: ev.text, ...(ev.replaces ? { replaces: ev.replaces } : {}) };
+    }
+    return { id: ev.id, origin: ev.origin, text: ev.text };
+  });
+  const extraConstraints: EffectiveHardConstraint[] = [];
   if (request.action === "answer") {
     for (const answer of request.turn.answers) {
       const raw = answer.type === "text" ? answer.text : [...answer.selected, ...(answer.text ? [answer.text] : [])].join("\n");
-      if (raw.trim()) constraints.push({ id: answer.id, origin: "answer", text: raw.trim(), preserveLiterals: true });
+      extraConstraints.push({ id: answer.id, origin: "answer", text: raw, preserveLiterals: true });
     }
   }
   if (request.action === "correct") {
-    constraints.push({ id: request.correction.id, origin: "correction", text: request.correction.text, preserveLiterals: false });
+    extraConstraints.push({ id: request.correction.id, origin: "correction", text: request.correction.text, preserveLiterals: false });
   }
   if ("revision" in request && request.revision) {
-    constraints.push({ id: request.revision.id, origin: "feedback", text: request.revision.feedback, preserveLiterals: false });
+    extraConstraints.push({ id: request.revision.id, origin: "feedback", text: request.revision.feedback, preserveLiterals: false });
   }
-  return { constraints, rejections };
+  return deriveEffectiveConstraintSet({
+    idea: request.input.idea,
+    ...(request.input.executor !== undefined ? { executor: request.input.executor } : {}),
+    specs: (request.input.references ?? []).filter((ref) => ref.purpose === "spec"),
+    evidence,
+    ...(request.action === "correct" ? { extraSupersessions: [request.correction.replaces] } : {}),
+    extraConstraints,
+  });
 }
 
 function mentionsTargetAffirmatively(text: string, target: string): boolean {

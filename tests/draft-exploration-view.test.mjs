@@ -308,9 +308,9 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
   assert.equal(impact.willDivergeFromDraft, true);
   assert.equal(impact.preservesRoundCount, true);
 
-  // 旧稿存在硬冲突 → canAdopt === false
+  // 旧稿存在硬冲突 → canAdopt === false（按来源分别记录违规）
   const diffConflict = projectOldDraftDiff(ws);
-  assert.equal(diffConflict.conflicts.hardConflicts.length, 1);
+  assert.ok(diffConflict.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "ev-ro"));
   assert.equal(diffConflict.canAdopt, false);
 
   // 干净旧稿分叉后可采纳并呈现新旧目标差异
@@ -329,9 +329,17 @@ test("projectCorrectionTargets / previewCorrectionImpact / projectOldDraftDiff �
   oldConflict = editDraftWorkspace(oldConflict, { type: "addEvidence", entry: { id: "ev-ro-view", origin: "requirement", text: "只读分析，禁止写入。", hard: true } });
   oldConflict = submitAndCommit(oldConflict, { action: "start", mode: "direct" }, makeDraft("执行写入数据库。"));
   oldConflict = editDraftWorkspace(oldConflict, { type: "body", value: "仅查看日志。" });
-  assert.equal(projectBriefSummary(oldConflict, []).attention.conflicts.hardConflicts.length, 0);
+  assert.equal(projectBriefSummary(oldConflict, []).attention.violations.length, 0);
   const viewingConflict = viewOldDraft(oldConflict);
-  assert.equal(projectBriefSummary(viewingConflict, []).attention.conflicts.hardConflicts.length, 1);
+  assert.ok(projectBriefSummary(viewingConflict, []).attention.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "ev-ro-view"));
+
+  // D69：Brief 摘要合并去重 hard-constraint-paraphrased 并透传 rejected-path-revived 违规
+  let rejSummary = editDraftWorkspace(oldConflict, { type: "addEvidence", entry: { id: "rej-gql", origin: "rejection", text: "不使用 GraphQL" } });
+  rejSummary = editDraftWorkspace(rejSummary, { type: "body", value: "采用 GraphQL，仅查看日志。" });
+  const dupWarn = { code: "hard-constraint-paraphrased", sourceId: "ev-ro-view" };
+  const summary = projectBriefSummary(rejSummary, [dupWarn]);
+  assert.ok(summary.attention.violations.some((v) => v.rule === "rejected-path-revived" && v.sourceId === "rej-gql"));
+  assert.equal(summary.attention.warnings.filter((w) => w.code === "hard-constraint-paraphrased" && w.sourceId === "ev-ro-view").length, 1);
 
   // 评审回归：explore 组第 3 轮检查点仍展示累计轮次而不跳回 3
   let expBadge = submitAndCommit(newWs(), { action: "start", mode: "smart" }, makeClarify([makeChoice("I1")]));

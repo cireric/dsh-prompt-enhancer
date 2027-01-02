@@ -7,11 +7,10 @@ import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { MAX_REQUEST_BODY_BYTES } from "../../backup-transfer.ts";
 import {
   checkEffectiveHardConstraints,
-  findOfflineNetworkConflictMatch,
-  findReadonlyWriteConflictMatch,
+  deriveEffectiveConstraintSet,
   type ConstraintCheckResult,
+  type ConstraintSourceEvidence,
   type EffectiveConstraintSet,
-  type EffectiveHardConstraint,
 } from "../../draft-constraints.ts";
 import { DRAFT_LIMITS, draftJsonBytes, draftPageFits } from "../../draft-limits.ts";
 
@@ -86,23 +85,6 @@ export interface DraftReviewItem {
   readonly sourceId: string;
   readonly reason: string;
   readonly quote?: string;
-}
-
-export interface DraftConflict {
-  readonly kind: "readonly-write-conflict" | "offline-sync-conflict";
-  readonly sourceId: string;
-  readonly match: string;
-}
-
-export interface DraftReviewFlag {
-  readonly kind: "hard-requirement-deleted";
-  readonly sourceId: string;
-  readonly text: string;
-}
-
-export interface DraftConflictReport {
-  readonly hardConflicts: readonly DraftConflict[];
-  readonly reviewNeeded: readonly DraftReviewFlag[];
 }
 
 export interface ManualChoiceReplacement {
@@ -637,40 +619,12 @@ function isHardConstraint(record: EvidenceRecord): boolean {
     || record.origin === "confirmation";
 }
 
-export function inspectDraftConflicts(session: DraftWorkspaceSession, text = session.body): DraftConflictReport {
-  const hardConflicts: DraftConflict[] = [];
-  const seenConflicts = new Set<string>();
-  const reviewNeeded: DraftReviewFlag[] = [];
-  const normalized = text.trim();
-  const effective = deriveWorkspaceEffectiveConstraints(session);
-
-  for (const constraint of effective.constraints) {
-    const roMatch = findReadonlyWriteConflictMatch(constraint.text, normalized);
-    if (roMatch) {
-      const key = `readonly-write-conflict:${roMatch}`;
-      if (!seenConflicts.has(key)) {
-        seenConflicts.add(key);
-        hardConflicts.push({ kind: "readonly-write-conflict", sourceId: constraint.id, match: roMatch });
-      }
-    }
-    const offMatch = findOfflineNetworkConflictMatch(constraint.text, normalized);
-    if (offMatch) {
-      const key = `offline-sync-conflict:${offMatch}`;
-      if (!seenConflicts.has(key)) {
-        seenConflicts.add(key);
-        hardConflicts.push({ kind: "offline-sync-conflict", sourceId: constraint.id, match: offMatch });
-      }
-    }
-  }
-  for (const ev of session.evidence) {
-    if (ev.status !== "active" || !isHardConstraint(ev)) continue;
-    const ruleText = (ev.effectiveText ?? ev.text).trim();
-    const corePhrase = ruleText.replace(/[。！.!；;]+$/, "");
-    if (corePhrase && !normalized.includes(corePhrase)) {
-      reviewNeeded.push({ kind: "hard-requirement-deleted", sourceId: ev.id, text: ruleText });
-    }
-  }
-  return { hardConflicts, reviewNeeded };
+export function inspectDraftConflicts(
+  session: DraftWorkspaceSession,
+  text = session.body,
+  filledVariables?: readonly string[],
+): ConstraintCheckResult {
+  return checkEffectiveHardConstraints(text, deriveWorkspaceEffectiveConstraints(session, filledVariables));
 }
 
 function extractReplacementBetweenAnchors(modelBody: string, body: string, oldValue: string): string | undefined {
@@ -920,8 +874,7 @@ function targetsEqual(a: DraftTarget | undefined, b: DraftTarget | undefined): b
 export function adoptOldDraft(session: DraftWorkspaceSession): { ok: true; session: DraftWorkspaceSession } | { ok: false; code: "hard-conflict" | "no-draft" | "reauth-required" } {
   if (!session.result) return { ok: false, code: "no-draft" };
   if (needsBodyReauthorization(session, session.result.modelBody)) return { ok: false, code: "reauth-required" };
-  const report = inspectDraftConflicts(session, session.result.modelBody);
-  if (report.hardConflicts.length > 0) return { ok: false, code: "hard-conflict" };
+  if (!inspectDraftConflicts(session, session.result.modelBody).ok) return { ok: false, code: "hard-conflict" };
   return {
     ok: true,
     session: {
@@ -1871,82 +1824,36 @@ export function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, fi
   return { ...session, feedback, step: "result", revision: bumpRevision(session) };
 }
 
-function stripUniqueQuotes(text: string, quotes: readonly string[] | undefined): string {
-  if (!quotes?.length) return text;
-  let result = text;
-  for (const quote of quotes) {
-    if (!quote) continue;
-    if (countOccurrences(result, quote) === 1) {
-      result = result.replace(quote, "");
-    }
-  }
-  return result.trim();
-}
-
-/** 从客户端会话派生当前仍有效的硬约束与明确否决集（对齐 host `deriveEffectiveConstraints`，供写前检查复用）。 */
+/** 从客户端会话派生当前仍有效的硬约束与明确否决集。 */
 export function deriveWorkspaceEffectiveConstraints(
   session: DraftWorkspaceSession,
   filledVariables?: readonly string[],
 ): EffectiveConstraintSet {
-  const wholeSuperseded = new Set<string>();
-  const quotesById = new Map<string, string[]>();
+  const evidence: ConstraintSourceEvidence[] = [];
   for (const ev of session.evidence) {
-    if (ev.status !== "active" || ev.origin !== "correction" || !ev.replaces || ev.appliedToTarget) continue;
-    if (ev.replaces.quote === undefined) {
-      wholeSuperseded.add(ev.replaces.id);
-      continue;
-    }
-    const existing = quotesById.get(ev.replaces.id);
-    if (existing) existing.push(ev.replaces.quote);
-    else quotesById.set(ev.replaces.id, [ev.replaces.quote]);
+    if (ev.status !== "active") continue;
+    const textValue = ev.effectiveText ?? ev.text;
+    const text = ev.origin === "answer" && ev.answerType !== "text"
+      ? [...(ev.selected ?? []), ...(textValue.trim() ? [textValue] : [])].join("\n")
+      : textValue;
+    const replaces = ev.origin === "correction" && ev.replaces && !ev.appliedToTarget
+      ? ev.replaces
+      : undefined;
+    evidence.push({
+      id: ev.id,
+      origin: ev.origin,
+      text,
+      ...(replaces ? { replaces } : {}),
+      checkParaphrase: isHardConstraint(ev),
+    });
   }
-  const constraints: EffectiveHardConstraint[] = [];
-  const rejections: Array<{ id: string; text: string }> = [];
-
-  if (!wholeSuperseded.has("idea") && session.effectiveIdea.trim()) {
-    constraints.push({ id: "idea", origin: "idea", text: session.effectiveIdea, preserveLiterals: true });
-  }
-  const currentExecutor = effectiveExecutorOf(session);
-  if (!wholeSuperseded.has("executor") && currentExecutor.trim()) {
-    const execText = stripUniqueQuotes(currentExecutor.trim(), quotesById.get("executor"));
-    if (execText) constraints.push({ id: "executor", origin: "executor", text: execText, preserveLiterals: false });
-  }
-  for (const ref of session.references) {
-    if (ref.purpose !== "spec" || wholeSuperseded.has(ref.id) || !ref.text.trim()) continue;
-    const specText = stripUniqueQuotes(ref.text, quotesById.get(ref.id));
-    if (specText) constraints.push({ id: ref.id, origin: "spec", text: specText, preserveLiterals: true });
-  }
-  for (const ev of session.evidence) {
-    if (ev.status !== "active" || wholeSuperseded.has(ev.id)) continue;
-    const textValue = (ev.effectiveText ?? ev.text).trim();
-    if (ev.origin === "rejection") {
-      if (textValue) rejections.push({ id: ev.id, text: textValue });
-      continue;
-    }
-    if (ev.origin === "answer") {
-      const raw = ev.answerType === "text"
-        ? textValue
-        : [...(ev.selected ?? []), ...(textValue ? [textValue] : [])].join("\n").trim();
-      if (raw) constraints.push({ id: ev.id, origin: "answer", text: raw, preserveLiterals: true });
-      continue;
-    }
-    if (!textValue) continue;
-    const preserveLiterals = ev.origin !== "correction" && ev.origin !== "feedback";
-    constraints.push({ id: ev.id, origin: ev.origin, text: textValue, preserveLiterals });
-  }
-  return {
-    constraints,
-    rejections,
+  return deriveEffectiveConstraintSet({
+    idea: session.effectiveIdea,
+    executor: effectiveExecutorOf(session),
+    specs: session.references.filter((ref) => ref.purpose === "spec"),
+    evidence,
     ...(filledVariables?.length ? { filledVariables } : {}),
-  };
-}
-
-export function checkWorkspacePreWriteConstraints(
-  session: DraftWorkspaceSession,
-  text: string,
-  filledVariables?: readonly string[],
-): ConstraintCheckResult {
-  return checkEffectiveHardConstraints(text, deriveWorkspaceEffectiveConstraints(session, filledVariables));
+  });
 }
 
 export function cancelDraftTurn(session: DraftWorkspaceSession, requestId?: string): DraftWorkspaceSession {

@@ -1,6 +1,6 @@
 import type { PromptCheckFinding, PromptCheckResult, PromptCheckRevision, PromptCheckRevisionRequest } from "../types.ts";
 import { readJsonObject } from "./structured-output.ts";
-import { placeholderLiterals, preservesLiterals } from "./text.ts";
+import { placeholderLiterals, preservesLiterals } from "../text.ts";
 
 const MAX_FINDINGS = 5;
 

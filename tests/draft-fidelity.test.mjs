@@ -5,13 +5,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  HARD_RULE_SPECS,
   checkEffectiveHardConstraints,
+  deriveEffectiveConstraintSet,
   deriveSelfConstraints,
   extractRejectedTarget,
   isClauseNegated,
 } from "../src/draft-constraints.ts";
-import { extractProtectedLiterals } from "../src/host/text.ts";
+import { extractProtectedLiterals } from "../src/text.ts";
 import {
   acceptDraftTurnCandidate,
   classifyBriefProvenance,
@@ -344,15 +344,23 @@ test("否定子句判定：顿号共享否定，转折词与逗号切断否定",
   }).violations[0].rule, "offline-network-conflict");
 });
 
-test("每项硬规则均具备完整规格说明、正反例通过/拦截，诊断绝不泄露用户输入或模型原文", () => {
-  assert.equal(HARD_RULE_SPECS.length, 7);
-  for (const spec of HARD_RULE_SPECS) {
-    assert.ok(spec.scope.trim());
-    assert.ok(spec.positiveExample.trim());
-    assert.ok(spec.negativeExample.trim());
-    assert.ok(spec.lowConfidenceFallback.trim());
-    assert.ok(spec.unidentifiableBoundary.trim());
-  }
+test("共享推导与非泄露诊断：诊断绝不回显用户输入或模型原文，idea/executor/spec/evidence 一致剥离引文", () => {
+  const derived = deriveEffectiveConstraintSet({
+    idea: "分析日志，禁止写入。",
+    executor: "本地执行环境。",
+    specs: [{ id: "spec1", text: "读取 /old/a.csv 并输出。" }],
+    evidence: [
+      { id: "ev1", origin: "answer", text: "保持离线，使用旧命令 git status。", checkParaphrase: true },
+      { id: "c-idea", origin: "correction", text: "允许写入报告", replaces: { id: "idea", quote: "禁止写入" } },
+      { id: "c-ev", origin: "correction", text: "允许联网", replaces: { id: "ev1", quote: "保持离线" } },
+      { id: "c-spec", origin: "correction", text: "改用新路径", replaces: { id: "spec1", quote: "/old/a.csv" } },
+    ],
+  });
+  assert.equal(derived.constraints.find((c) => c.id === "idea")?.text, "分析日志，。");
+  assert.equal(derived.constraints.find((c) => c.id === "ev1")?.text, "，使用旧命令 git status。");
+  assert.equal(derived.constraints.find((c) => c.id === "spec1")?.text, "读取  并输出。");
+  assert.equal(checkEffectiveHardConstraints("允许写入报告，并上传到云端，使用 git status。", derived).ok, true);
+  assert.ok(checkEffectiveHardConstraints("允许写入报告，执行 git status 核查。", derived).warnings.some((w) => w.code === "hard-constraint-paraphrased" && w.sourceId === "ev1"));
 
   const secret = "SECRET-CANARY-9f8e7d";
   const req = makeStart({

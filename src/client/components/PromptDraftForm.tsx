@@ -1074,13 +1074,8 @@ function BriefSummaryPanel({
             {summary.attention.reviewItems.map((item, i) => (
               <li key={`rev-${item.sourceId}-${i}`}>{t("ai.draft.reviewNeeded")}: {item.quote ?? item.reason}</li>
             ))}
-            {summary.attention.conflicts.hardConflicts.map((c, i) => (
-              <li key={`hc-${c.sourceId}-${i}`}>
-                {t(c.kind === "readonly-write-conflict" ? "ai.draft.conflictReadonly" : "ai.draft.conflictOffline")}{c.match}
-              </li>
-            ))}
-            {summary.attention.conflicts.reviewNeeded.map((r, i) => (
-              <li key={`rn-${r.sourceId}-${i}`}>{t("ai.draft.hardRequirementDeleted")}{r.text}</li>
+            {summary.attention.violations.map((v, i) => (
+              <li key={`hc-${v.rule}-${v.sourceId}-${i}`}>{t(HARD_RULE_KEYS[v.rule])}</li>
             ))}
             {summary.attention.warnings.map((w, i) => (
               <li key={`w-${w.code}-${w.sourceId}-${i}`}>{t("ai.draft.warnings")}: {t(WARNING_KEYS[w.code])}</li>
@@ -1956,7 +1951,7 @@ function ResultScreen({
               {diff.currentGoal && <span style={muted}>{t("ai.draft.currentGoal")}: {diff.currentGoal}{diff.currentDeliverable ? ` · ${diff.currentDeliverable}` : ""}</span>}
             </div>
           )}
-          {diff.conflicts.hardConflicts.length > 0 && (
+          {diff.violations.length > 0 && (
             <span style={muted}>{t("ai.draft.error.hardConflict")}</span>
           )}
           {diff.reauthRequired && (

@@ -6,7 +6,7 @@
  */
 
 import { readJsonObject } from "./structured-output.ts";
-import { executionLiterals, placeholderLiterals, preservesLiterals } from "./text.ts";
+import { executionLiterals, placeholderLiterals, preservesLiterals } from "../text.ts";
 
 /** AI 完善结果：AI 生成的标题/标签/摘要/正文。 */
 export interface AiRefineResult {

@@ -4,13 +4,12 @@
  *
  * No React, DOM, or DSH imports; all logic runs directly under `node --test`.
  */
-import type { ConstraintWarning } from "../../draft-constraints.ts";
+import type { ConstraintViolation, ConstraintWarning } from "../../draft-constraints.ts";
 import type { DraftBrief, DraftCorrection } from "../../types.ts";
 import {
   effectiveExecutorOf,
   inspectDraftConflicts,
   needsBodyReauthorization,
-  type DraftConflictReport,
   type DraftReviewItem,
   type DraftSourceRecord,
   type DraftTurnIntent,
@@ -129,7 +128,7 @@ export interface BriefSummaryProjection {
     readonly pendingItems: readonly DraftBrief["items"][number][];
     readonly stagedQuestions: ReadonlyArray<{ readonly question: string; readonly impact: string }>;
     readonly reviewItems: readonly DraftReviewItem[];
-    readonly conflicts: DraftConflictReport;
+    readonly violations: readonly ConstraintViolation[];
     readonly warnings: readonly ConstraintWarning[];
     readonly diverged: boolean;
     readonly hasItems: boolean;
@@ -224,9 +223,18 @@ export function projectBriefSummary(
   }
 
   const inspectedBody = ws.viewingOldDraft && ws.result ? ws.result.modelBody : ws.body;
-  const conflicts: DraftConflictReport = ws.result
+  const constraintCheck = ws.result
     ? inspectDraftConflicts(ws, inspectedBody)
-    : { hardConflicts: [], reviewNeeded: [] };
+    : { ok: true, violations: [] as readonly ConstraintViolation[], warnings: [] as readonly ConstraintWarning[] };
+  const mergedWarnings: ConstraintWarning[] = [];
+  const seenWarnings = new Set<string>();
+  for (const w of [...warnings, ...constraintCheck.warnings]) {
+    const key = `${w.code}:${w.sourceId}`;
+    if (!seenWarnings.has(key)) {
+      seenWarnings.add(key);
+      mergedWarnings.push(w);
+    }
+  }
 
   const confirmed: ConfirmedEvidenceItem[] = [];
   for (const ev of ws.evidence) {
@@ -250,9 +258,8 @@ export function projectBriefSummary(
     || pendingItems.length > 0
     || stagedQuestions.length > 0
     || reviewItems.length > 0
-    || conflicts.hardConflicts.length > 0
-    || conflicts.reviewNeeded.length > 0
-    || warnings.length > 0;
+    || constraintCheck.violations.length > 0
+    || mergedWarnings.length > 0;
 
   return {
     status,
@@ -261,8 +268,8 @@ export function projectBriefSummary(
       pendingItems,
       stagedQuestions,
       reviewItems,
-      conflicts,
-      warnings,
+      violations: constraintCheck.violations,
+      warnings: mergedWarnings,
       diverged,
       hasItems,
     },
@@ -454,7 +461,7 @@ export interface OldDraftDiffProjection {
   readonly supersededItems: readonly EvidenceRecord[];
   readonly needsReviewItems: readonly EvidenceRecord[];
   readonly newCorrections: readonly EvidenceRecord[];
-  readonly conflicts: DraftConflictReport;
+  readonly violations: readonly ConstraintViolation[];
   readonly reauthRequired: boolean;
   readonly canAdopt: boolean;
 }
@@ -462,9 +469,7 @@ export interface OldDraftDiffProjection {
 export function projectOldDraftDiff(ws: DraftWorkspaceSession): OldDraftDiffProjection {
   const result = ws.result;
   const diverged = result !== undefined && result.requirementsRevision !== ws.requirementsRevision;
-  const conflicts: DraftConflictReport = result
-    ? inspectDraftConflicts(ws, result.modelBody)
-    : { hardConflicts: [], reviewNeeded: [] };
+  const violations = result ? inspectDraftConflicts(ws, result.modelBody).violations : [];
   const reauthRequired = result !== undefined && needsBodyReauthorization(ws, result.modelBody);
   const supersededItems = ws.evidence.filter((ev) => ev.status === "superseded");
   const needsReviewItems = ws.evidence.filter((ev) => ev.status === "needs-review");
@@ -479,8 +484,8 @@ export function projectOldDraftDiff(ws: DraftWorkspaceSession): OldDraftDiffProj
     supersededItems,
     needsReviewItems,
     newCorrections,
-    conflicts,
+    violations,
     reauthRequired,
-    canAdopt: result !== undefined && conflicts.hardConflicts.length === 0 && !reauthRequired,
+    canAdopt: result !== undefined && violations.length === 0 && !reauthRequired,
   };
 }

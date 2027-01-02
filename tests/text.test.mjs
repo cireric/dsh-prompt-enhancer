@@ -1,14 +1,14 @@
 /**
  * 文本后处理单测（规格 §9.1）。
  *
- * 测试对象是**纯模块**：`src/host/text.ts`（stripBom / stripAiFiller / parseSummaryJson /
+ * 测试对象是**纯模块**：`src/text.ts`（stripBom / stripAiFiller / parseSummaryJson /
  * extractVariables）与 `src/host/refine.ts`（parseRefineResult）。
  * 二者不依赖 LLM、DB、文件系统或宿主，因此本文件永远不发网络请求。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-const text = await import("../src/host/text.ts");
+const text = await import("../src/text.ts");
 const refine = await import("../src/host/refine.ts");
 
 // ─────────────────────────────────────────────────────────────────────────────

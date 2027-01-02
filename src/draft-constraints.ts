@@ -4,13 +4,37 @@
  * 供宿主 `src/host/draft.ts` 的最终正文验收与客户端（工单 10）写前检查复用。
  * 诊断结果仅包含规则 ID、来源 ID 与静态错误码，绝不回显用户输入、材料、引文或模型输出。
  */
-import { extractProtectedLiterals, preservesLiterals } from "./host/text.ts";
+import { extractProtectedLiterals, preservesLiterals } from "./text.ts";
 
 export interface EffectiveHardConstraint {
   readonly id: string;
   readonly origin: "idea" | "executor" | "requirement" | "confirmation" | "correction" | "rejection" | "spec" | "answer" | "feedback";
   readonly text: string;
   readonly preserveLiterals?: boolean;
+  readonly checkParaphrase?: boolean;
+}
+
+export interface ConstraintReplacement {
+  readonly id: string;
+  readonly quote?: string;
+}
+
+export interface ConstraintSourceEvidence {
+  readonly id: string;
+  readonly origin: EffectiveHardConstraint["origin"];
+  readonly text: string;
+  readonly replaces?: ConstraintReplacement;
+  readonly checkParaphrase?: boolean;
+}
+
+export interface ConstraintDerivationInput {
+  readonly idea?: string;
+  readonly executor?: string;
+  readonly specs?: readonly { readonly id: string; readonly text: string }[];
+  readonly evidence?: readonly ConstraintSourceEvidence[];
+  readonly extraSupersessions?: readonly ConstraintReplacement[];
+  readonly extraConstraints?: readonly EffectiveHardConstraint[];
+  readonly filledVariables?: readonly string[];
 }
 
 export interface EffectiveConstraintSet {
@@ -50,74 +74,6 @@ export interface ConstraintCheckResult {
   readonly violations: readonly ConstraintViolation[];
   readonly warnings: readonly ConstraintWarning[];
 }
-
-export interface HardRuleSpec {
-  readonly id: HardRuleId;
-  readonly scope: string;
-  readonly positiveExample: string;
-  readonly negativeExample: string;
-  readonly lowConfidenceFallback: string;
-  readonly unidentifiableBoundary: string;
-}
-
-export const HARD_RULE_SPECS: readonly HardRuleSpec[] = [
-  {
-    id: "readonly-write-conflict",
-    scope: "有效约束含只读/禁写/禁改/禁删（中英文）时，拦截同一子句内非否定的存储写、改、删动作。",
-    positiveExample: "先索取只读日志，禁止写入原数据库。",
-    negativeExample: "把分析结果写入原数据库。",
-    lowConfidenceFallback: "未命中正向存储动作但核心原文未逐字出现时，仅发 hard-constraint-paraphrased 提示。",
-    unidentifiableBoundary: "无法可靠识别间接委婉表达（如『把结果持久化到老库那边留一份』）或跨句指代。",
-  },
-  {
-    id: "offline-network-conflict",
-    scope: "有效约束含离线/仅本地/禁联网/禁云端（中英文）时，拦截非否定的联网、上传、云端同步、外发动作。",
-    positiveExample: "仅本地处理，不上传到云端。",
-    negativeExample: "将结果自动上传到云端同步。",
-    lowConfidenceFallback: "合法同义改写未命中正向联网动作时，仅发 hard-constraint-paraphrased 提示。",
-    unidentifiableBoundary: "无法可靠识别隐含外发（如『发给外部同事审阅』或第三方 SDK 自动上报）。",
-  },
-  {
-    id: "rejected-path-revived",
-    scope: "从明确否决条目提取具体目标（长度 >= 2 且非泛词），拦截正文中非否定的正向采纳或提及。",
-    positiveExample: "不使用 GraphQL，改为 REST API。",
-    negativeExample: "采用 GraphQL 构建查询接口。",
-    lowConfidenceFallback: "否决项过泛（如『这个方案』）时不提取目标，避免误拦。",
-    unidentifiableBoundary: "无法可靠识别通过同义描述或底层依赖间接复活已否决方案。",
-  },
-  {
-    id: "protected-placeholder-missing",
-    scope: "preserveLiterals=true 的有效约束中 {{var}} 占位符多重集计数必须保留，允许 filledVariables 豁免已填值变量。",
-    positiveExample: "把 {{visitor}} 写入问候语（或试填时 filledVariables=['visitor']）。",
-    negativeExample: "未填值情况下删除或改名 {{visitor}}。",
-    lowConfidenceFallback: "不降级；缺失或数量减少一律硬拒。",
-    unidentifiableBoundary: "不判断填充后的变量值是否符合业务语义（仅复核只读/离线/否决硬冲突）。",
-  },
-  {
-    id: "protected-command-missing",
-    scope: "preserveLiterals=true 的有效约束中识别到的命令（git/npm/pnpm/yarn/bun/docker/kubectl/cargo/pip）多重集计数必须保留。",
-    positiveExample: "运行 npm run test 并检查输出。",
-    negativeExample: "删除 npm run test 或改成 pnpm test。",
-    lowConfidenceFallback: "不降级；命令行缺失或数量减少一律硬拒。",
-    unidentifiableBoundary: "不识别自定义脚本别名或自然语言转述的等价命令。",
-  },
-  {
-    id: "protected-path-missing",
-    scope: "preserveLiterals=true 的有效约束中非纯数字比例/日期的路径多重集计数必须保留。",
-    positiveExample: "读取 /lab/a.csv 的表头，参考 2026/01/02 的 3/5 样本。",
-    negativeExample: "丢弃 /lab/a.csv 或改为 /lab/b.csv。",
-    lowConfidenceFallback: "纯数字日期或比例（3/5、2026/01/02）不纳入路径保护，避免误拦。",
-    unidentifiableBoundary: "不判断未带斜杠的裸文件名或环境变量拼接路径。",
-  },
-  {
-    id: "protected-code-missing",
-    scope: "preserveLiterals=true 的有效约束中非纯数字/百分比、且未被命令或路径覆盖的行内/围栏代码必须保留（允许去反引号原样出现）。",
-    positiveExample: "保留 `sku,qty` 表头；示例数字 `500` 或 `3` 改写为 500/3 不误拦。",
-    negativeExample: "丢失 `sku,qty` 或改成其他字段名。",
-    lowConfidenceFallback: "纯数字与百分比示例不纳入代码保护；去反引号原样出现视为保留。",
-    unidentifiableBoundary: "不判断代码逻辑等价性或格式化缩进变化。",
-  },
-];
 
 // 不按顿号 `、` 切分，使「禁止写入、修改或删除」共享子句否定；`.` 仅在空白/行尾切分以保住 Next.js/文件名；不拆开「而不是」。
 const CLAUSE_SPLIT = /[。！？；;\n,，!?]|\.(?=\s|$)|(?:但是?|不过|然而|(?<!不)而是|改为|\bbut\b|\bhowever\b|\binstead\b)/gi;
@@ -184,12 +140,91 @@ export function findAffirmativeMatch(text: string, pattern: RegExp): string | un
   return undefined;
 }
 
-export function findReadonlyWriteConflictMatch(ruleText: string, body: string): string | undefined {
-  return READONLY_TRIGGER.test(ruleText) ? findAffirmativeMatch(body, WRITE_ACTION_PATTERN) : undefined;
+export function collectSupersessions(
+  replacements: readonly (ConstraintReplacement | undefined)[],
+): { readonly wholeIds: ReadonlySet<string>; readonly quotesById: ReadonlyMap<string, readonly string[]> } {
+  const wholeIds = new Set<string>();
+  const quotesById = new Map<string, string[]>();
+  for (const replaces of replacements) {
+    if (!replaces) continue;
+    if (replaces.quote === undefined) {
+      wholeIds.add(replaces.id);
+      continue;
+    }
+    const existing = quotesById.get(replaces.id);
+    if (existing) existing.push(replaces.quote);
+    else quotesById.set(replaces.id, [replaces.quote]);
+  }
+  return { wholeIds, quotesById };
 }
 
-export function findOfflineNetworkConflictMatch(ruleText: string, body: string): string | undefined {
-  return OFFLINE_TRIGGER.test(ruleText) ? findAffirmativeMatch(body, NETWORK_ACTION_PATTERN) : undefined;
+/** 仅当局部引文唯一命中时才剥离，避免重复片段误删。 */
+export function stripUniqueQuotes(text: string, quotes: readonly string[] | undefined): string {
+  if (!quotes?.length) return text;
+  let result = text;
+  for (const quote of quotes) {
+    if (!quote) continue;
+    const first = result.indexOf(quote);
+    if (first !== -1 && result.indexOf(quote, first + quote.length) === -1) {
+      result = result.slice(0, first) + result.slice(first + quote.length);
+    }
+  }
+  return result.trim();
+}
+
+/** 跨端统一的有效硬约束与明确否决集推导。 */
+export function deriveEffectiveConstraintSet(input: ConstraintDerivationInput): EffectiveConstraintSet {
+  const replacements: (ConstraintReplacement | undefined)[] = [];
+  for (const ev of input.evidence ?? []) {
+    if (ev.origin === "correction" && ev.replaces) replacements.push(ev.replaces);
+  }
+  for (const extra of input.extraSupersessions ?? []) {
+    replacements.push(extra);
+  }
+  const { wholeIds, quotesById } = collectSupersessions(replacements);
+  const constraints: EffectiveHardConstraint[] = [];
+  const rejections: Array<{ id: string; text: string }> = [];
+
+  if (input.idea !== undefined && !wholeIds.has("idea")) {
+    const ideaText = stripUniqueQuotes(input.idea, quotesById.get("idea")).trim();
+    if (ideaText) constraints.push({ id: "idea", origin: "idea", text: ideaText, preserveLiterals: true });
+  }
+  if (input.executor !== undefined && !wholeIds.has("executor")) {
+    const execText = stripUniqueQuotes(input.executor, quotesById.get("executor")).trim();
+    if (execText) constraints.push({ id: "executor", origin: "executor", text: execText, preserveLiterals: false });
+  }
+  for (const spec of input.specs ?? []) {
+    if (wholeIds.has(spec.id)) continue;
+    const specText = stripUniqueQuotes(spec.text, quotesById.get(spec.id)).trim();
+    if (specText) constraints.push({ id: spec.id, origin: "spec", text: specText, preserveLiterals: true });
+  }
+  for (const ev of input.evidence ?? []) {
+    if (wholeIds.has(ev.id)) continue;
+    const textValue = stripUniqueQuotes(ev.text, quotesById.get(ev.id)).trim();
+    if (!textValue) continue;
+    if (ev.origin === "rejection") {
+      rejections.push({ id: ev.id, text: textValue });
+      continue;
+    }
+    // 修正与反馈常引用要删除/替换的旧命令或路径，不做字面保留校验，但仍守护只读/离线/否决硬规则。
+    const preserveLiterals = ev.origin !== "correction" && ev.origin !== "feedback";
+    constraints.push({
+      id: ev.id,
+      origin: ev.origin,
+      text: textValue,
+      preserveLiterals,
+      ...(ev.checkParaphrase !== undefined ? { checkParaphrase: ev.checkParaphrase } : {}),
+    });
+  }
+  for (const extra of input.extraConstraints ?? []) {
+    const textValue = extra.text.trim();
+    if (textValue) constraints.push({ ...extra, text: textValue });
+  }
+  return {
+    constraints,
+    rejections,
+    ...(input.filledVariables?.length ? { filledVariables: input.filledVariables } : {}),
+  };
 }
 
 function escapeRegExp(value: string): string {
@@ -311,7 +346,7 @@ export function checkEffectiveHardConstraints(body: string, set: EffectiveConstr
 
     if (
       !violatedForConstraint
-      && (constraint.origin === "requirement" || constraint.origin === "confirmation")
+      && (constraint.checkParaphrase ?? (constraint.origin === "requirement" || constraint.origin === "confirmation"))
       && constraint.id !== "self-readonly"
       && constraint.id !== "self-offline"
     ) {

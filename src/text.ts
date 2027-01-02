@@ -1,9 +1,8 @@
 /**
- * 通用文本工具（host 侧共享，**纯模块**：无宿主依赖、无网络、无副作用）。
+ * 通用文本工具（跨端共享纯模块：无宿主依赖、无网络、无副作用）。
  *
- * 本模块承载 AI 输出的后处理（规格 §6.4），因此可以脱离 LLM 单测——
- * 这是规格把 `tests/text.test.mjs` 单列出来的原因。`ai.ts` 只负责调用 LLM，
- * 解析与清洗一律落在这里。
+ * 本模块承载 AI 输出的后处理（规格 §6.4）与跨端共享的受保护字面项提取，
+ * 可脱离 LLM 单测（`tests/text.test.mjs`、`tests/draft-fidelity.test.mjs`）。
  */
 
 // Only remove complete greetings or introductions. Their prefixes can also start real instructions.

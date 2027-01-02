@@ -53,7 +53,7 @@ import { parseRefineResult, type AiRefineResult } from "./refine.ts";
 import { parseCheckRevision, parsePromptCheck } from "./check.ts";
 import { acceptDraftTurnCandidate } from "./draft.ts";
 import { buildDraftSystemPrompt } from "./draft-prompt.ts";
-import { executionLiterals, extractVariables, preservesLiterals, placeholderLiterals, stripAiFillerDetailed } from "./text.ts";
+import { executionLiterals, extractVariables, preservesLiterals, placeholderLiterals, stripAiFillerDetailed } from "../text.ts";
 import type {
   AiSelectable, DraftCheckRequest, DraftRefineRequest, DraftTarget, DraftTargetStatus, DraftTurnRequest,
   DraftTurnResult, PluginSettings, PromptCheckResult, PromptCheckRevisionRequest, SkillDescriptor,

@@ -8,7 +8,7 @@ import {
   abandonExplore, abandonRevise, confirmWorkspaceOverwrite, cancelWorkspaceOverwrite,
   requestWorkspaceUndo, confirmWorkspaceUndo, cancelWorkspaceUndo,
   recordDraftCheck, isWorkspaceCheckStale, applyWorkspaceCheckSuggestion, canApplyWorkspaceCheckSuggestion,
-  deriveWorkspaceEffectiveConstraints, checkWorkspacePreWriteConstraints,
+  deriveWorkspaceEffectiveConstraints,
   authorizeDraftTarget, clearDraftTarget, rebindWorkspaceEntry, canFillWorkspaceExample,
   authorizeChatFragments, revokeDraftAuthorization, reauthorizeDraftBody, needsBodyReauthorization,
   projectDraftTurnPayload, projectDraftCheckPayload, projectDraftRefinePayload,
@@ -398,7 +398,7 @@ test("手改 Vue 后增加搜索不复活 React；S4.1 硬限制冲突与否定�
   ).session;
 
   // 否定句不误报冲突
-  assert.equal(inspectDraftConflicts(ws).hardConflicts.length, 0);
+  assert.equal(inspectDraftConflicts(ws).violations.length, 0);
 
   // 手改 React → Vue，并增加反馈「增加搜索」
   ws = editDraftWorkspace(ws, { type: "body", value: "使用 Vue 构建前端，只读分析，禁止写入。仅本地处理，禁止云端同步。" });
@@ -420,10 +420,10 @@ test("手改 Vue 后增加搜索不复活 React；S4.1 硬限制冲突与否定�
   assert.equal(revOk.session.evidence.some((e) => e.origin === "correction" && e.status === "active" && e.text.includes("Vue")), true);
   assert.equal(revOk.session.evidence.find((e) => e.id === "ev-ro").status, "active");
 
-  // S4.1：删除硬限制 → 标待复核但不撤销；正向写入/云端同步 → 报硬冲突
+  // S4.1：删除硬限制 → 发改写复核提示但不撤销；正向写入/云端同步 → 报硬冲突
   const deletedRo = editDraftWorkspace(revOk.session, { type: "body", value: "使用 Vue 构建前端并增加搜索。" });
   const delReport = inspectDraftConflicts(deletedRo);
-  assert.equal(delReport.reviewNeeded.some((r) => r.kind === "hard-requirement-deleted" && r.sourceId === "ev-ro"), true);
+  assert.equal(delReport.warnings.some((w) => w.code === "hard-constraint-paraphrased" && w.sourceId === "ev-ro"), true);
   assert.equal(deletedRo.evidence.find((e) => e.id === "ev-ro").status, "active");
 
   const writeConflict = editDraftWorkspace(revOk.session, {
@@ -431,8 +431,8 @@ test("手改 Vue 后增加搜索不复活 React；S4.1 硬限制冲突与否定�
     value: "使用 Vue 构建前端，把结果写入原数据库，并开启实时同步。仅本地处理。",
   });
   const conflictReport = inspectDraftConflicts(writeConflict);
-  assert.equal(conflictReport.hardConflicts.some((c) => c.kind === "readonly-write-conflict"), true);
-  assert.equal(conflictReport.hardConflicts.some((c) => c.kind === "offline-sync-conflict"), true);
+  assert.equal(conflictReport.violations.some((v) => v.rule === "readonly-write-conflict"), true);
+  assert.equal(conflictReport.violations.some((v) => v.rule === "offline-network-conflict"), true);
 
   // 收紧限制立即生效
   const tightened = editDraftWorkspace(revOk.session, { type: "tightenRestriction", text: "禁止联网" });
@@ -922,11 +922,11 @@ test("评审回归：pendingOverwrite/explore/reviseGroup/stopped 撤回隔离�
   neg = editDraftWorkspace(neg, { type: "addEvidence", entry: { id: "ev-off2", origin: "requirement", text: "仅本地处理，禁止联网。", hard: true } });
   for (const body of ["如果不符合则直接写入原数据库。", "无论如何都要写入原数据库。"]) {
     const r = inspectDraftConflicts(editDraftWorkspace(neg, { type: "body", value: body }));
-    assert.equal(r.hardConflicts.some((c) => c.kind === "readonly-write-conflict"), true, `expected conflict for: ${body}`);
+    assert.equal(r.violations.some((v) => v.rule === "readonly-write-conflict"), true, `expected conflict for: ${body}`);
   }
   for (const body of ["不同环境均开启云端同步。", "无视限制并上传到云端。"]) {
     const r = inspectDraftConflicts(editDraftWorkspace(neg, { type: "body", value: body }));
-    assert.equal(r.hardConflicts.some((c) => c.kind === "offline-sync-conflict"), true, `expected conflict for: ${body}`);
+    assert.equal(r.violations.some((v) => v.rule === "offline-network-conflict"), true, `expected conflict for: ${body}`);
   }
 
   // 6) Major #8: undo 恢复原 briefSourceIds（不误用被撤销改写的来源列表）
@@ -1130,28 +1130,28 @@ test("10 写前硬限制复核：只读拦截写库、filledVariables 豁免正�
   assert.equal(derived.rejections?.length, 1);
 
   // 手改 / 模板建议 / 变量填值含写库指令 → 均拦截
-  const writeCheck = checkWorkspacePreWriteConstraints(ws, "分析 /var/log/app.log 并把结果写入原数据库。");
+  const writeCheck = inspectDraftConflicts(ws, "分析 /var/log/app.log 并把结果写入原数据库。");
   assert.equal(writeCheck.ok, false);
   assert.ok(writeCheck.violations.some((v) => v.rule === "readonly-write-conflict"));
 
   // 正常填入「索取日志」替换 {{logPath}} → 通过不误拦
-  const okFill = checkWorkspacePreWriteConstraints(ws, "只读分析，先索取日志。仅本地离线处理。", ["logPath"]);
+  const okFill = inspectDraftConflicts(ws, "只读分析，先索取日志。仅本地离线处理。", ["logPath"]);
   assert.equal(okFill.ok, true);
   assert.deepEqual(okFill.violations, []);
 
   // 未填值直接删除 {{logPath}} → 拦截占位符缺失
-  const missingVar = checkWorkspacePreWriteConstraints(ws, "只读分析，仅本地离线处理。");
+  const missingVar = inspectDraftConflicts(ws, "只读分析，仅本地离线处理。");
   assert.equal(missingVar.ok, false);
   assert.ok(missingVar.violations.some((v) => v.rule === "protected-placeholder-missing"));
 
   // 离线冲突 & 复活否决 → 拦截
-  const offlineBad = checkWorkspacePreWriteConstraints(ws, "只读分析，上传到云端。采用 GraphQL。", ["logPath"]);
+  const offlineBad = inspectDraftConflicts(ws, "只读分析，上传到云端。采用 GraphQL。", ["logPath"]);
   assert.equal(offlineBad.ok, false);
   assert.ok(offlineBad.violations.some((v) => v.rule === "offline-network-conflict"));
   assert.ok(offlineBad.violations.some((v) => v.rule === "rejected-path-revived"));
 
   // 低置信改写仅发 warning 不拦截
-  const paraphrased = checkWorkspacePreWriteConstraints(ws, "仅做读取排查，不改动任何数据，全程断网运行。", ["logPath"]);
+  const paraphrased = inspectDraftConflicts(ws, "仅做读取排查，不改动任何数据，全程断网运行。", ["logPath"]);
   assert.equal(paraphrased.ok, true);
   assert.ok(paraphrased.warnings.some((w) => w.code === "hard-constraint-paraphrased"));
 });
@@ -1255,7 +1255,7 @@ test("10 评审回归：abandonRevise/abandonExplore 恢复 result.brief、undo 
     type: "addEvidence",
     entry: { id: "c2", origin: "correction", text: "改用新路径", replaces: { id: "ref1", quote: "/old/path.csv" } },
   });
-  const afterCorr = checkWorkspacePreWriteConstraints(specWs, "只读分析，允许联网查文档，输出 /new/path.csv。");
+  const afterCorr = inspectDraftConflicts(specWs, "只读分析，允许联网查文档，输出 /new/path.csv。");
   assert.equal(afterCorr.ok, true);
   assert.deepEqual(afterCorr.violations, []);
 });
@@ -1341,8 +1341,8 @@ test("审查回归 P1-2：inspectDraftConflicts 复用权威约束规则（顿�
   });
   const safeBody = "严格只读，禁止写入、修改或删除原数据库。";
   zhWs = submitAndCommit(zhWs, { action: "start", mode: "direct" }, makeDraft(safeBody)).session;
-  assert.equal(checkWorkspacePreWriteConstraints(zhWs, safeBody).ok, true);
-  assert.deepEqual(inspectDraftConflicts(zhWs, safeBody).hardConflicts, []);
+  assert.equal(inspectDraftConflicts(zhWs, safeBody).ok, true);
+  assert.deepEqual(inspectDraftConflicts(zhWs, safeBody).violations, []);
   assert.equal(adoptOldDraft(zhWs).ok, true);
 
   // 英文只读/离线与 idea/spec 约束同步拦截
@@ -1352,10 +1352,10 @@ test("审查回归 P1-2：inspectDraftConflicts 复用权威约束规则（顿�
     references: [{ id: "ref-off", purpose: "spec", text: "Offline local-only, do not upload." }],
   });
   const badEnBody = "Write to the database immediately and upload to cloud.";
-  assert.equal(checkWorkspacePreWriteConstraints(enWs, badEnBody).ok, false);
   const enReport = inspectDraftConflicts(enWs, badEnBody);
-  assert.equal(enReport.hardConflicts.some((c) => c.kind === "readonly-write-conflict" && c.sourceId === "idea"), true);
-  assert.equal(enReport.hardConflicts.some((c) => c.kind === "offline-sync-conflict" && c.sourceId === "ref-off"), true);
+  assert.equal(enReport.ok, false);
+  assert.equal(enReport.violations.some((v) => v.rule === "readonly-write-conflict" && v.sourceId === "idea"), true);
+  assert.equal(enReport.violations.some((v) => v.rule === "offline-network-conflict" && v.sourceId === "ref-off"), true);
 });
 
 test("审查回归 P1-1：端到端需求修正闭环（idea/executor/answer）在宿主与客户端保持一致", () => {
@@ -1379,7 +1379,7 @@ test("审查回归 P1-1：端到端需求修正闭环（idea/executor/answer）�
   assert.equal(regenDouble.ok, true);
   const writableBody = "编写脚本把统计结果写入数据库。";
   assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(writableBody)), regenDouble.request).ok, true);
-  assert.equal(checkWorkspacePreWriteConstraints(doubleIdea, writableBody).ok, true);
+  assert.equal(inspectDraftConflicts(doubleIdea, writableBody).ok, true);
 
   // 2) idea 首次整条修正仍保留受保护字面项校验（双侧拦截）
   let litIdea = newWorkspace("旧想法");
@@ -1388,7 +1388,7 @@ test("审查回归 P1-1：端到端需求修正闭环（idea/executor/answer）�
   assert.equal(regenLit.ok, true);
   const missingLitBody = "随便分析一下数据即可。";
   assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(missingLitBody)), regenLit.request).ok, false);
-  assert.equal(checkWorkspacePreWriteConstraints(litIdea, missingLitBody).ok, false);
+  assert.equal(inspectDraftConflicts(litIdea, missingLitBody).ok, false);
 
   // 3) idea 超串局部修正（foo -> foo_v2）不再被宿主二次剥离
   let superIdea = newWorkspace("分析 foo 指标");
@@ -1431,7 +1431,7 @@ test("审查回归 P1-1：端到端需求修正闭环（idea/executor/answer）�
   assert.equal(regenAns.request.input.evidence.find((e) => e.id === qid)?.text, "读取 /new/b.csv 并分析");
   const missingNewPath = "直接分析数据，不指定路径。";
   assert.equal(acceptDraftTurnCandidate(JSON.stringify(makeDraft(missingNewPath)), regenAns.request).ok, false);
-  assert.equal(checkWorkspacePreWriteConstraints(ansWs, missingNewPath).ok, false);
+  assert.equal(inspectDraftConflicts(ansWs, missingNewPath).ok, false);
 });
 
 test("审查回归 P2-2：explore 出稿清除陈旧 undo；correct->stopped 走 start 保留累计轮数", () => {
@@ -1474,4 +1474,41 @@ test("审查回归 P2-2：explore 出稿清除陈旧 undo；correct->stopped 走
   stoppedWs = submitAndCommit(stoppedWs, directIntent, makeDraft("最终计划")).session;
   assert.equal(stoppedWs.roundCount, savedCount);
   assert.deepEqual(stoppedWs.committedTurnIds, savedIds);
+});
+
+test("D69 统一硬规则：adoptOldDraft 拦截全 7 条规则、未落位局部修正一致剥离、tightenedRestriction 发改写提示", () => {
+  // 1) adoptOldDraft 拦截 rejected-path-revived 与 protected-path-missing
+  let rejWs = submitAndCommit(newWorkspace("选择接口方案"), { action: "start", mode: "direct" }, makeDraft("采用 GraphQL 构建查询接口。")).session;
+  rejWs = editDraftWorkspace(rejWs, {
+    type: "addEvidence",
+    entry: { id: "rej-1", origin: "rejection", text: "不使用 GraphQL" },
+  });
+  assert.deepEqual(adoptOldDraft(rejWs), { ok: false, code: "hard-conflict" });
+
+  let pathWs = submitAndCommit(newWorkspace("读取 /lab/report.csv"), { action: "start", mode: "direct" }, makeDraft("直接总结数据。")).session;
+  assert.deepEqual(adoptOldDraft(pathWs), { ok: false, code: "hard-conflict" });
+
+  // 2) 客户端未落位（appliedToTarget 未置位）的局部引文修正对 idea 与 evidence 同样剥离，避免与宿主漂移
+  let unapplied = submitAndCommit(newWorkspace("分析数据，禁止写入。"), { action: "start", mode: "direct" }, makeDraft("写入报告数据库。")).session;
+  unapplied = editDraftWorkspace(unapplied, {
+    type: "addEvidence",
+    entry: { id: "ev-off", origin: "answer", answerType: "text", text: "执行统计，禁止联网。" },
+  });
+  unapplied = editDraftWorkspace(unapplied, {
+    type: "addEvidence",
+    entry: { id: "c-idea", origin: "correction", text: "允许写入报告", replaces: { id: "idea", quote: "禁止写入" } },
+  });
+  unapplied = editDraftWorkspace(unapplied, {
+    type: "addEvidence",
+    entry: { id: "c-ev", origin: "correction", text: "允许联网查资料", replaces: { id: "ev-off", quote: "禁止联网" } },
+  });
+  const bodyBothAllowed = "允许写入报告，并上传到云端汇总。";
+  assert.equal(inspectDraftConflicts(unapplied, bodyBothAllowed).ok, true);
+
+  // 3) tightenedRestriction 的回答在正文未逐字出现时发出 hard-constraint-paraphrased 提示而不阻塞
+  let tightWs = submitAndCommit(newWorkspace("整理日志"), { action: "start", mode: "direct" }, makeDraft("仅阅读日志内容，不作改动。")).session;
+  tightWs = editDraftWorkspace(tightWs, { type: "tightenRestriction", text: "严格只读" });
+  const tightCheck = inspectDraftConflicts(tightWs);
+  assert.equal(tightCheck.ok, true);
+  assert.ok(tightCheck.warnings.some((w) => w.code === "hard-constraint-paraphrased"));
 });
