@@ -3,7 +3,6 @@ import type {
   DraftTarget, DraftTurnInput, DraftTurnQuestion, DraftTurnRequest, DraftTurnResult,
   PromptCheckFinding, PromptCheckResult, PromptDraftSearchResult, PromptDraftSource,
 } from "../../types.ts";
-import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { MAX_REQUEST_BODY_BYTES } from "../../backup-transfer.ts";
 import {
   checkEffectiveHardConstraints,
@@ -13,7 +12,7 @@ import {
   type ConstraintWarning,
   type EffectiveConstraintSet,
 } from "../../draft-constraints.ts";
-import { DRAFT_LIMITS, draftJsonBytes, draftPageFits } from "../../draft-limits.ts";
+import { DRAFT_LIMITS, draftJsonBytes, draftPageFits, isDraftResultKindAllowed } from "../../draft-limits.ts";
 
 // ── 多轮纯起草会话（S3–S5 / T2 / T4 / T5.2） ────────────────────────────────
 
@@ -440,13 +439,6 @@ function collectBriefSourceIds(brief: DraftBrief): string[] {
     for (const id of item.sourceIds) ids.add(id);
   }
   return [...ids];
-}
-
-function isResultAllowedForAction(action: DraftTurnRequest["action"], mode: DraftTurnRequest["mode"], kind: DraftTurnResult["kind"]): boolean {
-  if (kind === "draft") return action !== "correct" && action !== "explore";
-  if (mode !== "smart") return false;
-  if (kind === "reviewed") return action !== "start" && action !== "revise";
-  return true;
 }
 
 function bumpRevision(session: DraftWorkspaceSession): number {
@@ -1199,7 +1191,7 @@ export function prepareDraftTurn(session: DraftWorkspaceSession, intent: DraftTu
     } else {
       if (!session.result || isBlank(session.body) || isBlank(session.feedback)) return { ok: false, code: "invalid-input" };
       const trimmedFeedback = session.feedback.trim();
-      if (trimmedFeedback.length > DRAFT_FEEDBACK_MAX_LENGTH) return { ok: false, code: "input-limit" };
+      if (trimmedFeedback.length > DRAFT_LIMITS.feedback) return { ok: false, code: "input-limit" };
       if (dynamicCount + 1 > DRAFT_LIMITS.evidence) return { ok: false, code: "input-limit" };
       const revId = alloc("f");
       allowedIds.add(revId);
@@ -1351,7 +1343,7 @@ function toResultState(
 export function commitDraftTurn(session: DraftWorkspaceSession, guard: DraftCommitGuard, result: DraftTurnResult): DraftCommitResult {
   if (!guardsMatch(session, guard) || !session.inFlight) return { ok: false, code: "stale-guard" };
   const { request } = session.inFlight;
-  if (!isResultAllowedForAction(request.action, request.mode, result.kind)) {
+  if (!isDraftResultKindAllowed(request.action, request.mode, result.kind)) {
     return { ok: false, code: "schema-mismatch" };
   }
 
@@ -1898,7 +1890,7 @@ export function canApplyWorkspaceCheckSuggestion(session: DraftWorkspaceSession,
   if (!session.checked.report.findings.includes(finding)) return false;
   const previous = session.feedback.trim();
   const feedback = previous ? `${previous}\n\n${finding.suggestion}` : finding.suggestion;
-  return feedback.length <= DRAFT_FEEDBACK_MAX_LENGTH;
+  return feedback.length <= DRAFT_LIMITS.feedback;
 }
 
 function applyWorkspaceCheckSuggestion(session: DraftWorkspaceSession, finding: PromptCheckFinding): DraftWorkspaceSession {

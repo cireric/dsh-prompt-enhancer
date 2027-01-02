@@ -1,6 +1,6 @@
 import { MAX_REQUEST_BODY_BYTES } from "../backup-transfer.ts";
-import { DRAFT_LIMITS as limits, draftJsonBytes } from "../draft-limits.ts";
-import { DRAFT_FEEDBACK_MAX_LENGTH, type DraftAnswer, type DraftBrief, type DraftEvidence,
+import { DRAFT_LIMITS as limits, draftJsonBytes, isDraftResultKindAllowed } from "../draft-limits.ts";
+import { type DraftAnswer, type DraftBrief, type DraftEvidence,
   type DraftTurnInput, type DraftTurnQuestion, type DraftTurnRequest, type DraftTurnResult, type DraftTarget,
   type DraftCheckRequest, type DraftRefineRequest } from "../types.ts";
 import {
@@ -229,7 +229,7 @@ function readTurnInput(value: unknown, ids: Set<string>): DraftTurnInput {
     }
     if (e.question !== undefined || e.type !== undefined || e.options !== undefined || e.selected !== undefined ||
         origin !== "correction" && e.replaces !== undefined) throw invalid;
-    const content = bounded(e.text, origin === "feedback" ? DRAFT_FEEDBACK_MAX_LENGTH : limits.answer);
+    const content = bounded(e.text, origin === "feedback" ? limits.feedback : limits.answer);
     const replaces = e.replaces === undefined ? {} : { replaces: replacement(e.replaces, ids, false) };
     return { id: register(ids, e.id), origin, text: content, ...replaces };
   });
@@ -257,7 +257,7 @@ function readAnswer(value: unknown, ids: Set<string>, adopted = false): DraftAns
 }
 function readRevision(value: unknown, ids: Set<string>) {
   const revision = fields(value, "id body feedback");
-  return { id: register(ids, revision.id), body: text(revision.body), feedback: bounded(revision.feedback, DRAFT_FEEDBACK_MAX_LENGTH) };
+  return { id: register(ids, revision.id), body: text(revision.body), feedback: bounded(revision.feedback, limits.feedback) };
 }
 function turnRequest(value: unknown): DraftTurnRequest {
   if (!isRecord(value)) throw invalid;
@@ -357,8 +357,8 @@ function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
   for (const answer of answers) ids.add(answer.id);
   const brief = readBrief(value.brief, ids, true);
   const kind = oneOfDetailed(value.kind, "kind-invalid", "draft", "clarify", "reviewed");
+  if (!isDraftResultKindAllowed(action, mode, kind)) throw new ParseFailure("kind-disallowed");
   if (kind === "draft") {
-    if (action === "correct" || action === "explore") throw new ParseFailure("kind-disallowed");
     fields(value, "kind brief body assumptions missingInputs toVerify", "root-fields");
     return {
       kind,
@@ -369,9 +369,7 @@ function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
       ...(value.toVerify === undefined || value.toVerify === null ? {} : { toVerify: list(value.toVerify, 0, Infinity, "to-verify-invalid").map(v => text(v, "to-verify-invalid")) }),
     };
   }
-  if (mode !== "smart") throw new ParseFailure("kind-disallowed");
   if (kind === "reviewed") {
-    if (action === "start" || action === "revise") throw new ParseFailure("kind-disallowed");
     fields(value, "kind brief reason", "root-fields");
     return { kind, brief, reason: text(value.reason, "reason-empty") };
   }
@@ -384,32 +382,6 @@ function candidate(value: unknown, request: DraftTurnRequest): DraftTurnResult {
   distinct(questions.map(q => q.question.trim()), "question-duplicate");
   if (questions.some(q => answered.has(signature(q)))) throw new ParseFailure("question-repeated");
   return { kind, brief, questions };
-}
-
-/** Compare a submission with the questions actually shown; the session owns the snapshots. */
-export function matchesDraftQuestions(answers: readonly DraftAnswer[], shown: readonly {
-  id: string; question: string; type: "text" | "single" | "multiple"; options?: string[];
-}[]): boolean {
-  const byId = new Map(shown.map(question => [question.id, question]));
-  return answers.every(answer => {
-    const question = byId.get(answer.id);
-    if (!question || question.question !== answer.question || question.type !== answer.type) return false;
-    if (answer.type === "text") return question.options === undefined;
-    return !!question.options && question.options.length === answer.options.length &&
-      question.options.every((option, index) => option === answer.options[index]);
-  });
-}
-
-/** Shape and reference IDs only; not a fidelity or final-body acceptance decision. */
-export function parseDraftTurnResult(raw: string, request: DraftTurnRequest) {
-  try {
-    const parsed = readJsonObject(raw);
-    if (!parsed.ok) throw invalid;
-    return { ok: true, value: candidate(parsed.value, request) } as const;
-  } catch (error) {
-    if (error !== invalid && error !== overLimit && !(error instanceof ParseFailure)) throw error;
-    return { ok: false, code: "schema-mismatch" } as const;
-  }
 }
 
 // ── T2.1 需求证据核验与 T5.3 最终正文验收（纯逻辑，零泄露诊断） ─────────────
@@ -437,28 +409,10 @@ export interface DraftAcceptanceDiagnostic {
   readonly message: string;
 }
 
-export type BriefItemProvenance =
-  | "confirmed"
-  | "user-quote"
-  | "understanding"
-  | "suggestion"
-  | "assumption"
-  | "pending"
-  | "rejection-proposal"
-  | "material-unverified";
-
-export interface DraftBriefProvenance {
-  readonly goal: "understanding";
-  readonly stage: "understanding";
-  readonly deliverable: "understanding";
-  readonly items: readonly BriefItemProvenance[];
-}
-
 export type DraftCandidateAcceptance =
   | {
     readonly ok: true;
     readonly value: DraftTurnResult;
-    readonly provenance: DraftBriefProvenance;
     readonly warnings: readonly ConstraintWarning[];
   }
   | {
@@ -513,7 +467,6 @@ interface SourceEntry {
   readonly unselectedOptions: readonly string[];
   readonly selectedOptions: readonly string[];
   readonly answerTexts: readonly string[];
-  readonly canConfirm: boolean;
   readonly isUserOrigin: boolean;
   readonly isNonSpecMaterial: boolean;
   readonly supersededWhole: boolean;
@@ -543,7 +496,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
     unselectedOptions: [],
     selectedOptions: [],
     answerTexts: [],
-    canConfirm: false,
     isUserOrigin: true,
     isNonSpecMaterial: false,
     supersededWhole: wholeIds.has("idea"),
@@ -560,7 +512,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has("executor"),
@@ -579,7 +530,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: isSpec,
       isNonSpecMaterial: !isSpec,
       supersededWhole: wholeIds.has(ref.id),
@@ -598,7 +548,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: false,
       isNonSpecMaterial: true,
       supersededWhole: wholeIds.has(source.id),
@@ -617,7 +566,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: !isAssistant,
       isNonSpecMaterial: isAssistant,
       supersededWhole: wholeIds.has(msg.id),
@@ -646,7 +594,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: unselected,
       selectedOptions: selected,
       answerTexts: effectiveAnswerText ? [effectiveAnswerText] : [],
-      canConfirm: selected.length > 0 && !wholeIds.has(answer.id),
       isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has(answer.id),
@@ -668,7 +615,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: ev.origin === "confirmation" && !wholeIds.has(ev.id),
       isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: wholeIds.has(ev.id),
@@ -687,7 +633,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: false,
@@ -703,7 +648,6 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
       unselectedOptions: [],
       selectedOptions: [],
       answerTexts: [],
-      canConfirm: false,
       isUserOrigin: true,
       isNonSpecMaterial: false,
       supersededWhole: false,
@@ -715,7 +659,7 @@ function buildSourceIndex(request: DraftTurnRequest): Map<string, SourceEntry> {
 }
 
 /** 从多轮请求中派生当前仍有效的硬约束与明确否决集。 */
-export function deriveEffectiveConstraints(request: DraftTurnRequest): EffectiveConstraintSet {
+function deriveEffectiveConstraints(request: DraftTurnRequest): EffectiveConstraintSet {
   const evidence: ConstraintSourceEvidence[] = (request.input.evidence ?? []).map((ev) => {
     if (ev.origin === "answer") {
       const text = ev.type === "text" ? ev.text : [...ev.selected, ...(ev.text ? [ev.text] : [])].join("\n");
@@ -796,45 +740,6 @@ function hasNewTechToken(summary: string, quoteText: string): boolean {
   const lowerQuote = quoteText.toLowerCase();
   const matches = [...summary.matchAll(TECH_TOKEN_PATTERN)].map((m) => m[0]);
   return matches.some((token) => !lowerQuote.includes(token.toLowerCase()));
-}
-
-/** 按 T2.1 规则为 brief 各项签发程序归属，绝不把模型归纳反向提升为已确认。 */
-export function classifyBriefProvenance(brief: DraftBrief, request: DraftTurnRequest): DraftBriefProvenance {
-  const index = buildSourceIndex(request);
-  const items: BriefItemProvenance[] = brief.items.map((item) => {
-    const sources = item.sourceIds.map((id) => index.get(id)).filter((s): s is SourceEntry => !!s);
-    if (item.kind === "suggestion" || item.kind === "assumption" || item.kind === "pending" || item.kind === "rejection-proposal") {
-      return item.kind;
-    }
-    // 有引文时只按真正包含该引文的来源判定归属，防止借并列 user 来源给材料洗白。
-    const effectiveSources = item.quote !== undefined
-      ? sources.filter((s) => s.quotableTexts.some((t) => t.includes(item.quote!)))
-      : sources;
-    const pool = effectiveSources.length > 0 ? effectiveSources : sources;
-    if (pool.length > 0 && pool.every((s) => s.isNonSpecMaterial)) {
-      return "material-unverified";
-    }
-    if (item.kind === "quote") {
-      const canConfirmAll = pool.length > 0 && pool.every((s) => s.canConfirm);
-      const quoteTrim = item.quote?.trim() ?? "";
-      const quoteHitsConfirmed = canConfirmAll && !!quoteTrim && pool.some((s) =>
-        s.kind === "confirmation"
-          ? s.quotableTexts.some((t) => t.includes(quoteTrim))
-          : s.selectedOptions.some((opt) => opt.trim() === quoteTrim),
-      );
-      if (quoteHitsConfirmed) return "confirmed";
-      if (pool.some((s) => s.isUserOrigin)) return "user-quote";
-      return "material-unverified";
-    }
-    // inference / 未获确认资格的 preference 恒为理解。
-    return "understanding";
-  });
-  return {
-    goal: "understanding",
-    stage: "understanding",
-    deliverable: "understanding",
-    items,
-  };
 }
 
 function reject(reason: DraftAcceptanceReason, stage: DraftAcceptanceStage, sourceId?: string): DraftCandidateAcceptance {
@@ -994,10 +899,8 @@ export function acceptDraftTurnCandidate(raw: string, request: DraftTurnRequest)
     }
   }
 
-  const provenance = classifyBriefProvenance(value.brief, request);
-
   if (value.kind !== "draft") {
-    return { ok: true, value, provenance, warnings: dedupeWarnings(warnings) };
+    return { ok: true, value, warnings: dedupeWarnings(warnings) };
   }
 
   // Stage 3: pre-merge checks on raw model body (D29 + effective hard rules)
@@ -1048,7 +951,6 @@ export function acceptDraftTurnCandidate(raw: string, request: DraftTurnRequest)
       ...(missingInputs.length ? { missingInputs } : {}),
       ...(toVerify.length ? { toVerify } : {}),
     },
-    provenance,
     warnings: dedupeWarnings([...warnings, ...finalCheck.warnings]),
   };
 }

@@ -54,7 +54,9 @@ test('摘要两端按紧凑 JSON 的 UTF-8 字节计，超限候选不泄露内�
   accepts(withInput({ brief: full }));
   rejects(withInput({ brief: over }), limit);
   assert.equal(parse(base, { ...candidates.draft, brief: full }).ok, true);
-  assert.deepEqual(parse(base, { ...candidates.draft, brief: over }), mismatch);
+  const overRes = parse(base, { ...candidates.draft, brief: over });
+  assertMismatch(overRes);
+  assert.equal(JSON.stringify(overRes).includes('汉'), false);
 });
 
 test('5 MiB 含请求封装；页面合计 20 MiB，不按开关次数重复收费', () => {
@@ -70,16 +72,30 @@ test('5 MiB 含请求封装；页面合计 20 MiB，不按开关次数重复收�
   assert.equal(wire.draftPageFits([...retained.slice(1), over]), false);
 });
 
-test('窗口单独预留输出；未知不假造余量。错误分类对应明确的恢复操作', () => {
-  assert.equal(wire.draftWindowFit(8192, 4096, 4096), 'fits');
-  assert.equal(wire.draftWindowFit(8192, 4097, 4096), 'input-limit');
-  assert.equal(wire.draftWindowFit(undefined, 4097, 4096), 'unknown');
-  assert.equal(wire.draftWindowFit(8192, undefined, 4096), 'unknown');
-  for (const [code, status, recovery] of [
-    ['invalid-input', 400, 'edit'], ['input-limit', 400, 'reduce'], ['not-configured', 503, 'configure'],
-    ['route', 503, 'check-target'], ['target-stale', 409, 'reauthorize'], ['version-incompatible', 409, 'upgrade'],
-    ['cancelled', null, 'resume'], ['schema-mismatch', 503, 'retry'], ['timeout', 503, 'retry'],
-  ]) assert.deepEqual(wire.DRAFT_FAILURES[code], { status, recovery });
+test('错误状态码表、反馈长度上限与共享动作结果矩阵', () => {
+  assert.equal(wire.DRAFT_LIMITS.feedback, 2000);
+  for (const [code, status] of [
+    ['invalid-input', 400], ['input-limit', 400], ['not-configured', 503],
+    ['no-llm', 503], ['route', 503], ['target-stale', 409], ['version-incompatible', 409],
+    ['cancelled', null], ['schema-mismatch', 503], ['timeout', 503],
+    ['empty-output', 503], ['parse', 503], ['unknown', 503],
+  ]) assert.equal(wire.DRAFT_FAILURE_STATUS[code], status);
+
+  assert.deepEqual(wire.allowedDraftResultKinds('start', 'smart'), ['draft', 'clarify']);
+  assert.deepEqual(wire.allowedDraftResultKinds('start', 'direct'), ['draft']);
+  assert.deepEqual(wire.allowedDraftResultKinds('answer', 'smart'), ['draft', 'clarify', 'reviewed']);
+  assert.deepEqual(wire.allowedDraftResultKinds('answer', 'direct'), ['draft']);
+  assert.deepEqual(wire.allowedDraftResultKinds('correct', 'smart'), ['clarify', 'reviewed']);
+  assert.deepEqual(wire.allowedDraftResultKinds('explore', 'smart'), ['clarify', 'reviewed']);
+  assert.deepEqual(wire.allowedDraftResultKinds('revise', 'smart'), ['draft', 'clarify']);
+  assert.deepEqual(wire.allowedDraftResultKinds('revise', 'direct'), ['draft']);
+  assert.deepEqual(wire.allowedDraftResultKinds('regenerate', 'direct'), ['draft']);
+
+  // 负样本：非法 (action, mode, kind) 组合必须拒绝
+  assert.equal(wire.isDraftResultKindAllowed('correct', 'smart', 'draft'), false);
+  assert.equal(wire.isDraftResultKindAllowed('explore', 'smart', 'draft'), false);
+  assert.equal(wire.isDraftResultKindAllowed('start', 'direct', 'clarify'), false);
+  assert.equal(wire.isDraftResultKindAllowed('start', 'smart', 'reviewed'), false);
 });
 
 const target = { provider: 'demo', model: 'chat', bindingVersion: 'example-7' };
@@ -150,14 +166,21 @@ const candidates = {
   clarify: { kind: 'clarify', brief, questions: [question] },
   reviewed: { kind: 'reviewed', brief, reason: '没有新的分歧' },
 };
-const parse = (request, value) => draft.parseDraftTurnResult(JSON.stringify(value), request);
-const mismatch = { ok: false, code: 'schema-mismatch' };
+const parse = (request, value) => draft.acceptDraftTurnCandidate(JSON.stringify(value), request);
+function assertParsedOk(res, expected) {
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.value, expected);
+}
+function assertMismatch(res) {
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'schema-mismatch');
+}
 
 test('改写澄清的真实摘要可连续回传；采纳后下一次反馈有独立 ID', () => {
   const first = { ...base, action: 'revise', revision };
   const result = { ...candidates.clarify, brief: { ...brief, items: [{ kind: 'preference', text: '精简', sourceIds: ['f1'] }] } };
   const parsed = parse(first, result);
-  assert.deepEqual(parsed, { ok: true, value: result });
+  assertParsedOk(parsed, result);
   const next = { ...reply([answer]), revision, input: { ...input, brief: parsed.value.brief } };
   accepts(next);
   const second = parse(next, { ...result, questions: [{ type: 'text', question: '谁读？', impact: '篇幅' }] });
@@ -176,7 +199,7 @@ test('修正提交需要被替代来源，生效投影不重发旧值；固定 I
   accepts({ ...req, input: { ...req.input, evidence: [{ ...active, replaces: { id: 'old', quote: 'React' } }] } });
   const result = id => ({ ...candidates.draft, brief: { ...brief, items: [{ text: 'Vue', sourceIds: [id], kind: 'preference' }] } });
   assert.equal(parse(req, result('c1')).ok, true);
-  assert.deepEqual(parse(req, result('old')), mismatch);
+  assertMismatch(parse(req, result('old')));
   const evidence = Array.from({ length: 128 }, (_, i) => ({ ...active, id: `e${i}` }));
   const noExecutor = entries => ({ ...base, input: { idea: '项目', evidence: entries } });
   accepts(noExecutor(evidence));
@@ -184,14 +207,10 @@ test('修正提交需要被替代来源，生效投影不重发旧值；固定 I
   rejects(noExecutor([{ ...active, id: 'executor' }, ...evidence]));
 });
 
-test('仅原样重问被拒，展示快照另行比对，不能自报新选项并选中', () => {
+test('仅原样重问被拒，改选项仍允许', () => {
   const changed = { ...choice, options: ['部署', '维护'] };
   const candidate = { ...candidates.clarify, questions: [{ ...changed, impact: '范围' }] };
   assert.equal(parse(reply([answer]), candidate).ok, true);
-  const shown = [{ ...question, id: 'q1' }];
-  assert.equal(draft.matchesDraftQuestions([answer], shown), true);
-  assert.equal(draft.matchesDraftQuestions([{ ...answer, ...changed, selected: ['部署'] }], shown), false);
-  assert.equal(draft.matchesDraftQuestions([{ ...answer, id: 'q3' }], shown), false);
 });
 for (const [action, delta, smart, direct] of [
   ['start', {}, ['draft', 'clarify'], ['draft']],
@@ -206,7 +225,9 @@ for (const [action, delta, smart, direct] of [
     if (!allowed) return rejects(request);
     accepts(request);
     for (const [kind, candidate] of Object.entries(candidates)) {
-      assert.deepEqual(parse(request, candidate), allowed.includes(kind) ? { ok: true, value: candidate } : mismatch, kind);
+      const res = parse(request, candidate);
+      if (allowed.includes(kind)) assertParsedOk(res, candidate);
+      else assertMismatch(res);
     }
   });
 }
@@ -215,21 +236,23 @@ test('不交付原样重问、伪造推荐、模型编号、缺字段或夹带�
   const clarify = questions => ({ ...candidates.clarify, questions });
   const free = { type: 'text', question: '谁读？', impact: '决定术语' };
   const valid = clarify([question, free]);
-  assert.deepEqual(parse(base, valid), { ok: true, value: valid });
-  assert.deepEqual(parse(reply([answer]), candidates.clarify), mismatch);
+  assertParsedOk(parse(base, valid), valid);
+  assertMismatch(parse(reply([answer]), candidates.clarify));
   const old = { id: 'q0', origin: 'answer', ...choice, selected: ['架构'], text: '架构' };
-  assert.deepEqual(parse({ ...base, input: { ...input, evidence: [old] } }, candidates.clarify), mismatch);
-  assert.deepEqual(draft.parseDraftTurnResult('secret', base), mismatch);
+  assertMismatch(parse({ ...base, input: { ...input, evidence: [old] } }, candidates.clarify));
+  const badRaw = draft.acceptDraftTurnCandidate('secret', base);
+  assertMismatch(badRaw);
+  assert.equal(JSON.stringify(badRaw).includes('secret'), false);
   for (const questions of [[], [free, free], [question, free, { ...free, question: '何时读？' }], [{ ...free, id: 'q1' }],
     [{ ...free, options: [] }], [{ ...free, recommendation: question.recommendation }], [{ ...free, impact: '' }],
     [{ ...question, options: ['架构'] }], [{ ...question, options: ['架构', ' 架构'] }],
     [{ ...question, options: ['架构', 'a', 'b', 'c', 'd'] }], [{ ...question, type: 'secret' }],
     [{ ...question, recommendation: { option: 'secret', reason: '推荐' } }],
-    [{ ...question, recommendation: { option: '架构' } }]]) assert.deepEqual(parse(base, clarify(questions)), mismatch);
+    [{ ...question, recommendation: { option: '架构' } }]]) assertMismatch(parse(base, clarify(questions)));
   for (const bad of [{ ...candidates.reviewed, body: 'secret' }, { ...candidates.reviewed, reason: '' },
     { ...candidates.draft, assumptions: null }, { ...candidates.draft, missingInputs: [''] },
     { ...candidates.draft, toVerify: 'secret' }, { ...candidates.draft, body: '' }, { ...candidates.draft, understanding: 'secret' },
-    { ...candidates.draft, brief: { ...brief, stage: 'secret' } }, { kind: 'secret' }]) assert.deepEqual(parse(reply([answer]), bad), mismatch);
+    { ...candidates.draft, brief: { ...brief, stage: 'secret' } }, { kind: 'secret' }]) assertMismatch(parse(reply([answer]), bad));
 });
 
 test('候选只可引用本次输入和增量，不能冒充确认或自行创建来源', () => {
@@ -237,11 +260,11 @@ test('候选只可引用本次输入和增量，不能冒充确认或自行创�
   const result = entry => ({ ...candidates.draft, brief: { ...brief, items: [entry] } });
   for (const bad of [{ ...item, sourceIds: ['absent'] }, { ...item, sourceIds: [] }, { ...item, sourceIds: ['q1', 'q1'] },
     { ...item, confirmed: true }, { ...item, kind: 'confirmed' }, { ...item, quote: undefined }]) {
-    assert.deepEqual(parse(reply([answer]), result(bad)), mismatch);
+    assertMismatch(parse(reply([answer]), result(bad)));
   }
   for (const [request, id] of [[reply([answer]), 'q1'], [{ ...base, action: 'revise', revision }, 'f1'], [base, 'idea']]) {
     const candidate = result({ ...item, sourceIds: [id], quote: id === 'q1' ? item.quote : id === 'f1' ? revision.feedback : input.idea });
-    assert.deepEqual(parse(request, candidate), { ok: true, value: candidate });
+    assertParsedOk(parse(request, candidate), candidate);
   }
 });
 

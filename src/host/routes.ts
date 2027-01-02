@@ -24,7 +24,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import * as ai from "./ai.ts";
 import { readDraftCheckRequest, readDraftRefineRequest, readDraftTurn } from "./draft.ts";
-import { DRAFT_FAILURES, type DraftFailureCode } from "../draft-limits.ts";
+import { DRAFT_FAILURE_STATUS, type DraftFailureCode } from "../draft-limits.ts";
 import { readCheckRevisionRequest } from "./check.ts";
 import { searchDraftSources, type DraftSearchService } from "./draft-search.ts";
 import { exportPromptAsSkill, SkillExportError } from "./skill-export.ts";
@@ -114,9 +114,9 @@ function devMessage(detail: string): string | undefined {
   return __DEV__ ? detail : undefined;
 }
 
-/** 起草端点统一失败出口：状态码取 DRAFT_FAILURES 真源，不泄露正文或细节。 */
+/** 起草端点统一失败出口：状态码取 DRAFT_FAILURE_STATUS 真源，不泄露正文或细节。 */
 function failDraft(res: ServerResponse, code: DraftFailureCode, detail?: string, trace?: ReviewTrace): void {
-  const status = DRAFT_FAILURES[code].status ?? 503;
+  const status = DRAFT_FAILURE_STATUS[code] ?? 503;
   return failWithCode(res, status, { code, message: devMessage(detail ?? code) }, trace);
 }
 
@@ -153,7 +153,7 @@ function resolveDraftFailureCode(host: HostBinding, code: string, call?: ai.Draf
     if (status.status === "unavailable") return status.reason;
     return "target-stale";
   }
-  return Object.hasOwn(DRAFT_FAILURES, code) ? (code as DraftFailureCode) : "unknown";
+  return Object.hasOwn(DRAFT_FAILURE_STATUS, code) ? (code as DraftFailureCode) : "unknown";
 }
 
 /**

@@ -60,8 +60,6 @@ export interface PromptCheckRevision {
   pending: string[];
 }
 
-export const DRAFT_FEEDBACK_MAX_LENGTH = 2000;
-
 export interface DraftTarget { provider: string; model: string; bindingVersion: string }
 export type DraftTargetStatus =
   | { status: "ready"; target: DraftTarget }

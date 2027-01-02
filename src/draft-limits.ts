@@ -1,6 +1,8 @@
+import type { DraftTurnRequest, DraftTurnResult } from "./types.ts";
+
 /** Pure resource budgets shared by the draft contract and source normalization. */
 export const DRAFT_LIMITS = {
-  executor: 1000, references: 4000, fragment: 4000, answer: 2000,
+  executor: 1000, references: 4000, fragment: 4000, answer: 2000, feedback: 2000,
   sources: 4, url: 2048, title: 180, snippet: 700,
   evidence: 128, briefBytes: 8192, pageBytes: 20 * 1024 * 1024,
 } as const;
@@ -19,21 +21,37 @@ export function draftPageFits(snapshots: readonly unknown[]): boolean {
   return true;
 }
 
-export function draftWindowFit(windowTokens: number | undefined, inputTokens: number | undefined, outputTokens: number) {
-  if (!windowTokens || inputTokens === undefined) return "unknown";
-  return inputTokens + outputTokens <= windowTokens ? "fits" : "input-limit";
+export function allowedDraftResultKinds(
+  action: DraftTurnRequest["action"],
+  mode: DraftTurnRequest["mode"],
+): readonly DraftTurnResult["kind"][] {
+  if (mode === "direct") return ["draft"];
+  if (action === "correct" || action === "explore") return ["clarify", "reviewed"];
+  if (action === "answer") return ["draft", "clarify", "reviewed"];
+  return ["draft", "clarify"];
 }
 
-const retryDraft = { status: 503, recovery: "retry" } as const;
-export const DRAFT_FAILURES = {
-  "invalid-input": { status: 400, recovery: "edit" },
-  "input-limit": { status: 400, recovery: "reduce" },
-  "not-configured": { status: 503, recovery: "configure" },
-  "no-llm": { status: 503, recovery: "check-target" },
-  route: { status: 503, recovery: "check-target" },
-  "target-stale": { status: 409, recovery: "reauthorize" },
-  "version-incompatible": { status: 409, recovery: "upgrade" },
-  cancelled: { status: null, recovery: "resume" },
-  "schema-mismatch": retryDraft, timeout: retryDraft, "empty-output": retryDraft, parse: retryDraft, unknown: retryDraft,
+export function isDraftResultKindAllowed(
+  action: DraftTurnRequest["action"],
+  mode: DraftTurnRequest["mode"],
+  kind: DraftTurnResult["kind"],
+): boolean {
+  return allowedDraftResultKinds(action, mode).includes(kind);
+}
+
+export const DRAFT_FAILURE_STATUS = {
+  "invalid-input": 400,
+  "input-limit": 400,
+  "not-configured": 503,
+  "no-llm": 503,
+  route: 503,
+  "target-stale": 409,
+  "version-incompatible": 409,
+  cancelled: null,
+  "schema-mismatch": 503,
+  timeout: 503,
+  "empty-output": 503,
+  parse: 503,
+  unknown: 503,
 } as const;
-export type DraftFailureCode = keyof typeof DRAFT_FAILURES;
+export type DraftFailureCode = keyof typeof DRAFT_FAILURE_STATUS;

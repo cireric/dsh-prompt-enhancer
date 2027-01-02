@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DRAFT_FEEDBACK_MAX_LENGTH } from "../src/types.ts";
 import {
   createDraftWorkspace, editDraftWorkspace, prepareDraftTurn, commitDraftTurn,
   cancelDraftTurn, failDraftTurn, prepareDraftRetry,
@@ -15,7 +14,7 @@ import {
   effectiveExecutorOf,
 } from "../src/client/utils/draft-session.ts";
 import { projectCorrectionTargets, projectStoppedDirectIntent } from "../src/client/utils/draft-view.ts";
-import { acceptDraftTurnCandidate, readDraftTurn, readDraftCheckRequest, readDraftRefineRequest, matchesDraftQuestions } from "../src/host/draft.ts";
+import { acceptDraftTurnCandidate, readDraftTurn, readDraftCheckRequest, readDraftRefineRequest } from "../src/host/draft.ts";
 
 // ── 多轮纯起草会话（06-session） ────────────────────────────────────────────
 
@@ -63,7 +62,7 @@ function submitAndCommit(ws, intent, result) {
   assert.equal(prep.ok, true, `prepare failed: ${JSON.stringify(prep)}`);
   assert.deepEqual(readDraftTurn(prep.request), { ok: true, value: prep.request });
   if (intent.action === "answer" && prep.request.turn.answers.length > 0) {
-    assert.equal(matchesDraftQuestions(prep.request.turn.answers, prep.session.questions), true);
+    assert.equal(prep.request.turn.answers[0].question, prep.session.questions[0].question);
   }
   const committed = commitDraftTurn(prep.session, prep.guard, result);
   assert.equal(committed.ok, true, `commit failed: ${JSON.stringify(committed)}`);

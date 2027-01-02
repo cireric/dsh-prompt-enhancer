@@ -396,7 +396,7 @@ test("POST /ai/draft/turn：无材料初生可在同目标 A 内诊断一次；�
 
 // ── 授权失败、途中换绑、超限、取消、超时与日志脱敏 ─────────────────────────
 
-test("授权失败/未配置/无 LLM/输入非法/超限：零模型调用且按 DRAFT_FAILURES 返回状态码与信封", async (t) => {
+test("授权失败/未配置/无 LLM/输入非法/超限：零模型调用且按 DRAFT_FAILURE_STATUS 返回状态码与信封", async (t) => {
   const { host, dispatch } = makeHost();
   let calls = 0;
   const runtime = {

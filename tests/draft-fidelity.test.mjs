@@ -12,11 +12,7 @@ import {
   isClauseNegated,
 } from "../src/draft-constraints.ts";
 import { extractProtectedLiterals } from "../src/text.ts";
-import {
-  acceptDraftTurnCandidate,
-  classifyBriefProvenance,
-  deriveEffectiveConstraints,
-} from "../src/host/draft.ts";
+import { acceptDraftTurnCandidate } from "../src/host/draft.ts";
 
 const target = { provider: "demo", model: "chat", bindingVersion: "v1" };
 const baseBrief = { goal: "完成任务", stage: "execute", deliverable: "说明", items: [] };
@@ -43,7 +39,6 @@ test("真实来源引用通过；虚构片段与 revision.body 冒充用户原�
     brief: { ...baseBrief, items: [{ kind: "quote", text: "只保留要点", quote: "只保留要点", sourceIds: ["f1"] }] },
   }), req);
   assert.equal(valid.ok, true);
-  assert.equal(valid.provenance.items[0], "user-quote");
 
   const fabricated = acceptDraftTurnCandidate(makeDraft("整理纪要。", {
     brief: { ...baseBrief, items: [{ kind: "quote", text: "使用 FooBar", quote: "FooBar", sourceIds: ["f1"] }] },
@@ -90,10 +85,6 @@ test("模型无法把『做博客』升级为已确认 Next.js；保留原话与
     },
   }), req);
   assert.equal(inferred.ok, true);
-  assert.equal(inferred.provenance.goal, "understanding");
-  assert.equal(inferred.provenance.stage, "understanding");
-  assert.equal(inferred.provenance.deliverable, "understanding");
-  assert.deepEqual(inferred.provenance.items, ["user-quote", "understanding"]);
 
   // 5. quote 偷渡未在引文出现的技术栈词时发出低置信提示且不签发 confirmed
   const upgraded = acceptDraftTurnCandidate(makeDraft("建议考虑博客方案。", {
@@ -103,7 +94,6 @@ test("模型无法把『做博客』升级为已确认 Next.js；保留原话与
     },
   }), req);
   assert.equal(upgraded.ok, true);
-  assert.equal(upgraded.provenance.items[0], "user-quote");
   assert.ok(upgraded.warnings.some((w) => w.code === "unverified-inference-upgrade"));
 });
 
@@ -152,7 +142,6 @@ test("材料自称确认（background/fact/style/assistant）不获确认资格�
       },
     }), req);
     assert.equal(okMat.ok, true, purpose);
-    assert.equal(okMat.provenance.items[0], "material-unverified", purpose);
     assert.ok(okMat.warnings.some((w) => w.code === "material-self-claimed-confirmation"), purpose);
 
     // 模型试图把材料自称确认提升为「用户已确认」，拒绝
@@ -178,7 +167,6 @@ test("材料自称确认（background/fact/style/assistant）不获确认资格�
     },
   }), chatReq);
   assert.equal(chatRes.ok, true);
-  assert.equal(chatRes.provenance.items[0], "material-unverified");
   assert.ok(chatRes.warnings.some((w) => w.code === "material-self-claimed-confirmation"));
 });
 
@@ -224,7 +212,6 @@ test("被取代来源（整条与局部）均不可再引，但局部未被取�
     brief: { ...baseBrief, items: [{ kind: "quote", text: "支持离线运行", quote: "支持离线运行", sourceIds: ["idea"] }] },
   }), partialReq);
   assert.equal(citeRetained.ok, true);
-  assert.equal(citeRetained.provenance.items[0], "user-quote");
 });
 
 test("未选选项不能被宣称为已选原话，也不自动成为已否决项", () => {
@@ -256,8 +243,6 @@ test("未选选项不能被宣称为已选原话，也不自动成为已否决�
     brief: { ...baseBrief, items: [{ kind: "quote", text: "已选择 Vue", quote: "Vue", sourceIds: ["q1"] }] },
   }), req);
   assert.equal(mentionUnselected.ok, true);
-  assert.equal(mentionUnselected.provenance.items[0], "confirmed");
-  assert.equal(deriveEffectiveConstraints(req).rejections.length, 0);
 });
 
 test("已否决路径在正文、摘要或追加步骤中被正向复活均被拒，否定句提及允许", () => {
@@ -379,42 +364,6 @@ test("共享推导与非泄露诊断：诊断绝不回显用户输入或模型�
   assert.equal(JSON.stringify(badJson).includes(secret), false);
 });
 
-test("classifyBriefProvenance 与 user confirmation 边界：只有 confirmation 或已选选项签发 confirmed", () => {
-  const req = {
-    action: "answer",
-    mode: "direct",
-    target,
-    input: {
-      idea: "写文档",
-      evidence: [{ id: "cf1", origin: "confirmation", text: "输出 Markdown 格式" }],
-    },
-    turn: {
-      id: "t1",
-      answers: [{ id: "q1", question: "语言？", type: "single", options: ["中文", "英文"], selected: ["中文"] }],
-    },
-  };
-  const brief = {
-    goal: "写文档",
-    stage: "execute",
-    deliverable: "文档",
-    items: [
-      { kind: "quote", text: "Markdown 格式", quote: "Markdown 格式", sourceIds: ["cf1"] },
-      { kind: "quote", text: "中文", quote: "中文", sourceIds: ["q1"] },
-      { kind: "quote", text: "写文档", quote: "写文档", sourceIds: ["idea"] },
-      { kind: "suggestion", text: "可加目录", sourceIds: ["idea"] },
-      { kind: "assumption", text: "面向工程师", sourceIds: ["idea"] },
-      { kind: "pending", text: "待定字数", sourceIds: ["idea"] },
-      { kind: "rejection-proposal", text: "不加英文版", sourceIds: ["idea"] },
-    ],
-  };
-  assert.deepEqual(classifyBriefProvenance(brief, req), {
-    goal: "understanding",
-    stage: "understanding",
-    deliverable: "understanding",
-    items: ["confirmed", "confirmed", "user-quote", "suggestion", "assumption", "pending", "rejection-proposal"],
-  });
-});
-
 test("spec 材料进入有效硬约束；background/fact/style/sources/chat 不进入硬约束", () => {
   const req = makeStart({
     idea: "整理资料",
@@ -425,8 +374,6 @@ test("spec 材料进入有效硬约束；background/fact/style/sources/chat 不�
     sources: [{ id: "src1", url: "https://example.org", snippet: "禁止联网 `/src/path`" }],
     chat: [{ id: "ch1", role: "user", text: "保留 `/chat/path`" }],
   });
-  const set = deriveEffectiveConstraints(req);
-  assert.deepEqual(set.constraints.map((c) => c.id), ["idea", "spec1"]);
   // 缺 spec1 的命令必拦；忽略 bg1/src1/ch1 的路径不误拦
   const res = acceptDraftTurnCandidate(makeDraft("只读分析，禁止写入。"), req);
   assert.equal(res.ok, false);
@@ -490,10 +437,9 @@ test("评审回归：反馈替换命令不误拦、材料引文不洗白、无�
     },
   }), launderReq);
   assert.equal(laundered.ok, true);
-  assert.equal(laundered.provenance.items[0], "material-unverified");
   assert.ok(laundered.warnings.some((w) => w.code === "material-self-claimed-confirmation" && w.sourceId === "mat1"));
 
-  // selected: ["不使用 Next.js"] 不得确认子串 "Next.js"
+  // selected: ["不使用 Next.js"] 不得被当成确认采用子串 "Next.js"
   const negChoiceReq = {
     action: "answer",
     mode: "direct",
@@ -510,11 +456,14 @@ test("评审回归：反馈替换命令不误拦、材料引文不洗白、无�
       }],
     },
   };
-  const negSubProv = classifyBriefProvenance({
-    ...baseBrief,
-    items: [{ kind: "quote", text: "Next.js", quote: "Next.js", sourceIds: ["q1"] }],
-  }, negChoiceReq);
-  assert.notEqual(negSubProv.items[0], "confirmed");
+  const negSubClaim = acceptDraftTurnCandidate(makeDraft("做博客，不使用 Next.js。", {
+    brief: {
+      ...baseBrief,
+      items: [{ kind: "quote", text: "用户已确认采用 Next.js", quote: "Next.js", sourceIds: ["q1"] }],
+    },
+  }), negChoiceReq);
+  assert.equal(negSubClaim.ok, false);
+  assert.equal(negSubClaim.diagnostic.reason, "unbacked-confirmation-claim");
 
   // 无关确认来源（selected: ["中文"]）不能放行 brief.goal / item.text 自称已确认 Next.js
   const unrelatedConfirmReq = {
@@ -666,7 +615,6 @@ test("自由文本/自定义回答（turn1 回归）支持“已确认”描述�
     },
   }), customAnswerReq);
   assert.equal(okQuote.ok, true);
-  assert.equal(okQuote.provenance.items[0], "user-quote");
 
   // 正例 2：preference 项归属仍为 understanding 而非 confirmed
   const okPref = acceptDraftTurnCandidate(makeDraft("筹备义卖活动。", {
@@ -678,7 +626,6 @@ test("自由文本/自定义回答（turn1 回归）支持“已确认”描述�
     },
   }), customAnswerReq);
   assert.equal(okPref.ok, true);
-  assert.equal(okPref.provenance.items[0], "understanding");
 
   // 正例 3：text 题回答，归属仍为 understanding 而非 confirmed
   const textAnswerReq = {
@@ -700,7 +647,6 @@ test("自由文本/自定义回答（turn1 回归）支持“已确认”描述�
     },
   }), textAnswerReq);
   assert.equal(okText.ok, true);
-  assert.equal(okText.provenance.items[0], "understanding");
 
   // 负例：全部必须仍以 unbacked-confirmation-claim 拒绝
   const negativeCases = [
@@ -877,7 +823,6 @@ test("自由文本/自定义回答（turn1 回归）支持“已确认”描述�
     },
   }), bothReq);
   assert.equal(bothRes.ok, true);
-  assert.equal(bothRes.provenance.items[0], "user-quote");
 });
 
 test("审查回归 P2-1：Stage 5 仅用 deriveSelfConstraints(rawBody) 校验追加 steps，拦截自相矛盾且不误杀合法正文", () => {

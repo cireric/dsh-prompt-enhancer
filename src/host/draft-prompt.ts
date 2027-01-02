@@ -1,3 +1,4 @@
+import { allowedDraftResultKinds } from "../draft-limits.ts";
 import type { DraftTurnRequest } from "../types.ts";
 
 const ROLE_SECTION =
@@ -42,64 +43,44 @@ const REVIEWED_SCHEMA =
 const BRIEF_SCHEMA =
   'BRIEF 严格只含 4 个字段：{"goal":"一句话目标","stage":"explore|decide|plan|execute","deliverable":"一句话交付物","items":[{"text":"要点","kind":"quote|preference|inference|suggestion|assumption|pending|rejection-proposal"（禁止 confirmed）,"sourceIds":["有效ID"],"quote":"仅quote必填的逐字片段"}]}。goal/deliverable 直接陈述当前理解，勿写“已确认/用户已确认”。出稿时 items 默认 []（仅在有明确待决分歧或关键约束时写 1–2 条），追问或 reviewed 时精简至 0–3 条。sourceIds 只填真实存在的 ID："idea"（不要写成 "input.idea"）、"executor"（仅含 executor 时），或本次 evidence/references/sources/chat/turn.answers/correction/revision 条目自身的精确 id（勿写 turn.id 或字段名），每项至少 1 个。非 quote 无需引文时省略 quote，不要写 "" 或 null。';
 
-function operationSection(request: DraftTurnRequest): { instruction: string; schemas: string[] } {
+const SCHEMA_BY_KIND = {
+  draft: DRAFT_SCHEMA,
+  clarify: CLARIFY_SCHEMA,
+  reviewed: REVIEWED_SCHEMA,
+} as const;
+
+function operationInstruction(request: DraftTurnRequest): string {
   const { action, mode } = request;
   if (action === "start" && mode === "smart") {
-    return {
-      instruction: `信息充分（明确任务或仅缺待处理材料）时直接出稿；若存在会实质改变目标、受众/载体、交付形态或破坏性权限的关键歧义，追问 1–2 个问题，不要把本应由用户决定的分支全部推给下游提示词。${CLARIFY_RULES}`,
-      schemas: [DRAFT_SCHEMA, CLARIFY_SCHEMA],
-    };
+    return `信息充分（明确任务或仅缺待处理材料）时直接出稿；若存在会实质改变目标、受众/载体、交付形态或破坏性权限的关键歧义，追问 1–2 个问题，不要把本应由用户决定的分支全部推给下游提示词。${CLARIFY_RULES}`;
   }
   if (action === "start" && mode === "direct") {
-    return {
-      instruction: "不得追问，直接输出完整提示词；未决方向可写探索型正文，不可默认的操作保留执行前确认。",
-      schemas: [DRAFT_SCHEMA],
-    };
+    return "不得追问，直接输出完整提示词；未决方向可写探索型正文，不可默认的操作保留执行前确认。";
   }
   if (action === "regenerate") {
-    return {
-      instruction: "按当前有效需求重新出稿，不得追问，不沿用过时反馈。",
-      schemas: [DRAFT_SCHEMA],
-    };
+    return "按当前有效需求重新出稿，不得追问，不沿用过时反馈。";
   }
   if (action === "revise" && mode === "smart") {
-    return {
-      instruction: `按 revision.feedback 修改 revision.body（待修改文本）。保留未要求改变的约束，勿从删句推断撤销硬要求，扩大权限须待确认。局部改写直接出稿；重大分歧才追问。${CLARIFY_RULES}`,
-      schemas: [DRAFT_SCHEMA, CLARIFY_SCHEMA],
-    };
+    return `按 revision.feedback 修改 revision.body（待修改文本）。保留未要求改变的约束，勿从删句推断撤销硬要求，扩大权限须待确认。局部改写直接出稿；重大分歧才追问。${CLARIFY_RULES}`;
   }
   if (action === "revise" && mode === "direct") {
-    return {
-      instruction: "按 revision.feedback 修改 revision.body（待修改文本）。保留未要求改变的约束，勿从删句推断撤销硬要求，扩大权限须待确认。不得追问，直接返回完整新版。",
-      schemas: [DRAFT_SCHEMA],
-    };
+    return "按 revision.feedback 修改 revision.body（待修改文本）。保留未要求改变的约束，勿从删句推断撤销硬要求，扩大权限须待确认。不得追问，直接返回完整新版。";
   }
   if (action === "answer" && mode === "smart") {
-    return {
-      instruction: `采纳 turn.answers 有效回答（空白/未选不等于同意推荐），如有待办 revision 一并处理。充分则出稿；仍需决策则追问；无新信息返回 reviewed。${CLARIFY_RULES}`,
-      schemas: [DRAFT_SCHEMA, CLARIFY_SCHEMA, REVIEWED_SCHEMA],
-    };
+    return `采纳 turn.answers 有效回答（空白/未选不等于同意推荐），如有待办 revision 一并处理。充分则出稿；仍需决策则追问；无新信息返回 reviewed。${CLARIFY_RULES}`;
   }
   if (action === "answer" && mode === "direct") {
-    return {
-      instruction: "采纳 turn.answers 有效回答（finishOnly 时按已有需求结束澄清），不得追问，直接出稿；如有待办 revision 一并改写。",
-      schemas: [DRAFT_SCHEMA],
-    };
+    return "采纳 turn.answers 有效回答（finishOnly 时按已有需求结束澄清），不得追问，直接出稿；如有待办 revision 一并改写。";
   }
   if (action === "correct") {
-    return {
-      instruction: `按 correction 及其 replaces 重评有效需求，排除被取代旧项。不得直接换稿；确需决策时追问，否则返回 reviewed。${CLARIFY_RULES}`,
-      schemas: [CLARIFY_SCHEMA, REVIEWED_SCHEMA],
-    };
+    return `按 correction 及其 replaces 重评有效需求，排除被取代旧项。不得直接换稿；确需决策时追问，否则返回 reviewed。${CLARIFY_RULES}`;
   }
-  return {
-    instruction: `基于 body 与 basis 检查是否仍有影响目标、交付、范围或授权的重要分歧。不得直接换稿；有新问题才追问，否则返回 reviewed。${CLARIFY_RULES}`,
-    schemas: [CLARIFY_SCHEMA, REVIEWED_SCHEMA],
-  };
+  return `基于 body 与 basis 检查是否仍有影响目标、交付、范围或授权的重要分歧。不得直接换稿；有新问题才追问，否则返回 reviewed。${CLARIFY_RULES}`;
 }
 
 export function buildDraftSystemPrompt(request: DraftTurnRequest): string {
-  const { instruction, schemas } = operationSection(request);
+  const instruction = operationInstruction(request);
+  const schemas = allowedDraftResultKinds(request.action, request.mode).map((kind) => SCHEMA_BY_KIND[kind]);
   return [
     ROLE_SECTION,
     BOUNDARY_SECTION,

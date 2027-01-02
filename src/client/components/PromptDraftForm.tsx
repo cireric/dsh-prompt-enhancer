@@ -2,7 +2,6 @@ import * as React from "react";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import { type HardRuleId, type LowConfidenceWarningCode } from "../../draft-constraints.ts";
 import type { DraftBrief, PromptDraftSearchResult, PromptDraftSource } from "../../types.ts";
-import { DRAFT_FEEDBACK_MAX_LENGTH } from "../../types.ts";
 import { DRAFT_LIMITS } from "../../draft-limits.ts";
 import { reasonOf } from "../../err-text.ts";
 import { PromptCheckReport } from "./PromptCheckReport.tsx";
@@ -2028,7 +2027,7 @@ function ResultScreen({
             aria-label={t("ai.draft.feedbackPlaceholder")}
             placeholder={t("ai.draft.feedbackPlaceholder")}
             value={ws.feedback}
-            maxLength={DRAFT_FEEDBACK_MAX_LENGTH}
+            maxLength={DRAFT_LIMITS.feedback}
             rows={2}
             readOnly={busy}
             style={{ ...textArea, flex: "1 1 240px" }}
